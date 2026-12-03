@@ -4,7 +4,7 @@
 
 .PHONY: help install install-rust install-node test test-rust test-integration test-all \
         build build-frontend dev clean format check check-rust \
-        fetch-test-models test-inference infer
+        fetch-test-models test-inference infer pipeline-e2e
 
 # Default target
 .DEFAULT_GOAL := help
@@ -47,6 +47,10 @@ test-inference: ## Run the inference crate's tests, failing if a test model is m
 infer: ## Run one request through the engine: make infer MODEL=tools REQ=crates/nodea-inference/examples/requests/tools-weather.json
 	cd src-tauri && cargo run -p nodea-inference --bin nodea-infer -- --model $(or $(MODEL),smoke) \
 		$(if $(REQ),--request $(REQ),--prompt "Hello") --format pretty $(ARGS)
+
+pipeline-e2e: ## Run the pipeline prototype end to end: make pipeline-e2e MODEL=smoke (or tools)
+	cd src-tauri && NODEA_PIPELINE_E2E=1 NODEA_REQUIRE_TEST_MODELS=1 NODEA_PIPELINE_MODEL=$(or $(MODEL),smoke) \
+		cargo test -p nodea-pipeline --test e2e -- --nocapture
 
 test-unit: ## Run only Rust unit tests
 	@echo "🧪 Running unit tests..."
