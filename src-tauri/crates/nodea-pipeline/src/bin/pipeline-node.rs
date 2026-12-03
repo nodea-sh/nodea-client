@@ -324,8 +324,10 @@ impl Worker {
         }
     }
 
-    /// Download the full GGUF unless it is already there, and when it is one
-    /// of the pinned test models, check it is the pinned file.
+    /// Download the full GGUF unless it is already there. A fresh download of
+    /// one of the pinned test models is checked against its pinned sha256; a
+    /// file already on disk is trusted, since hashing it again costs seconds
+    /// on every load.
     fn ensure_downloaded(
         &mut self,
         repo: &str,
@@ -335,6 +337,7 @@ impl Worker {
         let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{file}");
         let out = self.out.clone();
         let started = Instant::now();
+        let cached = self.args.models_dir.join(file).exists();
         let path = self.rt.block_on(download_model_to(
             &self.args.models_dir,
             &url,
@@ -357,12 +360,16 @@ impl Worker {
         let pinned = test_models::manifest()
             .into_values()
             .find(|m| m.repo == repo && m.file == file && m.revision == revision);
-        if let Some(model) = &pinned {
+        let verify = !cached && pinned.is_some();
+        if let (true, Some(model)) = (verify, &pinned) {
             test_models::verify(&path, model)?;
         }
         emit(
             "download_done",
-            json!({ "path": path, "verified": pinned.is_some(), "ms": started.elapsed().as_millis() as u64 }),
+            json!({
+                "path": path, "cached": cached, "verified": verify,
+                "ms": started.elapsed().as_millis() as u64,
+            }),
         );
         Ok(path)
     }
