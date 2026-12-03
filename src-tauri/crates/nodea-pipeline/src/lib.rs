@@ -3,6 +3,7 @@
 //! between them.
 
 pub mod gguf;
+pub mod stage;
 
 use llama_cpp_4::llama_backend::LlamaBackend;
 use llama_cpp_4::model::params::LlamaModelParams;
