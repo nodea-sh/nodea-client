@@ -1,0 +1,83 @@
+//! Prototype: pipeline-parallel inference. One model is split by layer range
+//! across node processes, and a thin orchestrator relays hidden states
+//! between them.
+
+pub mod gguf;
+
+use llama_cpp_4::llama_backend::LlamaBackend;
+use llama_cpp_4::model::params::LlamaModelParams;
+use llama_cpp_4::model::LlamaModel;
+use std::ffi::{c_char, c_void, CStr};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// llama.cpp must be initialised exactly once per process.
+pub fn backend() -> &'static LlamaBackend {
+    static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
+    BACKEND.get_or_init(|| {
+        install_log_callback();
+        LlamaBackend::init().expect("llama.cpp backend was initialised twice")
+    })
+}
+
+/// llama.cpp's own log on stderr: warnings and errors (it reports why a load
+/// failed only there), everything with `NODEA_LLAMA_LOG=1`.
+fn install_log_callback() {
+    const WARN: u32 = 3; // GGML_LOG_LEVEL_WARN
+    const CONT: u32 = 5;
+    static VERBOSE: OnceLock<bool> = OnceLock::new();
+    static LAST_LEVEL: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+
+    #[allow(clippy::unnecessary_cast)]
+    unsafe extern "C" fn log(
+        level: llama_cpp_sys_4::ggml_log_level,
+        text: *const c_char,
+        _: *mut c_void,
+    ) {
+        if text.is_null() {
+            return;
+        }
+        let mut last = LAST_LEVEL.lock().unwrap_or_else(|e| e.into_inner());
+        let level = match level as u32 {
+            CONT => *last,
+            level => level,
+        };
+        *last = level;
+        if level >= WARN || *VERBOSE.get_or_init(|| std::env::var_os("NODEA_LLAMA_LOG").is_some()) {
+            // SAFETY: llama.cpp passes a NUL-terminated string valid for the call.
+            eprint!("{}", unsafe { CStr::from_ptr(text) }.to_string_lossy());
+        }
+    }
+
+    // SAFETY: `log` lives for the whole process and touches only statics.
+    unsafe { llama_cpp_sys_4::llama_log_set(Some(log), std::ptr::null_mut()) }
+}
+
+/// Load a GGUF on the CPU. GPU offload is a later step; a CPU run keeps the
+/// pipelined and single-process results comparable token for token.
+pub fn load_model(path: &Path) -> Result<LlamaModel, String> {
+    let params = LlamaModelParams::default().with_n_gpu_layers(0);
+    LlamaModel::load_from_file(backend(), path, &params)
+        .map_err(|e| format!("could not load {}: {e}", path.display()))
+}
+
+/// The pinned test model `name`, or `None` (after printing SKIP) when it has
+/// not been fetched. `NODEA_REQUIRE_TEST_MODELS=1` makes a missing model a
+/// panic instead, as in nodea-inference.
+pub fn pinned_model(name: &str) -> Option<PathBuf> {
+    let model = nodea_inference::test_models::get(name)
+        .unwrap_or_else(|| panic!("unknown test model {name:?}"));
+    let path = model.path();
+    if path.exists() {
+        return Some(path);
+    }
+    if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+        panic!(
+            "test model {name} is missing at {}. Run: make fetch-test-models ONLY={name}",
+            path.display()
+        );
+    }
+    let test = std::thread::current().name().unwrap_or("?").to_string();
+    eprintln!("SKIP {test}: model {name} not fetched");
+    None
+}
