@@ -405,7 +405,11 @@ impl Worker {
         let model = load_model(&slice)?;
         emit(
             "load_done",
-            json!({ "n_layer": model.n_layer(), "n_embd": model.n_embd(), "ms": started.elapsed().as_millis() as u64 }),
+            json!({
+                "n_layer": model.n_layer(), "n_embd": model.n_embd(),
+                "devices": nodea_pipeline::device_names(&model),
+                "ms": started.elapsed().as_millis() as u64,
+            }),
         );
 
         self.out.status(Status::Ready, 1.0, "");

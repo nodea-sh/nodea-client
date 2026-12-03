@@ -52,7 +52,7 @@ pub mod proto {
 
 use llama_cpp_4::llama_backend::LlamaBackend;
 use llama_cpp_4::model::params::LlamaModelParams;
-use llama_cpp_4::model::LlamaModel;
+use llama_cpp_4::model::{LlamaBackendDeviceType, LlamaModel};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -99,12 +99,39 @@ fn install_log_callback() {
     unsafe { llama_cpp_sys_4::llama_log_set(Some(log), std::ptr::null_mut()) }
 }
 
-/// Load a GGUF on the CPU. GPU offload is a later step; a CPU run keeps the
-/// pipelined and single-process results comparable token for token.
+/// Load a GGUF with every layer on the GPU. On macOS that must be Metal: a
+/// model that lands on the CPU only is an error, so a run never falls back to
+/// the CPU unnoticed. Elsewhere (CI) there is no GPU build and it runs on the
+/// CPU.
 pub fn load_model(path: &Path) -> Result<LlamaModel, String> {
-    let params = LlamaModelParams::default().with_n_gpu_layers(0);
-    LlamaModel::load_from_file(backend(), path, &params)
-        .map_err(|e| format!("could not load {}: {e}", path.display()))
+    let params = LlamaModelParams::default().with_n_gpu_layers(u32::MAX);
+    let model = LlamaModel::load_from_file(backend(), path, &params)
+        .map_err(|e| format!("could not load {}: {e}", path.display()))?;
+    if cfg!(target_os = "macos") && !on_gpu(&model) {
+        return Err(format!(
+            "{} loaded without a GPU device (devices: {:?})",
+            path.display(),
+            device_names(&model)
+        ));
+    }
+    Ok(model)
+}
+
+fn on_gpu(model: &LlamaModel) -> bool {
+    model.devices().any(|d| {
+        matches!(
+            d.device_type(),
+            LlamaBackendDeviceType::Gpu | LlamaBackendDeviceType::IntegratedGpu
+        )
+    })
+}
+
+/// The devices the model's layers are on, e.g. `["MTL0"]`.
+pub fn device_names(model: &LlamaModel) -> Vec<String> {
+    model
+        .devices()
+        .map(|d| d.name().unwrap_or("?").to_string())
+        .collect()
 }
 
 /// The pinned test model `name`, or `None` (after printing SKIP) when it has
