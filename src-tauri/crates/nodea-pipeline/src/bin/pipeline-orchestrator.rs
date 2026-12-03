@@ -1,0 +1,493 @@
+//! The thin orchestrator: waits for two nodes, splits the model's layers
+//! between them, then generates one prompt, relaying hidden states from the
+//! first node to the second.
+//!
+//!   pipeline-orchestrator --listen 127.0.0.1:50051 --model smoke --prompt "..." --max-tokens 16
+
+use nodea_inference::test_models;
+use nodea_pipeline::log::emit;
+use nodea_pipeline::proto::pipeline_server::{Pipeline, PipelineServer};
+use nodea_pipeline::proto::{
+    forward, forward_result, node_msg, orch_msg, shard_status::Status, DescribeModel, EndSession,
+    Forward, ForwardResult, Hidden, LoadShard, NodeMsg, OrchMsg,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::{Request, Response, Status as GrpcStatus, Streaming};
+
+const N_NODES: usize = 2;
+const SESSION: &str = "s1";
+
+struct Args {
+    listen: SocketAddr,
+    model: String,
+    prompt: String,
+    max_tokens: usize,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut listen = None;
+    let mut model = None;
+    let mut prompt = None;
+    let mut max_tokens = 16;
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--listen" => listen = Some(value.parse().map_err(|e| format!("--listen: {e}"))?),
+            "--model" => model = Some(value),
+            "--prompt" => prompt = Some(value),
+            "--max-tokens" => {
+                max_tokens = value.parse().map_err(|e| format!("--max-tokens: {e}"))?
+            }
+            _ => return Err(format!("unknown flag {flag}")),
+        }
+    }
+    Ok(Args {
+        listen: listen.ok_or("--listen is required")?,
+        model: model.ok_or("--model is required")?,
+        prompt: prompt.ok_or("--prompt is required")?,
+        max_tokens,
+    })
+}
+
+#[tokio::main]
+async fn main() {
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}\nusage: pipeline-orchestrator --listen ADDR --model NAME --prompt TEXT [--max-tokens N]");
+            std::process::exit(2);
+        }
+    };
+    nodea_pipeline::log::init("orchestrator");
+    match run(args).await {
+        Ok(()) => std::process::exit(0),
+        Err(reason) => {
+            emit("failed", json!({ "reason": reason }));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// What the gRPC service hands the driver.
+enum Event {
+    Connected(u64, mpsc::Sender<Result<OrchMsg, GrpcStatus>>),
+    Msg(u64, NodeMsg),
+    Closed(u64, Option<String>),
+}
+
+struct Service {
+    events: mpsc::Sender<Event>,
+    next_conn: AtomicU64,
+}
+
+#[tonic::async_trait]
+impl Pipeline for Service {
+    type ConnectStream = ReceiverStream<Result<OrchMsg, GrpcStatus>>;
+
+    async fn connect(
+        &self,
+        request: Request<Streaming<NodeMsg>>,
+    ) -> Result<Response<Self::ConnectStream>, GrpcStatus> {
+        let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(16);
+        let events = self.events.clone();
+        let _ = events.send(Event::Connected(conn, tx)).await;
+        let mut inbound = request.into_inner();
+        tokio::spawn(async move {
+            loop {
+                let event = match inbound.message().await {
+                    Ok(Some(msg)) => Event::Msg(conn, msg),
+                    Ok(None) => Event::Closed(conn, None),
+                    Err(e) => Event::Closed(conn, Some(e.to_string())),
+                };
+                let closed = matches!(event, Event::Closed(..));
+                if events.send(event).await.is_err() || closed {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+async fn run(args: Args) -> Result<(), String> {
+    let model =
+        test_models::get(&args.model).ok_or_else(|| format!("unknown model {:?}", args.model))?;
+
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .map_err(|e| format!("could not listen on {}: {e}", args.listen))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (events_tx, events) = mpsc::channel(64);
+    let service = Service {
+        events: events_tx,
+        next_conn: AtomicU64::new(0),
+    };
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(PipelineServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+
+    let mut orch = Orchestrator {
+        events,
+        links: HashMap::new(),
+        nodes: Vec::new(),
+        plan: Vec::new(),
+        model_name: args.model.clone(),
+        tokens: Vec::new(),
+        step: 0,
+    };
+    orch.transition("listening", json!({ "addr": addr.to_string() }));
+
+    // 1. Two nodes, in connect order.
+    while orch.nodes.len() < N_NODES {
+        let (conn, msg) = orch.next().await?;
+        match msg {
+            node_msg::Msg::Hello(h) => {
+                orch.nodes.push(Node {
+                    conn,
+                    id: h.node_id.clone(),
+                    status: "connected",
+                    total_mem_mb: h.total_mem_mb,
+                });
+                orch.transition("node_connected", json!({ "node": h.node_id }));
+            }
+            other => return Err(format!("expected Hello, got {}", kind(&other))),
+        }
+    }
+
+    // 2. Ask the first node what the model looks like.
+    let first = orch.nodes[0].conn;
+    orch.send(
+        first,
+        orch_msg::Msg::DescribeModel(DescribeModel {
+            repo: model.repo.clone(),
+            file: model.file.clone(),
+            revision: model.revision.clone(),
+        }),
+    )
+    .await?;
+    let info = loop {
+        match orch.next_from(first).await? {
+            node_msg::Msg::ModelInfo(info) => break info,
+            node_msg::Msg::ShardStatus(s) if s.status == Status::Failed as i32 => {
+                return Err(format!("DescribeModel failed: {}", s.error))
+            }
+            node_msg::Msg::ShardStatus(_) => {} // download progress
+            other => return Err(format!("expected ModelInfo, got {}", kind(&other))),
+        }
+    };
+    emit(
+        "model_info",
+        json!({ "n_layer": info.n_layer, "n_embd": info.n_embd, "arch": info.arch }),
+    );
+
+    // 3. Split the layers evenly, in connect order.
+    let n = info.n_layer;
+    if n < N_NODES as u32 {
+        return Err(format!("{n} layers cannot be split across {N_NODES} nodes"));
+    }
+    let mut start = 0;
+    for (i, node) in orch.nodes.iter().enumerate() {
+        let end = n * (i as u32 + 1) / N_NODES as u32;
+        orch.plan.push((node.conn, start, end));
+        start = end;
+    }
+    orch.transition("plan_created", json!({}));
+
+    // 4. Load both shards.
+    for (i, &(conn, a, b)) in orch.plan.clone().iter().enumerate() {
+        orch.send(
+            conn,
+            orch_msg::Msg::LoadShard(LoadShard {
+                repo: model.repo.clone(),
+                file: model.file.clone(),
+                revision: model.revision.clone(),
+                layer_start: a,
+                layer_end: b,
+                is_first: i == 0,
+                is_last: i + 1 == N_NODES,
+            }),
+        )
+        .await?;
+        orch.node_mut(conn).status = "assigned";
+    }
+    while orch.nodes.iter().any(|n| n.status != "ready") {
+        let (conn, msg) = orch.next().await?;
+        let node_msg::Msg::ShardStatus(s) = msg else {
+            return Err(format!("expected ShardStatus, got {}", kind(&msg)));
+        };
+        let status = Status::try_from(s.status).unwrap_or(Status::Unspecified);
+        let id = orch.node_mut(conn).id.clone();
+        match status {
+            Status::Failed => return Err(format!("{id} could not load its shard: {}", s.error)),
+            Status::Ready => {
+                orch.node_mut(conn).status = "ready";
+                orch.transition("shard_ready", json!({ "node": id }));
+            }
+            Status::Downloading if s.progress > 0.0 => {} // progress ticks
+            other => {
+                let label = other.as_str_name().to_lowercase();
+                orch.node_mut(conn).status = match other {
+                    Status::Downloading => "downloading",
+                    Status::Slicing => "slicing",
+                    Status::Loading => "loading",
+                    _ => "assigned",
+                };
+                orch.transition("shard_status", json!({ "node": id, "status": label }));
+            }
+        }
+    }
+
+    // 5 and 6. Prefill, then one token at a time.
+    let started = Instant::now();
+    let mut input = forward::Input::PromptText(args.prompt.clone());
+    let mut pos = 0;
+    let mut text = String::new();
+    let mut prefill_ms = 0.0;
+    let mut decode_ms = Vec::new();
+    while orch.tokens.len() < args.max_tokens {
+        let step_started = Instant::now();
+        let (token, n_tokens) = orch.forward_step(input, pos).await?;
+        let ms = step_started.elapsed().as_secs_f64() * 1000.0;
+        pos += n_tokens as i32;
+        orch.tokens.push(token.id);
+        text.push_str(&token.piece);
+        if orch.step == 1 {
+            prefill_ms = ms;
+            orch.transition("prefill_done", json!({ "n_tokens": n_tokens, "ms": ms }));
+        } else {
+            decode_ms.push(ms);
+        }
+        orch.transition(
+            "token",
+            json!({ "id": token.id, "piece": token.piece, "is_eog": token.is_eog, "ms": ms }),
+        );
+        if token.is_eog {
+            break;
+        }
+        input = forward::Input::TokenId(token.id);
+    }
+
+    for &(conn, _, _) in &orch.plan.clone() {
+        orch.send(
+            conn,
+            orch_msg::Msg::EndSession(EndSession {
+                session_id: SESSION.into(),
+            }),
+        )
+        .await?;
+    }
+    let decode_avg = decode_ms.iter().sum::<f64>() / decode_ms.len().max(1) as f64;
+    orch.transition(
+        "generation_done",
+        json!({
+            "text": text, "tokens": orch.tokens, "ms": started.elapsed().as_millis() as u64,
+            "prefill_ms": prefill_ms, "decode_ms_per_token": decode_avg,
+        }),
+    );
+
+    // Close the streams, so the nodes see a clean end, and wait for them to
+    // hang up before exiting.
+    orch.links.clear();
+    let mut open = N_NODES;
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    while open > 0 {
+        tokio::select! {
+            event = orch.events.recv() => match event {
+                Some(Event::Closed(..)) | None => open -= 1,
+                Some(_) => {}
+            },
+            _ = &mut deadline => break,
+        }
+    }
+    Ok(())
+}
+
+/// A message's type, for errors; never its payload.
+fn kind(msg: &node_msg::Msg) -> &'static str {
+    match msg {
+        node_msg::Msg::Hello(_) => "Hello",
+        node_msg::Msg::ModelInfo(_) => "ModelInfo",
+        node_msg::Msg::ShardStatus(_) => "ShardStatus",
+        node_msg::Msg::ForwardResult(_) => "ForwardResult",
+    }
+}
+
+struct Node {
+    conn: u64,
+    id: String,
+    status: &'static str,
+    total_mem_mb: u64,
+}
+
+struct Orchestrator {
+    events: mpsc::Receiver<Event>,
+    links: HashMap<u64, mpsc::Sender<Result<OrchMsg, GrpcStatus>>>,
+    nodes: Vec<Node>,
+    /// (conn, layer_start, layer_end), in pipeline order.
+    plan: Vec<(u64, u32, u32)>,
+    model_name: String,
+    tokens: Vec<i32>,
+    step: u32,
+}
+
+impl Orchestrator {
+    fn snapshot(&self) -> Value {
+        let id = |conn: u64| {
+            self.nodes
+                .iter()
+                .find(|n| n.conn == conn)
+                .map_or("?", |n| n.id.as_str())
+        };
+        json!({
+            "nodes": self.nodes.iter().map(|n| json!({
+                "id": n.id, "status": n.status, "total_mem_mb": n.total_mem_mb,
+            })).collect::<Vec<_>>(),
+            "plan": {
+                "model": self.model_name,
+                "stages": self.plan.iter().map(|&(c, a, b)| json!({
+                    "node": id(c), "layers": [a, b],
+                })).collect::<Vec<_>>(),
+            },
+            "session": { "id": SESSION, "step": self.step, "tokens": self.tokens },
+        })
+    }
+
+    /// Log `event` with the full state, after a state change.
+    fn transition(&self, event: &str, mut fields: Value) {
+        fields["state"] = self.snapshot();
+        emit(event, fields);
+    }
+
+    fn node_mut(&mut self, conn: u64) -> &mut Node {
+        self.nodes
+            .iter_mut()
+            .find(|n| n.conn == conn)
+            .expect("a message from a node that never said Hello")
+    }
+
+    fn name(&self, conn: u64) -> String {
+        self.nodes
+            .iter()
+            .find(|n| n.conn == conn)
+            .map_or_else(|| format!("conn-{conn}"), |n| n.id.clone())
+    }
+
+    /// The next message from any node. A node hanging up is an error.
+    async fn next(&mut self) -> Result<(u64, node_msg::Msg), String> {
+        loop {
+            match self.events.recv().await {
+                Some(Event::Connected(conn, tx)) => {
+                    self.links.insert(conn, tx);
+                }
+                Some(Event::Msg(conn, msg)) => {
+                    let mut fields = msg.summary();
+                    fields["node"] = self.name(conn).into();
+                    emit("msg_in", fields);
+                    let Some(msg) = msg.msg else { continue };
+                    return Ok((conn, msg));
+                }
+                Some(Event::Closed(conn, error)) => {
+                    return Err(format!(
+                        "{} disconnected{}",
+                        self.name(conn),
+                        error.map(|e| format!(": {e}")).unwrap_or_default()
+                    ));
+                }
+                None => return Err("the gRPC server stopped".into()),
+            }
+        }
+    }
+
+    async fn next_from(&mut self, from: u64) -> Result<node_msg::Msg, String> {
+        let (conn, msg) = self.next().await?;
+        if conn != from {
+            return Err(format!(
+                "expected a message from {}, got {} from {}",
+                self.name(from),
+                kind(&msg),
+                self.name(conn)
+            ));
+        }
+        Ok(msg)
+    }
+
+    async fn send(&self, conn: u64, msg: orch_msg::Msg) -> Result<(), String> {
+        let msg = OrchMsg { msg: Some(msg) };
+        let mut fields = msg.summary();
+        fields["node"] = self.name(conn).into();
+        emit("msg_out", fields);
+        self.links
+            .get(&conn)
+            .ok_or_else(|| format!("no stream to {}", self.name(conn)))?
+            .send(Ok(msg))
+            .await
+            .map_err(|_| format!("{} hung up", self.name(conn)))
+    }
+
+    /// One pass through every stage; the last returns the next token.
+    async fn forward_step(
+        &mut self,
+        input: forward::Input,
+        pos_start: i32,
+    ) -> Result<(nodea_pipeline::proto::Token, u32), String> {
+        self.step += 1;
+        let mut input = input;
+        let mut n_tokens = 1;
+        for (i, &(conn, _, _)) in self.plan.clone().iter().enumerate() {
+            self.send(
+                conn,
+                orch_msg::Msg::Forward(Forward {
+                    session_id: SESSION.into(),
+                    step: self.step,
+                    pos_start,
+                    input: Some(input),
+                }),
+            )
+            .await?;
+            let result = match self.next_from(conn).await? {
+                node_msg::Msg::ForwardResult(r) => r,
+                other => return Err(format!("expected ForwardResult, got {}", kind(&other))),
+            };
+            let ForwardResult {
+                step,
+                output,
+                error,
+                ..
+            } = result;
+            if !error.is_empty() {
+                return Err(format!("{} failed step {step}: {error}", self.name(conn)));
+            }
+            if step != self.step {
+                return Err(format!("expected step {}, got {step}", self.step));
+            }
+            let last = i + 1 == self.plan.len();
+            match output {
+                Some(forward_result::Output::Hidden(Hidden { data, n_tokens: n })) if !last => {
+                    n_tokens = n;
+                    input = forward::Input::Hidden(Hidden { data, n_tokens: n });
+                }
+                Some(forward_result::Output::Token(token)) if last => return Ok((token, n_tokens)),
+                other => {
+                    let what = match other {
+                        Some(forward_result::Output::Hidden(_)) => "a hidden state",
+                        Some(forward_result::Output::Token(_)) => "a token",
+                        None => "nothing",
+                    };
+                    return Err(format!("{} unexpectedly returned {what}", self.name(conn)));
+                }
+            }
+        }
+        Err("the plan has no stages".into())
+    }
+}

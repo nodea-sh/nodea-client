@@ -3,7 +3,52 @@
 //! between them.
 
 pub mod gguf;
+pub mod log;
 pub mod stage;
+
+/// Generated from `protos/pipeline.proto`.
+pub mod proto {
+    tonic::include_proto!("nodea.pipeline.v1");
+
+    use prost::Message;
+    use serde_json::{json, Value};
+
+    /// What a message log line shows: type, session, step and encoded size,
+    /// never the payload.
+    pub fn summary(kind: &str, session: &str, step: u32, bytes: usize) -> Value {
+        json!({ "type": kind, "session": session, "step": step, "bytes": bytes })
+    }
+
+    impl NodeMsg {
+        pub fn summary(&self) -> Value {
+            use node_msg::Msg;
+            let bytes = self.encoded_len();
+            match &self.msg {
+                Some(Msg::Hello(_)) => summary("Hello", "", 0, bytes),
+                Some(Msg::ModelInfo(_)) => summary("ModelInfo", "", 0, bytes),
+                Some(Msg::ShardStatus(_)) => summary("ShardStatus", "", 0, bytes),
+                Some(Msg::ForwardResult(r)) => {
+                    summary("ForwardResult", &r.session_id, r.step, bytes)
+                }
+                None => summary("Empty", "", 0, bytes),
+            }
+        }
+    }
+
+    impl OrchMsg {
+        pub fn summary(&self) -> Value {
+            use orch_msg::Msg;
+            let bytes = self.encoded_len();
+            match &self.msg {
+                Some(Msg::DescribeModel(_)) => summary("DescribeModel", "", 0, bytes),
+                Some(Msg::LoadShard(_)) => summary("LoadShard", "", 0, bytes),
+                Some(Msg::Forward(f)) => summary("Forward", &f.session_id, f.step, bytes),
+                Some(Msg::EndSession(e)) => summary("EndSession", &e.session_id, 0, bytes),
+                None => summary("Empty", "", 0, bytes),
+            }
+        }
+    }
+}
 
 use llama_cpp_4::llama_backend::LlamaBackend;
 use llama_cpp_4::model::params::LlamaModelParams;
