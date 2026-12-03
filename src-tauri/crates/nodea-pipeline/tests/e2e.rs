@@ -1,6 +1,7 @@
 //! End to end: the orchestrator and two nodes as separate processes, followed
-//! through their logs, and the generated tokens checked against the full model
-//! run in this process.
+//! through their logs. Once the shards are loaded the orchestrator runs several
+//! requests, and each one's tokens are checked against the full model run in
+//! this process.
 //!
 //! Runs only with `NODEA_PIPELINE_E2E=1` (see `make pipeline-e2e`);
 //! `NODEA_PIPELINE_MODEL` picks the pinned model (default `smoke`). Each run
@@ -15,7 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const PROMPT: &str = "The capital of France is";
+/// Run one after another on the same loaded shards, each in its own session.
+const PROMPTS: [&str; 3] = [
+    "The capital of France is",
+    "Write a short poem about the sea:",
+    "def fibonacci(n):",
+];
 const MAX_TOKENS: usize = 32;
 const NODES: [&str; 2] = ["node-a", "node-b"];
 
@@ -98,12 +104,13 @@ impl Run {
             .count()
     }
 
-    fn last(&self, proc_name: &str, event: &str) -> Option<&Value> {
+    fn all(&self, proc_name: &str, event: &str) -> Vec<&Value> {
         self.procs
             .iter()
             .filter(|p| p.name == proc_name)
             .flat_map(|p| &p.events)
-            .rfind(|e| e["event"] == event)
+            .filter(|e| e["event"] == event)
+            .collect()
     }
 
     /// Wait until `proc_name` has logged `event` `n` times. Fails on a
@@ -197,23 +204,26 @@ fn first_difference(a: &[i64], b: &[i64]) -> Option<usize> {
     (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i))
 }
 
-fn pipeline(run: &mut Run, model: &str) -> Result<Vec<i64>, String> {
+/// Every request's generated tokens, in prompt order.
+fn pipeline(run: &mut Run, model: &str) -> Result<Vec<Vec<i64>>, String> {
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     let max_tokens = MAX_TOKENS.to_string();
+    let mut args = vec![
+        "--listen",
+        &listen,
+        "--model",
+        model,
+        "--max-tokens",
+        &max_tokens,
+    ];
+    for prompt in PROMPTS {
+        args.extend(["--prompt", prompt]);
+    }
     run.spawn(
         "orchestrator",
         env!("CARGO_BIN_EXE_pipeline-orchestrator"),
-        &[
-            "--listen",
-            &listen,
-            "--model",
-            model,
-            "--prompt",
-            PROMPT,
-            "--max-tokens",
-            &max_tokens,
-        ],
+        &args,
     );
     run.milestone("orchestrator", "listening", 1, Duration::from_secs(30))?;
 
@@ -239,20 +249,35 @@ fn pipeline(run: &mut Run, model: &str) -> Result<Vec<i64>, String> {
     run.milestone(o, "node_connected", 2, Duration::from_secs(30))?;
     run.milestone(o, "plan_created", 1, Duration::from_secs(120))?;
     run.milestone(o, "shard_ready", 2, Duration::from_secs(300))?;
-    run.milestone(o, "prefill_done", 1, Duration::from_secs(60))?;
-    run.milestone(o, "token", 2, Duration::from_secs(60))?;
-    run.milestone(o, "generation_done", 1, Duration::from_secs(300))?;
+    for n in 1..=PROMPTS.len() {
+        run.milestone(o, "request", n, Duration::from_secs(60))?;
+        run.milestone(o, "prefill_done", n, Duration::from_secs(60))?;
+        run.milestone(o, "generation_done", n, Duration::from_secs(300))?;
+    }
+    run.milestone(o, "all_done", 1, Duration::from_secs(30))?;
     run.finish(Duration::from_secs(30))?;
 
-    let done = run.last(o, "generation_done").expect("seen above");
-    eprintln!(
-        "  generated {:?} in {} ms (prefill {:.1} ms, {:.1} ms/token)",
-        done["text"], done["ms"], done["prefill_ms"], done["decode_ms_per_token"]
-    );
-    done["tokens"]
-        .as_array()
-        .and_then(|t| t.iter().map(Value::as_i64).collect())
-        .ok_or_else(|| format!("generation_done has no token list: {done}"))
+    let done = run.all(o, "generation_done");
+    let mut tokens = Vec::new();
+    for (prompt, done) in PROMPTS.iter().zip(done) {
+        if done["prompt"] != *prompt {
+            return Err(format!("expected a response to {prompt:?}, got {done}"));
+        }
+        eprintln!(
+            "  request  {prompt:?}\n  response {:?}\n           {} ms (prefill {:.1} ms, {:.1} ms/token)",
+            done["text"].as_str().unwrap_or_default(),
+            done["ms"],
+            done["prefill_ms"].as_f64().unwrap_or_default(),
+            done["decode_ms_per_token"].as_f64().unwrap_or_default()
+        );
+        tokens.push(
+            done["tokens"]
+                .as_array()
+                .and_then(|t| t.iter().map(Value::as_i64).collect())
+                .ok_or_else(|| format!("generation_done has no token list: {done}"))?,
+        );
+    }
+    Ok(tokens)
 }
 
 #[test]
@@ -284,22 +309,25 @@ fn two_nodes_generate_what_the_full_model_does() {
         }
     };
 
+    // The reference: each prompt on the full model, from an empty KV cache.
     let full = load_model(&path).unwrap();
-    let mut stage = [Stage::new(&full, true, true).unwrap()];
-    let expected: Vec<i64> = generate(&mut stage, PROMPT, MAX_TOKENS)
-        .unwrap()
-        .into_iter()
-        .map(i64::from)
-        .collect();
-    if let Some(i) = first_difference(&expected, &actual) {
-        run.dump();
-        panic!(
-            "pipelined tokens differ from the full model at index {i}\n  full:      {expected:?}\n  pipelined: {actual:?}"
-        );
+    for (prompt, actual) in PROMPTS.iter().zip(&actual) {
+        let mut stage = [Stage::new(&full, true, true).unwrap()];
+        let expected: Vec<i64> = generate(&mut stage, prompt, MAX_TOKENS)
+            .unwrap()
+            .into_iter()
+            .map(i64::from)
+            .collect();
+        if let Some(i) = first_difference(&expected, actual) {
+            run.dump();
+            panic!(
+                "{prompt:?}: pipelined tokens differ from the full model at index {i}\n  full:      {expected:?}\n  pipelined: {actual:?}"
+            );
+        }
     }
     eprintln!(
-        "  {} tokens equal the full model's; run dir {}",
-        actual.len(),
+        "  {} requests equal the full model's tokens; run dir {}",
+        PROMPTS.len(),
         run.dir.display()
     );
 }

@@ -1,8 +1,9 @@
 //! The thin orchestrator: waits for two nodes, splits the model's layers
-//! between them, then generates one prompt, relaying hidden states from the
-//! first node to the second.
+//! between them, then generates each prompt in turn on the loaded shards,
+//! relaying hidden states from the first node to the second. Each prompt is
+//! its own session, so it starts from an empty KV cache.
 //!
-//!   pipeline-orchestrator --listen 127.0.0.1:50051 --model smoke --prompt "..." --max-tokens 16
+//!   pipeline-orchestrator --listen 127.0.0.1:50051 --model smoke --prompt "..." [--prompt "..."] --max-tokens 16
 
 use nodea_inference::test_models;
 use nodea_pipeline::log::emit;
@@ -21,19 +22,18 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response, Status as GrpcStatus, Streaming};
 
 const N_NODES: usize = 2;
-const SESSION: &str = "s1";
 
 struct Args {
     listen: SocketAddr,
     model: String,
-    prompt: String,
+    prompts: Vec<String>,
     max_tokens: usize,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut listen = None;
     let mut model = None;
-    let mut prompt = None;
+    let mut prompts = Vec::new();
     let mut max_tokens = 16;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -41,7 +41,7 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "--listen" => listen = Some(value.parse().map_err(|e| format!("--listen: {e}"))?),
             "--model" => model = Some(value),
-            "--prompt" => prompt = Some(value),
+            "--prompt" => prompts.push(value),
             "--max-tokens" => {
                 max_tokens = value.parse().map_err(|e| format!("--max-tokens: {e}"))?
             }
@@ -51,7 +51,11 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         listen: listen.ok_or("--listen is required")?,
         model: model.ok_or("--model is required")?,
-        prompt: prompt.ok_or("--prompt is required")?,
+        prompts: if prompts.is_empty() {
+            return Err("--prompt is required".into());
+        } else {
+            prompts
+        },
         max_tokens,
     })
 }
@@ -61,7 +65,7 @@ async fn main() {
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("{e}\nusage: pipeline-orchestrator --listen ADDR --model NAME --prompt TEXT [--max-tokens N]");
+            eprintln!("{e}\nusage: pipeline-orchestrator --listen ADDR --model NAME --prompt TEXT [--prompt TEXT ...] [--max-tokens N]");
             std::process::exit(2);
         }
     };
@@ -142,8 +146,10 @@ async fn run(args: Args) -> Result<(), String> {
         nodes: Vec::new(),
         plan: Vec::new(),
         model_name: args.model.clone(),
+        session: String::new(),
         tokens: Vec::new(),
         step: 0,
+        requests_done: 0,
     };
     orch.transition("listening", json!({ "addr": addr.to_string() }));
 
@@ -247,53 +253,17 @@ async fn run(args: Args) -> Result<(), String> {
         }
     }
 
-    // 5 and 6. Prefill, then one token at a time.
-    let started = Instant::now();
-    let mut input = forward::Input::PromptText(args.prompt.clone());
-    let mut pos = 0;
-    let mut text = String::new();
-    let mut prefill_ms = 0.0;
-    let mut decode_ms = Vec::new();
-    while orch.tokens.len() < args.max_tokens {
-        let step_started = Instant::now();
-        let (token, n_tokens) = orch.forward_step(input, pos).await?;
-        let ms = step_started.elapsed().as_secs_f64() * 1000.0;
-        pos += n_tokens as i32;
-        orch.tokens.push(token.id);
-        text.push_str(&token.piece);
-        if orch.step == 1 {
-            prefill_ms = ms;
-            orch.transition("prefill_done", json!({ "n_tokens": n_tokens, "ms": ms }));
-        } else {
-            decode_ms.push(ms);
-        }
-        orch.transition(
-            "token",
-            json!({ "id": token.id, "piece": token.piece, "is_eog": token.is_eog, "ms": ms }),
-        );
-        if token.is_eog {
-            break;
-        }
-        input = forward::Input::TokenId(token.id);
+    // 5 and 6. For each prompt: prefill, then one token at a time.
+    for (i, prompt) in args.prompts.iter().enumerate() {
+        orch.session = format!("s{}", i + 1);
+        orch.step = 0;
+        orch.tokens.clear();
+        orch.transition("request", json!({ "prompt": prompt }));
+        let done = orch.generate(prompt, args.max_tokens).await?;
+        orch.requests_done += 1;
+        orch.transition("generation_done", done);
     }
-
-    for &(conn, _, _) in &orch.plan.clone() {
-        orch.send(
-            conn,
-            orch_msg::Msg::EndSession(EndSession {
-                session_id: SESSION.into(),
-            }),
-        )
-        .await?;
-    }
-    let decode_avg = decode_ms.iter().sum::<f64>() / decode_ms.len().max(1) as f64;
-    orch.transition(
-        "generation_done",
-        json!({
-            "text": text, "tokens": orch.tokens, "ms": started.elapsed().as_millis() as u64,
-            "prefill_ms": prefill_ms, "decode_ms_per_token": decode_avg,
-        }),
-    );
+    orch.transition("all_done", json!({ "requests": orch.requests_done }));
 
     // Close the streams, so the nodes see a clean end, and wait for them to
     // hang up before exiting.
@@ -337,8 +307,11 @@ struct Orchestrator {
     /// (conn, layer_start, layer_end), in pipeline order.
     plan: Vec<(u64, u32, u32)>,
     model_name: String,
+    /// The current request's session.
+    session: String,
     tokens: Vec<i32>,
     step: u32,
+    requests_done: usize,
 }
 
 impl Orchestrator {
@@ -359,7 +332,8 @@ impl Orchestrator {
                     "node": id(c), "layers": [a, b],
                 })).collect::<Vec<_>>(),
             },
-            "session": { "id": SESSION, "step": self.step, "tokens": self.tokens },
+            "session": { "id": self.session, "step": self.step, "tokens": self.tokens },
+            "requests_done": self.requests_done,
         })
     }
 
@@ -435,6 +409,56 @@ impl Orchestrator {
             .map_err(|_| format!("{} hung up", self.name(conn)))
     }
 
+    /// Generate `prompt` in the current session until an end-of-generation
+    /// token or `max_tokens`, then end the session on every node. Returns the
+    /// `generation_done` fields: the prompt, the response text and timings.
+    async fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<Value, String> {
+        let started = Instant::now();
+        let mut input = forward::Input::PromptText(prompt.to_string());
+        let mut pos = 0;
+        let mut text = String::new();
+        let mut prefill_ms = 0.0;
+        let mut decode_ms = Vec::new();
+        while self.tokens.len() < max_tokens {
+            let step_started = Instant::now();
+            let (token, n_tokens) = self.forward_step(input, pos).await?;
+            let ms = step_started.elapsed().as_secs_f64() * 1000.0;
+            pos += n_tokens as i32;
+            self.tokens.push(token.id);
+            text.push_str(&token.piece);
+            if self.step == 1 {
+                prefill_ms = ms;
+                self.transition("prefill_done", json!({ "n_tokens": n_tokens, "ms": ms }));
+            } else {
+                decode_ms.push(ms);
+            }
+            self.transition(
+                "token",
+                json!({ "id": token.id, "piece": token.piece, "is_eog": token.is_eog, "ms": ms }),
+            );
+            if token.is_eog {
+                break;
+            }
+            input = forward::Input::TokenId(token.id);
+        }
+
+        for &(conn, _, _) in &self.plan.clone() {
+            self.send(
+                conn,
+                orch_msg::Msg::EndSession(EndSession {
+                    session_id: self.session.clone(),
+                }),
+            )
+            .await?;
+        }
+        let decode_avg = decode_ms.iter().sum::<f64>() / decode_ms.len().max(1) as f64;
+        Ok(json!({
+            "prompt": prompt, "text": text, "tokens": self.tokens,
+            "ms": started.elapsed().as_millis() as u64,
+            "prefill_ms": prefill_ms, "decode_ms_per_token": decode_avg,
+        }))
+    }
+
     /// One pass through every stage; the last returns the next token.
     async fn forward_step(
         &mut self,
@@ -448,7 +472,7 @@ impl Orchestrator {
             self.send(
                 conn,
                 orch_msg::Msg::Forward(Forward {
-                    session_id: SESSION.into(),
+                    session_id: self.session.clone(),
                     step: self.step,
                     pos_start,
                     input: Some(input),
