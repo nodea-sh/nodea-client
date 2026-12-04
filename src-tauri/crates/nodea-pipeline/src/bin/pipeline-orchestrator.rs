@@ -3,7 +3,13 @@
 //! relaying hidden states from the first node to the second. Each prompt is
 //! its own session, so it starts from an empty KV cache.
 //!
-//!   pipeline-orchestrator --listen 127.0.0.1:50051 --model smoke --prompt "..." [--prompt "..."] --max-tokens 16
+//! Each request carries a simulated one-way latency between the orchestrator
+//! and each node (it may run in the cloud, or in the customer's LAN): the
+//! orchestrator waits that long before sending every `Forward` and after
+//! receiving every `ForwardResult`, as if each message crossed a link that
+//! slow. Bandwidth is not simulated.
+//!
+//!   pipeline-orchestrator --listen 127.0.0.1:50051 --model smoke --request "0:..." [--request "25:..."] --max-tokens 16
 
 use nodea_inference::test_models;
 use nodea_pipeline::log::emit;
@@ -26,14 +32,37 @@ const N_NODES: usize = 2;
 struct Args {
     listen: SocketAddr,
     model: String,
-    prompts: Vec<String>,
+    requests: Vec<GenRequest>,
     max_tokens: usize,
+}
+
+/// `--request MS:PROMPT`: a prompt and the one-way latency, in milliseconds,
+/// between the orchestrator and each node.
+struct GenRequest {
+    latency: Duration,
+    prompt: String,
+}
+
+fn parse_request(value: &str) -> Result<GenRequest, String> {
+    let (ms, prompt) = value
+        .split_once(':')
+        .ok_or_else(|| format!("--request {value:?}: expected MS:PROMPT"))?;
+    let ms: f64 = ms
+        .parse()
+        .map_err(|e| format!("--request {value:?}: latency: {e}"))?;
+    if !ms.is_finite() || ms < 0.0 || prompt.is_empty() {
+        return Err(format!("--request {value:?}: expected MS:PROMPT, MS >= 0"));
+    }
+    Ok(GenRequest {
+        latency: Duration::from_secs_f64(ms / 1000.0),
+        prompt: prompt.to_string(),
+    })
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut listen = None;
     let mut model = None;
-    let mut prompts = Vec::new();
+    let mut requests = Vec::new();
     let mut max_tokens = 16;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -41,7 +70,7 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "--listen" => listen = Some(value.parse().map_err(|e| format!("--listen: {e}"))?),
             "--model" => model = Some(value),
-            "--prompt" => prompts.push(value),
+            "--request" => requests.push(parse_request(&value)?),
             "--max-tokens" => {
                 max_tokens = value.parse().map_err(|e| format!("--max-tokens: {e}"))?
             }
@@ -51,10 +80,10 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         listen: listen.ok_or("--listen is required")?,
         model: model.ok_or("--model is required")?,
-        prompts: if prompts.is_empty() {
-            return Err("--prompt is required".into());
+        requests: if requests.is_empty() {
+            return Err("--request is required".into());
         } else {
-            prompts
+            requests
         },
         max_tokens,
     })
@@ -65,7 +94,7 @@ async fn main() {
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("{e}\nusage: pipeline-orchestrator --listen ADDR --model NAME --prompt TEXT [--prompt TEXT ...] [--max-tokens N]");
+            eprintln!("{e}\nusage: pipeline-orchestrator --listen ADDR --model NAME --request MS:PROMPT [--request MS:PROMPT ...] [--max-tokens N]");
             std::process::exit(2);
         }
     };
@@ -147,6 +176,7 @@ async fn run(args: Args) -> Result<(), String> {
         plan: Vec::new(),
         model_name: args.model.clone(),
         session: String::new(),
+        latency: Duration::ZERO,
         tokens: Vec::new(),
         step: 0,
         requests_done: 0,
@@ -254,12 +284,19 @@ async fn run(args: Args) -> Result<(), String> {
     }
 
     // 5 and 6. For each prompt: prefill, then one token at a time.
-    for (i, prompt) in args.prompts.iter().enumerate() {
+    for (i, request) in args.requests.iter().enumerate() {
+        let prompt = &request.prompt;
         orch.session = format!("s{}", i + 1);
         orch.step = 0;
+        orch.latency = request.latency;
         orch.tokens.clear();
-        orch.transition("request", json!({ "prompt": prompt }));
-        let done = orch.generate(prompt, args.max_tokens).await?;
+        let latency_ms = request.latency.as_secs_f64() * 1000.0;
+        orch.transition(
+            "request",
+            json!({ "prompt": prompt, "latency_ms": latency_ms }),
+        );
+        let mut done = orch.generate(prompt, args.max_tokens).await?;
+        done["latency_ms"] = latency_ms.into();
         orch.requests_done += 1;
         orch.transition("generation_done", done);
     }
@@ -309,6 +346,9 @@ struct Orchestrator {
     model_name: String,
     /// The current request's session.
     session: String,
+    /// Simulated one-way latency to each node, paid by every `Forward` and
+    /// `ForwardResult`.
+    latency: Duration,
     tokens: Vec<i32>,
     step: u32,
     requests_done: usize,
@@ -459,6 +499,13 @@ impl Orchestrator {
         }))
     }
 
+    /// The simulated time a `Forward` or `ForwardResult` spends on the wire.
+    async fn delay(&self) {
+        if !self.latency.is_zero() {
+            tokio::time::sleep(self.latency).await;
+        }
+    }
+
     /// One pass through every stage; the last returns the next token.
     async fn forward_step(
         &mut self,
@@ -469,6 +516,7 @@ impl Orchestrator {
         let mut input = input;
         let mut n_tokens = 1;
         for (i, &(conn, _, _)) in self.plan.clone().iter().enumerate() {
+            self.delay().await;
             self.send(
                 conn,
                 orch_msg::Msg::Forward(Forward {
@@ -483,6 +531,7 @@ impl Orchestrator {
                 node_msg::Msg::ForwardResult(r) => r,
                 other => return Err(format!("expected ForwardResult, got {}", kind(&other))),
             };
+            self.delay().await;
             let ForwardResult {
                 step,
                 output,
@@ -513,5 +562,24 @@ impl Orchestrator {
             }
         }
         Err("the plan has no stages".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_is_the_latency_then_the_prompt() {
+        let r = parse_request("2.5:def f(n):").unwrap();
+        assert_eq!(r.latency, Duration::from_micros(2500));
+        assert_eq!(r.prompt, "def f(n):");
+    }
+
+    #[test]
+    fn a_request_needs_a_valid_latency_and_a_prompt() {
+        for bad in ["no latency", "x:prompt", "-1:prompt", "5:"] {
+            assert!(parse_request(bad).is_err(), "{bad}");
+        }
     }
 }

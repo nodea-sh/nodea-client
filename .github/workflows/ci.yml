@@ -88,7 +88,8 @@ jobs:
           key: cargo-inference-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-inference-
 
-      # About 1.5 GB for all four models. The key is the manifest, so a
+      # About 1.5 GB for the four models the suite uses (`medium` is only for
+      # the local pipeline e2e). The key is the manifest, so a
       # change to a pinned model refetches.
       - uses: actions/cache@v4
         with:
@@ -97,7 +98,7 @@ jobs:
 
       - name: Fetch test models
         working-directory: src-tauri
-        run: cargo run -p nodea-inference --bin fetch-test-models
+        run: cargo run -p nodea-inference --bin fetch-test-models -- --only smoke,tools,lfm2,gemma3
 
       - name: cargo test -p nodea-inference
         working-directory: src-tauri
@@ -135,7 +136,7 @@ jobs:
 
       - name: Fetch test models
         working-directory: src-tauri
-        run: cargo run -p nodea-inference --bin fetch-test-models
+        run: cargo run -p nodea-inference --bin fetch-test-models -- --only smoke,tools,lfm2,gemma3
 
       - name: cargo test -p nodea-inference --features metal
         working-directory: src-tauri
@@ -191,7 +192,7 @@ jobs:
 
       - name: Fetch test models
         working-directory: src-tauri
-        run: cargo run -p nodea-inference --features vulkan --bin fetch-test-models
+        run: cargo run -p nodea-inference --features vulkan --bin fetch-test-models -- --only smoke,tools,lfm2,gemma3
 
       - name: cargo test -p nodea-inference --features vulkan (CPU path)
         working-directory: src-tauri
