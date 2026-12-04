@@ -1,0 +1,98 @@
+// Prototype only: pipeline-parallel inference across nodes, driven by an
+// orchestrator (src-tauri/crates/nodea-pipeline). Not part of the backend
+// contract in service.proto.
+syntax = "proto3";
+
+package nodea.pipeline.v1;
+
+service Pipeline {
+  // The node dials the orchestrator and keeps this stream open.
+  rpc Connect(stream NodeMsg) returns (stream OrchMsg);
+}
+
+// Node -> orchestrator.
+message NodeMsg {
+  oneof msg {
+    Hello hello = 1;
+    ShardStatus shard_status = 3;
+    ForwardResult forward_result = 4;
+  }
+}
+
+// The orchestrator plans from the memory a node reports, as the backend does
+// (backend/memory_budget.py).
+message Hello {
+  string node_id = 1;
+  uint64 total_mem_mb = 2;
+  // The GPU's memory, 0 when there is none (the CPU and system RAM bind).
+  uint64 accelerator_mem_mb = 3;
+}
+
+message ShardStatus {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    DOWNLOADING = 1;
+    LOADING = 3;
+    READY = 4;
+    FAILED = 5;
+  }
+  Status status = 1;
+  float progress = 2;
+  string error = 3;
+}
+
+// Hidden states: n_tokens rows of n_embd f32, row-major, little-endian.
+message Hidden {
+  bytes data = 1;
+  uint32 n_tokens = 2;
+}
+
+message Token {
+  int32 id = 1;
+  string piece = 2;
+  bool is_eog = 3;
+}
+
+message ForwardResult {
+  string session_id = 1;
+  uint32 step = 2;
+  oneof output {
+    Hidden hidden = 3;
+    Token token = 4;
+  }
+  string error = 5;
+}
+
+// Orchestrator -> node.
+message OrchMsg {
+  oneof msg {
+    LoadShard load_shard = 2;
+    Forward forward = 3;
+    EndSession end_session = 4;
+  }
+}
+
+message LoadShard {
+  string repo = 1;
+  string file = 2;
+  string revision = 3;
+  uint32 layer_start = 4;
+  uint32 layer_end = 5;
+  bool is_first = 6;
+  bool is_last = 7;
+}
+
+message Forward {
+  string session_id = 1;
+  uint32 step = 2;
+  int32 pos_start = 3;
+  oneof input {
+    string prompt_text = 4;
+    int32 token_id = 5;
+    Hidden hidden = 6;
+  }
+}
+
+message EndSession {
+  string session_id = 1;
+}

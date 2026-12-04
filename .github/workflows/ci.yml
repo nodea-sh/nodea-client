@@ -88,7 +88,8 @@ jobs:
           key: cargo-inference-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-inference-
 
-      # About 1.5 GB for all four models. The key is the manifest, so a
+      # About 1.5 GB for the four models the suite uses (`medium` is only for
+      # the local pipeline e2e). The key is the manifest, so a
       # change to a pinned model refetches.
       - uses: actions/cache@v4
         with:
@@ -97,13 +98,24 @@ jobs:
 
       - name: Fetch test models
         working-directory: src-tauri
-        run: cargo run -p nodea-inference --bin fetch-test-models
+        run: cargo run -p nodea-inference --bin fetch-test-models -- --only smoke,tools,lfm2,gemma3
 
       - name: cargo test -p nodea-inference
         working-directory: src-tauri
         env:
           NODEA_REQUIRE_TEST_MODELS: '1'
         run: cargo test -p nodea-inference
+
+      # The pipeline prototype on the same models: slices run as stages in
+      # one process against the full model, and headers and slices read from
+      # Hugging Face by range against the files above. Its e2e (separate
+      # processes) stays local: make pipeline-e2e.
+      - name: cargo test -p nodea-pipeline
+        working-directory: src-tauri
+        env:
+          NODEA_REQUIRE_TEST_MODELS: '1'
+          NODEA_PIPELINE_NETWORK: '1'
+        run: cargo test -p nodea-pipeline
 
       - name: Disk usage
         if: always()
@@ -135,7 +147,7 @@ jobs:
 
       - name: Fetch test models
         working-directory: src-tauri
-        run: cargo run -p nodea-inference --bin fetch-test-models
+        run: cargo run -p nodea-inference --bin fetch-test-models -- --only smoke,tools,lfm2,gemma3
 
       - name: cargo test -p nodea-inference --features metal
         working-directory: src-tauri
@@ -191,7 +203,7 @@ jobs:
 
       - name: Fetch test models
         working-directory: src-tauri
-        run: cargo run -p nodea-inference --features vulkan --bin fetch-test-models
+        run: cargo run -p nodea-inference --features vulkan --bin fetch-test-models -- --only smoke,tools,lfm2,gemma3
 
       - name: cargo test -p nodea-inference --features vulkan (CPU path)
         working-directory: src-tauri

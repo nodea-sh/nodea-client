@@ -1,0 +1,37 @@
+[package]
+name = "nodea-pipeline"
+version = "0.1.0"
+description = "Prototype: one model split by layer range across nodes, driven by a thin orchestrator"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nodea-inference = { path = "../nodea-inference" }
+# Pinned exactly, as in nodea-inference: the API breaks between minor
+# versions. Never `prebuilt` or `native`.
+llama-cpp-4 = { version = "=0.11.0", default-features = false }
+# For llama_log_set only.
+llama-cpp-sys-4 = { version = "=0.11.0", default-features = false }
+tonic = "0.11"
+prost = "0.12"
+tokio = { version = "1", features = ["full"] }
+# Range requests for a model's GGUF header; the same version as nodea-inference.
+reqwest = "0.11"
+tokio-stream = { version = "0.1", features = ["net"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+# Metal on macOS, as in the app: every layer runs on the GPU there.
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-4 = { version = "=0.11.0", default-features = false, features = ["metal"] }
+
+[build-dependencies]
+tonic-build = "0.11"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+tempfile = "3.8"
+# Names e2e run directories by local time.
+chrono = "0.4"

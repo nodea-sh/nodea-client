@@ -1,4 +1,5 @@
-# Pinned test models for the inference contract suite. All public, none gated.
+# Pinned test models for the inference contract suite and the pipeline e2e
+# (`make pipeline-e2e`). All public, none gated.
 #
 #   cargo run -p nodea-inference --bin fetch-test-models -- [--only smoke,tools]
 #
@@ -35,3 +36,11 @@ file     = "gemma-3-1b-it-Q4_K_M.gguf"
 size     = 806058240
 sha256   = "8ccc5cd1f1b3602548715ae25a66ed73fd5dc68a210412eea643eb20eb75a135"
 arch     = "gemma3"
+
+[medium]  # pipeline e2e only: same architecture as tools, about three times the size
+repo     = "unsloth/Qwen3-1.7B-GGUF"
+revision = "d7f544eead698dbd1f15126ef60b45a1e1933222"
+file     = "Qwen3-1.7B-Q4_K_M.gguf"
+size     = 1107409472
+sha256   = "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
+arch     = "qwen3"
