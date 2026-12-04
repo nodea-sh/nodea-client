@@ -14,28 +14,24 @@ service Pipeline {
 message NodeMsg {
   oneof msg {
     Hello hello = 1;
-    ModelInfo model_info = 2;
     ShardStatus shard_status = 3;
     ForwardResult forward_result = 4;
   }
 }
 
+// The orchestrator plans from the memory a node reports, as the backend does
+// (backend/memory_budget.py).
 message Hello {
   string node_id = 1;
   uint64 total_mem_mb = 2;
-}
-
-message ModelInfo {
-  uint32 n_layer = 1;
-  uint32 n_embd = 2;
-  string arch = 3;
+  // The GPU's memory, 0 when there is none (the CPU and system RAM bind).
+  uint64 accelerator_mem_mb = 3;
 }
 
 message ShardStatus {
   enum Status {
     STATUS_UNSPECIFIED = 0;
     DOWNLOADING = 1;
-    SLICING = 2;
     LOADING = 3;
     READY = 4;
     FAILED = 5;
@@ -70,17 +66,10 @@ message ForwardResult {
 // Orchestrator -> node.
 message OrchMsg {
   oneof msg {
-    DescribeModel describe_model = 1;
     LoadShard load_shard = 2;
     Forward forward = 3;
     EndSession end_session = 4;
   }
-}
-
-message DescribeModel {
-  string repo = 1;
-  string file = 2;
-  string revision = 3;
 }
 
 message LoadShard {

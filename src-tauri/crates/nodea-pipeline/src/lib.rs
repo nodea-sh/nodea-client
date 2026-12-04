@@ -4,6 +4,8 @@
 
 pub mod gguf;
 pub mod log;
+pub mod plan;
+pub mod remote;
 pub mod stage;
 
 /// Generated from `protos/pipeline.proto`.
@@ -25,7 +27,6 @@ pub mod proto {
             let bytes = self.encoded_len();
             match &self.msg {
                 Some(Msg::Hello(_)) => summary("Hello", "", 0, bytes),
-                Some(Msg::ModelInfo(_)) => summary("ModelInfo", "", 0, bytes),
                 Some(Msg::ShardStatus(_)) => summary("ShardStatus", "", 0, bytes),
                 Some(Msg::ForwardResult(r)) => {
                     summary("ForwardResult", &r.session_id, r.step, bytes)
@@ -40,7 +41,6 @@ pub mod proto {
             use orch_msg::Msg;
             let bytes = self.encoded_len();
             match &self.msg {
-                Some(Msg::DescribeModel(_)) => summary("DescribeModel", "", 0, bytes),
                 Some(Msg::LoadShard(_)) => summary("LoadShard", "", 0, bytes),
                 Some(Msg::Forward(f)) => summary("Forward", &f.session_id, f.step, bytes),
                 Some(Msg::EndSession(e)) => summary("EndSession", &e.session_id, 0, bytes),

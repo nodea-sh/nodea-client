@@ -1,6 +1,7 @@
 //! End to end: the orchestrator and two nodes as separate processes, followed
-//! through their logs, for every model in [`MODELS`]. Once the shards are
-//! loaded the orchestrator runs [`REQUESTS`], each with the orchestrator
+//! through their logs, for every model in [`MODELS`]. Each node starts with
+//! no model on disk and must download only its slice (checked from its log).
+//! Once the shards are loaded the orchestrator runs [`REQUESTS`], each with the orchestrator
 //! simulated in a different place (same machine, customer LAN, cloud), and
 //! each one's tokens are checked against the full model run in this process. The test ends with a table of tokens/s per request.
 //!
@@ -17,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Pinned models (`nodea-inference/tests/models.toml`), smallest first.
-const MODELS: [&str; 3] = ["smoke", "tools", "medium"];
+const MODELS: [&str; 5] = ["smoke", "lfm2", "tools", "gemma3", "medium"];
 
 /// Where the orchestrator runs relative to the nodes, and the one-way latency
 /// of the link between it and each node. Every `Forward` and `ForwardResult`
@@ -301,8 +302,10 @@ fn pipeline(run: &mut Run, model: &str) -> Result<Vec<Generated>, String> {
     run.milestone("orchestrator", "listening", 1, Duration::from_secs(30))?;
 
     let url = format!("http://{listen}");
-    let models_dir = nodea_inference::test_models::models_dir();
-    let models_dir = models_dir.to_str().unwrap();
+    // Empty, so each node downloads its slice from Hugging Face; removed
+    // when the run ends.
+    let slices = tempfile::tempdir().unwrap();
+    let models_dir = slices.path().to_str().unwrap();
     for id in NODES {
         run.spawn(
             id,
@@ -322,6 +325,22 @@ fn pipeline(run: &mut Run, model: &str) -> Result<Vec<Generated>, String> {
     run.milestone(o, "node_connected", 2, Duration::from_secs(30))?;
     run.milestone(o, "plan_created", 1, Duration::from_secs(120))?;
     run.milestone(o, "shard_ready", 2, Duration::from_secs(300))?;
+    for id in NODES {
+        let done = run.all(id, "download_done");
+        let [done] = done.as_slice() else {
+            return Err(format!("{id} logged {} download_done", done.len()));
+        };
+        let (bytes, of) = (done["bytes"].as_u64(), done["model_bytes"].as_u64());
+        match (bytes, of) {
+            (Some(bytes), Some(of)) if done["cached"] == false && bytes < of => eprintln!(
+                "  {id} downloaded {} of {} MiB in {} requests",
+                bytes >> 20,
+                of >> 20,
+                done["requests"]
+            ),
+            _ => return Err(format!("{id} did not download only its slice: {done}")),
+        }
+    }
     for n in 1..=REQUESTS.len() {
         run.milestone(o, "request", n, Duration::from_secs(60))?;
         run.milestone(o, "prefill_done", n, Duration::from_secs(60))?;

@@ -16,6 +16,8 @@ llama-cpp-sys-4 = { version = "=0.11.0", default-features = false }
 tonic = "0.11"
 prost = "0.12"
 tokio = { version = "1", features = ["full"] }
+# Range requests for a model's GGUF header; the same version as nodea-inference.
+reqwest = "0.11"
 tokio-stream = { version = "0.1", features = ["net"] }
 serde_json = "1.0"
 tracing = "0.1"

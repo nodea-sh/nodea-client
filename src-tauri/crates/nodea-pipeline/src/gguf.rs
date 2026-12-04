@@ -4,8 +4,10 @@
 //! `blk.*` tensors do not match `{arch}.block_count` exactly. So a slice is a
 //! new file that looks like a complete model of `b - a` layers: `blk.a..b`
 //! renamed to `blk.0..n`, `block_count = n`, every per-layer array KV cut to
-//! the same range, and every non-`blk.` tensor (`token_embd`, `output_norm`,
-//! `output`) kept. Tensor bytes are streamed file to file, never changed.
+//! the same range, the sliding-window layers written out where llama.cpp
+//! would work them out from the layer number ([`SWA_PATTERNS`]), and every
+//! non-`blk.` tensor (`token_embd`, `output_norm`, `output`) kept. Tensor
+//! bytes are streamed file to file, never changed.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -148,7 +150,7 @@ impl Header {
     /// Bytes tensor `i` takes in the data section, padding included. GGUF
     /// requires tensors to be laid out in info order, each at the previous
     /// one's end rounded up to the alignment, so this is the gap to the next.
-    fn padded_size(&self, i: usize) -> u64 {
+    pub fn padded_size(&self, i: usize) -> u64 {
         match self.tensors.get(i + 1) {
             Some(next) => next.offset - self.tensors[i].offset,
             None => align(
@@ -233,13 +235,21 @@ fn utf8(bytes: Vec<u8>) -> io::Result<String> {
 pub fn read_header(path: &Path) -> io::Result<Header> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let mut r = Reader {
-        inner: BufReader::new(file),
-        file_len,
-    };
+    parse_header(BufReader::new(file), file_len)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// The header of a `file_len` byte GGUF from its first bytes, e.g. a range
+/// download. Fails with `UnexpectedEof` when `prefix` ends inside the header.
+pub fn read_header_prefix(prefix: &[u8], file_len: u64) -> io::Result<Header> {
+    parse_header(io::Cursor::new(prefix), file_len)
+}
+
+fn parse_header<R: Read + Seek>(inner: R, file_len: u64) -> io::Result<Header> {
+    let mut r = Reader { inner, file_len };
 
     if &r.bytes::<4>()? != MAGIC {
-        return Err(invalid(format!("{} is not a GGUF file", path.display())));
+        return Err(invalid("not a GGUF file"));
     }
     let version = r.u32()?;
     if version != VERSION {
@@ -321,17 +331,112 @@ fn write_value(w: &mut impl Write, v: &Value) -> io::Result<()> {
 }
 
 /// `blk.{i}.rest` -> `Some((i, rest))`.
-fn block_index(name: &str) -> Option<(u64, &str)> {
+pub fn block_index(name: &str) -> Option<(u64, &str)> {
     let rest = name.strip_prefix("blk.")?;
     let (i, rest) = rest.split_once('.')?;
     Some((i.parse().ok()?, rest))
 }
 
-/// Write layers `start..end` of the model at `src` to `dst` as a complete
-/// `end - start` layer model. Written to a temporary name and renamed, so a
-/// file at `dst` is always whole.
-pub fn write_slice(src: &Path, dst: &Path, start: u64, end: u64) -> io::Result<()> {
-    let header = read_header(src)?;
+/// The architectures whose sliding-window layers llama.cpp picks from the
+/// layer number, as `(arch, n_pattern, dense_first)`: the defaults passed to
+/// `load_swa_pattern` in llama.cpp's `src/models/*.cpp` at the pinned version
+/// (llama-cpp-sys-4 0.11.0). A slice loaded as is would count from its own
+/// layer 0, so its sliding-window layers would be the wrong ones.
+const SWA_PATTERNS: &[(&str, u64, bool)] = &[
+    ("afmoe", 4, false),
+    ("cohere2", 4, false),
+    ("cohere2moe", 4, true),
+    ("exaone-moe", 4, false),
+    ("exaone4", 4, false),
+    ("gemma-embedding", 6, false),
+    ("gemma-embedding2", 6, false),
+    ("gemma2", 2, false),
+    ("gemma3", 6, false),
+    ("gemma3n", 5, false),
+    ("laguna", 4, true),
+    ("limite", 4, false),
+    ("llama4", 4, false),
+    ("mellum", 4, false),
+    ("modern-bert", 3, true),
+    ("muse-glimmer", 4, false),
+    ("olmo2", 4, false),
+    ("openai-moe", 2, false),
+    ("plamo3", 8, false),
+    ("smallthinker", 4, true),
+];
+
+/// For an architecture in [`SWA_PATTERNS`] whose file gives no per-layer
+/// array, which of the full model's `n_layer` layers use a sliding window,
+/// worked out as llama.cpp's `set_swa_pattern` does. llama.cpp reads this
+/// array, when present, instead of applying the rule.
+fn swa_pattern(header: &Header, arch: &str, n_layer: u64) -> Option<Vec<bool>> {
+    let &(_, default, dense_first) = SWA_PATTERNS.iter().find(|(a, ..)| *a == arch)?;
+    let n = match header.get(&format!("{arch}.attention.sliding_window_pattern")) {
+        Some(Value::Array { .. }) => return None, // cut with the other per-layer arrays
+        Some(v) => v.as_u64()?,
+        None => default,
+    };
+    Some(
+        (0..n_layer)
+            .map(|il| match (n, dense_first) {
+                (0, _) => true,
+                (n, true) => il % n != 0,
+                (n, false) => il % n < n - 1,
+            })
+            .collect(),
+    )
+}
+
+/// A slice of a model, before any tensor bytes are copied: the new file's
+/// header, then where each of its tensors' bytes come from in the source.
+#[derive(Debug, PartialEq)]
+pub struct SlicePlan {
+    /// The slice file starts with these bytes: its header, padded to the
+    /// alignment.
+    pub header: Vec<u8>,
+    /// What follows the header, in order.
+    pub pieces: Vec<Piece>,
+}
+
+/// `len` bytes from offset `src_start` of the source file, then `pad` zeros.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    pub src_start: u64,
+    pub len: u64,
+    pub pad: u64,
+}
+
+impl SlicePlan {
+    /// The source byte ranges to read, in order, each with the zeros that
+    /// follow it in the slice: pieces that follow one another in the source
+    /// with no zeros between them make one range. A typical model gives
+    /// three: `token_embd`, the layers, the output head.
+    pub fn ranges(&self) -> Vec<(std::ops::Range<u64>, u64)> {
+        let mut ranges: Vec<(std::ops::Range<u64>, u64)> = Vec::new();
+        for p in &self.pieces {
+            match ranges.last_mut() {
+                Some((r, 0)) if r.end == p.src_start => r.end += p.len,
+                _ => ranges.push((p.src_start..p.src_start + p.len, 0)),
+            }
+            ranges.last_mut().expect("pushed above").1 = p.pad;
+        }
+        ranges
+    }
+
+    /// Bytes read from the source.
+    pub fn source_bytes(&self) -> u64 {
+        self.pieces.iter().map(|p| p.len).sum()
+    }
+
+    /// Size of the slice file.
+    pub fn file_len(&self) -> u64 {
+        self.header.len() as u64 + self.pieces.iter().map(|p| p.len + p.pad).sum::<u64>()
+    }
+}
+
+/// Plan layers `start..end` of the model whose header is `header` as a
+/// complete `end - start` layer model.
+pub fn plan_slice(header: &Header, start: u64, end: u64) -> io::Result<SlicePlan> {
     let arch = header
         .arch()
         .ok_or_else(|| invalid("no general.architecture"))?
@@ -346,7 +451,7 @@ pub fn write_slice(src: &Path, dst: &Path, start: u64, end: u64) -> io::Result<(
     }
     let block_count_key = format!("{arch}.block_count");
 
-    let mut kvs = Vec::with_capacity(header.kvs.len());
+    let mut kvs = Vec::with_capacity(header.kvs.len() + 1);
     for (key, value) in &header.kvs {
         let value = match value {
             _ if *key == block_count_key => value.with_u64(end - start)?,
@@ -358,10 +463,25 @@ pub fn write_slice(src: &Path, dst: &Path, start: u64, end: u64) -> io::Result<(
         };
         kvs.push((key.clone(), value));
     }
+    if let Some(is_swa) = swa_pattern(header, &arch, n_old) {
+        let key = format!("{arch}.attention.sliding_window_pattern");
+        kvs.retain(|(k, _)| *k != key);
+        kvs.push((
+            key,
+            Value::Array {
+                elem_type: T_BOOL,
+                items: is_swa[start as usize..end as usize]
+                    .iter()
+                    .map(|&b| Value::Bool(b))
+                    .collect(),
+            },
+        ));
+    }
 
-    // (source index, new info). Offsets are laid out afresh: each tensor at
-    // the previous one's padded end.
+    // Offsets are laid out afresh: each tensor at the previous one's padded
+    // end.
     let mut kept = Vec::new();
+    let mut pieces = Vec::new();
     let mut offset = 0u64;
     for (i, t) in header.tensors.iter().enumerate() {
         let name = match block_index(&t.name) {
@@ -369,16 +489,21 @@ pub fn write_slice(src: &Path, dst: &Path, start: u64, end: u64) -> io::Result<(
             Some((b, rest)) => format!("blk.{}.{rest}", b - start),
             None => t.name.clone(),
         };
-        kept.push((
-            i,
-            TensorInfo {
-                name,
-                dims: t.dims.clone(),
-                ggml_type: t.ggml_type,
-                offset,
-            },
-        ));
-        offset += header.padded_size(i);
+        kept.push(TensorInfo {
+            name,
+            dims: t.dims.clone(),
+            ggml_type: t.ggml_type,
+            offset,
+        });
+        let size = header.padded_size(i);
+        // The last tensor may end short of its padding in the source.
+        let len = (header.file_len - header.data_start - t.offset).min(size);
+        pieces.push(Piece {
+            src_start: header.data_start + t.offset,
+            len,
+            pad: size - len,
+        });
+        offset += size;
     }
 
     let mut out = Vec::new();
@@ -391,7 +516,7 @@ pub fn write_slice(src: &Path, dst: &Path, start: u64, end: u64) -> io::Result<(
         out.extend_from_slice(&value.type_id().to_le_bytes());
         write_value(&mut out, value)?;
     }
-    for (_, t) in &kept {
+    for t in &kept {
         write_string(&mut out, t.name.as_bytes())?;
         out.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
         for d in &t.dims {
@@ -401,22 +526,28 @@ pub fn write_slice(src: &Path, dst: &Path, start: u64, end: u64) -> io::Result<(
         out.extend_from_slice(&t.offset.to_le_bytes());
     }
     out.resize(align(out.len() as u64, header.alignment) as usize, 0);
+    Ok(SlicePlan {
+        header: out,
+        pieces,
+    })
+}
 
+/// Write layers `start..end` of the model at `src` to `dst` as a complete
+/// `end - start` layer model. Written to a temporary name and renamed, so a
+/// file at `dst` is always whole.
+pub fn write_slice(src: &Path, dst: &Path, start: u64, end: u64) -> io::Result<()> {
+    let plan = plan_slice(&read_header(src)?, start, end)?;
     let tmp = dst.with_extension("partial");
     let mut w = BufWriter::new(File::create(&tmp)?);
-    w.write_all(&out)?;
+    w.write_all(&plan.header)?;
     let mut src_file = File::open(src)?;
-    for (i, _) in &kept {
-        let t = &header.tensors[*i];
-        let size = header.padded_size(*i);
-        src_file.seek(SeekFrom::Start(header.data_start + t.offset))?;
-        // The last tensor may end short of its padding in the source.
-        let available = (header.file_len - header.data_start - t.offset).min(size);
-        let copied = io::copy(&mut (&mut src_file).take(available), &mut w)?;
-        if copied != available {
-            return Err(invalid(format!("{} is truncated", t.name)));
+    for p in &plan.pieces {
+        src_file.seek(SeekFrom::Start(p.src_start))?;
+        let copied = io::copy(&mut (&mut src_file).take(p.len), &mut w)?;
+        if copied != p.len {
+            return Err(invalid(format!("{} is truncated", src.display())));
         }
-        io::copy(&mut io::repeat(0).take(size - available), &mut w)?;
+        io::copy(&mut io::repeat(0).take(p.pad), &mut w)?;
     }
     w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     std::fs::rename(&tmp, dst)
@@ -510,6 +641,84 @@ mod tests {
         assert_eq!(data_of(&dst, &h, "blk.0.w"), [3; 5]);
         assert_eq!(data_of(&dst, &h, "blk.1.w"), [4; 5]);
         assert_eq!(h.data_start % 32, 0);
+    }
+
+    fn header_with(kvs: Vec<(&str, Value)>) -> Header {
+        Header {
+            kvs: kvs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            tensors: Vec::new(),
+            alignment: DEFAULT_ALIGNMENT,
+            data_start: 0,
+            file_len: 0,
+        }
+    }
+
+    #[test]
+    fn the_swa_pattern_follows_the_full_models_layer_numbers() {
+        let h = header_with(vec![]);
+        // gemma3: every 6th layer (5, 11, ...) attends to the whole context.
+        let is_swa = swa_pattern(&h, "gemma3", 26).unwrap();
+        let full: Vec<_> = (0..26).filter(|&i| !is_swa[i]).collect();
+        assert_eq!(full, [5, 11, 17, 23]);
+        // dense_first: layer 0, 4, ... attend to the whole context.
+        let is_swa = swa_pattern(&h, "smallthinker", 8).unwrap();
+        assert_eq!(is_swa, [false, true, true, true, false, true, true, true]);
+        // Not an index-derived pattern, or already per layer in the file.
+        assert_eq!(swa_pattern(&h, "llama", 26), None);
+        let per_layer = header_with(vec![(
+            "gemma3.attention.sliding_window_pattern",
+            Value::Array {
+                elem_type: T_BOOL,
+                items: vec![Value::Bool(true); 26],
+            },
+        )]);
+        assert_eq!(swa_pattern(&per_layer, "gemma3", 26), None);
+        // A pattern length in the file overrides the default.
+        let n2 = header_with(vec![(
+            "gemma3.attention.sliding_window_pattern",
+            Value::U32(2),
+        )]);
+        assert_eq!(
+            swa_pattern(&n2, "gemma3", 4).unwrap(),
+            [true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn a_header_reads_from_a_prefix_and_a_short_one_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("m.gguf");
+        fake_model(&src);
+        let bytes = std::fs::read(&src).unwrap();
+        let len = bytes.len() as u64;
+        let from_file = read_header(&src).unwrap();
+        let from_prefix = read_header_prefix(&bytes[..from_file.data_start as usize], len).unwrap();
+        assert_eq!(from_prefix.tensors, from_file.tensors);
+        assert_eq!(from_prefix.data_start, from_file.data_start);
+        let short = read_header_prefix(&bytes[..40], len).unwrap_err();
+        assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_slice_reads_adjacent_tensors_as_one_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("m.gguf");
+        fake_model(&src);
+        let h = read_header(&src).unwrap();
+        let at = |i: u64| h.data_start + i * 32;
+
+        // token_embd, then blk.1 and blk.2: two ranges, the last one short
+        // of its padding in the source, so padded with zeros.
+        let plan = plan_slice(&h, 1, 3).unwrap();
+        assert_eq!(plan.ranges(), [(at(0)..at(1), 0), (at(2)..h.file_len, 27)]);
+        assert_eq!(plan.source_bytes(), 32 + 32 + 5);
+        assert_eq!(plan.pieces.last().unwrap().pad, 27);
+        // token_embd and blk.0 follow one another: one range.
+        assert_eq!(plan_slice(&h, 0, 1).unwrap().ranges(), [(at(0)..at(2), 0)]);
+
+        let dst = dir.path().join("m.L1-3.gguf");
+        write_slice(&src, &dst, 1, 3).unwrap();
+        assert_eq!(std::fs::metadata(&dst).unwrap().len(), plan.file_len());
     }
 
     #[test]

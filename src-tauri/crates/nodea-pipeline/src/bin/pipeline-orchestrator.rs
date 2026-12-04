@@ -1,5 +1,8 @@
 //! The thin orchestrator: waits for two nodes, splits the model's layers
-//! between them, then generates each prompt in turn on the loaded shards,
+//! between them by the memory each reports (from the model's GGUF header,
+//! read with a range request, see `nodea_pipeline::plan` and `::remote`),
+//! then generates
+//! each prompt in turn on the loaded shards,
 //! relaying hidden states from the first node to the second. Each prompt is
 //! its own session, so it starts from an empty KV cache.
 //!
@@ -13,10 +16,11 @@
 
 use nodea_inference::test_models;
 use nodea_pipeline::log::emit;
+use nodea_pipeline::plan;
 use nodea_pipeline::proto::pipeline_server::{Pipeline, PipelineServer};
 use nodea_pipeline::proto::{
-    forward, forward_result, node_msg, orch_msg, shard_status::Status, DescribeModel, EndSession,
-    Forward, ForwardResult, Hidden, LoadShard, NodeMsg, OrchMsg,
+    forward, forward_result, node_msg, orch_msg, shard_status::Status, EndSession, Forward,
+    ForwardResult, Hidden, LoadShard, NodeMsg, OrchMsg,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -193,6 +197,7 @@ async fn run(args: Args) -> Result<(), String> {
                     id: h.node_id.clone(),
                     status: "connected",
                     total_mem_mb: h.total_mem_mb,
+                    accelerator_mem_mb: h.accelerator_mem_mb,
                 });
                 orch.transition("node_connected", json!({ "node": h.node_id }));
             }
@@ -200,44 +205,42 @@ async fn run(args: Args) -> Result<(), String> {
         }
     }
 
-    // 2. Ask the first node what the model looks like.
-    let first = orch.nodes[0].conn;
-    orch.send(
-        first,
-        orch_msg::Msg::DescribeModel(DescribeModel {
-            repo: model.repo.clone(),
-            file: model.file.clone(),
-            revision: model.revision.clone(),
-        }),
-    )
-    .await?;
-    let info = loop {
-        match orch.next_from(first).await? {
-            node_msg::Msg::ModelInfo(info) => break info,
-            node_msg::Msg::ShardStatus(s) if s.status == Status::Failed as i32 => {
-                return Err(format!("DescribeModel failed: {}", s.error))
-            }
-            node_msg::Msg::ShardStatus(_) => {} // download progress
-            other => return Err(format!("expected ModelInfo, got {}", kind(&other))),
-        }
-    };
+    // 2. The model's header, read here with a range request for the start of
+    //    the file: no node downloads anything to plan.
+    let started = Instant::now();
+    let (header, header_bytes) = nodea_pipeline::remote::fetch_header(&model.url()).await?;
+    let profile = plan::Profile::from_header(&header)?;
     emit(
         "model_info",
-        json!({ "n_layer": info.n_layer, "n_embd": info.n_embd, "arch": info.arch }),
+        json!({
+            "arch": profile.arch, "n_layer": profile.n_layer, "n_embd": profile.n_embd,
+            "n_vocab": profile.n_vocab, "file_bytes": header.file_len,
+            "header_bytes": header_bytes, "ms": started.elapsed().as_millis() as u64,
+        }),
     );
 
-    // 3. Split the layers evenly, in connect order.
-    let n = info.n_layer;
-    if n < N_NODES as u32 {
-        return Err(format!("{n} layers cannot be split across {N_NODES} nodes"));
+    // 3. Split the layers by each node's memory budget, in connect order.
+    let budgets: Vec<u64> = orch
+        .nodes
+        .iter()
+        .map(|n| plan::budget_bytes(n.total_mem_mb, n.accelerator_mem_mb))
+        .collect();
+    let stages = plan::plan(&profile, &budgets)?;
+    for (node, stage) in orch.nodes.iter().zip(&stages) {
+        orch.plan
+            .push((node.conn, stage.layer_start, stage.layer_end));
     }
-    let mut start = 0;
-    for (i, node) in orch.nodes.iter().enumerate() {
-        let end = n * (i as u32 + 1) / N_NODES as u32;
-        orch.plan.push((node.conn, start, end));
-        start = end;
-    }
-    orch.transition("plan_created", json!({}));
+    const MIB: u64 = 1024 * 1024;
+    orch.transition(
+        "plan_created",
+        json!({
+            "per_node_mib": profile.node_cost() / MIB,
+            "stages": stages.iter().zip(&budgets).map(|(s, b)| json!({
+                "layers": [s.layer_start, s.layer_end],
+                "estimated_mib": s.bytes / MIB, "budget_mib": b / MIB,
+            })).collect::<Vec<_>>(),
+        }),
+    );
 
     // 4. Load both shards.
     for (i, &(conn, a, b)) in orch.plan.clone().iter().enumerate() {
@@ -274,7 +277,6 @@ async fn run(args: Args) -> Result<(), String> {
                 let label = other.as_str_name().to_lowercase();
                 orch.node_mut(conn).status = match other {
                     Status::Downloading => "downloading",
-                    Status::Slicing => "slicing",
                     Status::Loading => "loading",
                     _ => "assigned",
                 };
@@ -324,7 +326,6 @@ async fn run(args: Args) -> Result<(), String> {
 fn kind(msg: &node_msg::Msg) -> &'static str {
     match msg {
         node_msg::Msg::Hello(_) => "Hello",
-        node_msg::Msg::ModelInfo(_) => "ModelInfo",
         node_msg::Msg::ShardStatus(_) => "ShardStatus",
         node_msg::Msg::ForwardResult(_) => "ForwardResult",
     }
@@ -335,6 +336,7 @@ struct Node {
     id: String,
     status: &'static str,
     total_mem_mb: u64,
+    accelerator_mem_mb: u64,
 }
 
 struct Orchestrator {
@@ -365,6 +367,7 @@ impl Orchestrator {
         json!({
             "nodes": self.nodes.iter().map(|n| json!({
                 "id": n.id, "status": n.status, "total_mem_mb": n.total_mem_mb,
+                "accelerator_mem_mb": n.accelerator_mem_mb,
             })).collect::<Vec<_>>(),
             "plan": {
                 "model": self.model_name,

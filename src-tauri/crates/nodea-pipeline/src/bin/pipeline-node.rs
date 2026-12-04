@@ -1,19 +1,19 @@
-//! A pipeline node: dials the orchestrator, loads the layer range it is given
-//! and runs forwards for it.
+//! A pipeline node: dials the orchestrator, downloads only the layer range it
+//! is given (as a slice file in `--models-dir`), loads it and runs forwards
+//! for it.
 //!
 //!   pipeline-node --orchestrator http://127.0.0.1:50051 --id node-a --models-dir DIR
 
 use llama_cpp_4::model::LlamaModel;
 use llama_cpp_4::token::LlamaToken;
-use nodea_inference::download::{download_model_to, DownloadTimeouts};
 use nodea_inference::test_models;
 use nodea_pipeline::log::emit;
 use nodea_pipeline::proto::{
-    forward, forward_result, node_msg, orch_msg, shard_status::Status, DescribeModel, Forward,
-    ForwardResult, Hello, Hidden, LoadShard, ModelInfo, NodeMsg, OrchMsg, ShardStatus, Token,
+    forward, forward_result, node_msg, orch_msg, shard_status::Status, Forward, ForwardResult,
+    Hello, Hidden, LoadShard, NodeMsg, OrchMsg, ShardStatus, Token,
 };
 use nodea_pipeline::stage::{Output, Stage};
-use nodea_pipeline::{gguf, load_model};
+use nodea_pipeline::{load_model, remote};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -90,10 +90,12 @@ impl Outbox {
 async fn run(args: Args) -> Result<(), String> {
     let (tx, rx) = mpsc::channel(16);
     let outbox = Outbox(tx);
+    let memory = nodea_inference::memory::probe();
     let hello = NodeMsg {
         msg: Some(node_msg::Msg::Hello(Hello {
             node_id: args.id.clone(),
-            total_mem_mb: nodea_inference::memory::probe().total_memory_mb.into(),
+            total_mem_mb: memory.total_memory_mb.into(),
+            accelerator_mem_mb: memory.accelerator_memory_mb.unwrap_or(0).into(),
         })),
     };
     emit("msg_out", hello.summary());
@@ -225,7 +227,6 @@ impl Worker {
         let (model, is_first, is_last) = loop {
             let Ok(msg) = rx.recv() else { return };
             match msg.msg {
-                Some(orch_msg::Msg::DescribeModel(d)) => self.describe(&d),
                 Some(orch_msg::Msg::LoadShard(l)) => match self.load_shard(&l) {
                     Ok(model) => break (model, l.is_first, l.is_last),
                     Err(reason) => {
@@ -288,7 +289,6 @@ impl Worker {
                     self.out.status(Status::Failed, 0.0, reason);
                     emit("error", json!({ "reason": reason }));
                 }
-                Some(orch_msg::Msg::DescribeModel(d)) => self.describe(&d),
                 None => {}
             }
         }
@@ -307,71 +307,53 @@ impl Worker {
         }));
     }
 
-    fn describe(&mut self, d: &DescribeModel) {
-        let info = self
-            .ensure_downloaded(&d.repo, &d.file, &d.revision)
-            .and_then(|path| gguf::read_header(&path).map_err(|e| e.to_string()));
-        match info {
-            Ok(header) => self.out.send(node_msg::Msg::ModelInfo(ModelInfo {
-                n_layer: header.block_count().unwrap_or(0) as u32,
-                n_embd: header.embedding_length().unwrap_or(0) as u32,
-                arch: header.arch().unwrap_or("").to_string(),
-            })),
-            Err(reason) => {
-                self.out.status(Status::Failed, 0.0, &reason);
-                emit("error", json!({ "reason": reason }));
-            }
+    /// The slice of layers `a..b` in the models dir, downloaded unless it is
+    /// already there: the GGUF header, then only the tensor bytes of the
+    /// slice, never the whole model (`nodea_pipeline::remote`).
+    fn ensure_slice(&mut self, l: &LoadShard) -> Result<PathBuf, String> {
+        let (a, b) = (l.layer_start, l.layer_end);
+        let url = format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            l.repo, l.revision, l.file
+        );
+        let slice = self.args.models_dir.join(slice_name(&l.file, a, b));
+        if slice.exists() {
+            emit("download_done", json!({ "path": slice, "cached": true }));
+            return Ok(slice);
         }
-    }
-
-    /// Download the full GGUF unless it is already there. A fresh download of
-    /// one of the pinned test models is checked against its pinned sha256; a
-    /// file already on disk is trusted, since hashing it again costs seconds
-    /// on every load.
-    fn ensure_downloaded(
-        &mut self,
-        repo: &str,
-        file: &str,
-        revision: &str,
-    ) -> Result<PathBuf, String> {
-        let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{file}");
+        std::fs::create_dir_all(&self.args.models_dir)
+            .map_err(|e| format!("{}: {e}", self.args.models_dir.display()))?;
         let out = self.out.clone();
         let started = Instant::now();
-        let cached = self.args.models_dir.join(file).exists();
-        let path = self.rt.block_on(download_model_to(
-            &self.args.models_dir,
+        let download = self.rt.block_on(remote::download_slice(
             &url,
-            file,
-            DownloadTimeouts::default(),
-            move |p| {
+            &slice,
+            a.into(),
+            b.into(),
+            move |done, total| {
+                let progress = done as f32 / total.max(1) as f32;
                 emit(
                     "download_progress",
-                    json!({ "percent": p.percentage, "status": p.status }),
+                    json!({ "percent": progress * 100.0, "bytes": done }),
                 );
                 let _ = out.0.try_send(NodeMsg {
                     msg: Some(node_msg::Msg::ShardStatus(ShardStatus {
                         status: Status::Downloading as i32,
-                        progress: p.percentage / 100.0,
+                        progress,
                         error: String::new(),
                     })),
                 });
             },
         ))?;
-        let pinned = test_models::manifest()
-            .into_values()
-            .find(|m| m.repo == repo && m.file == file && m.revision == revision);
-        let verify = !cached && pinned.is_some();
-        if let (true, Some(model)) = (verify, &pinned) {
-            test_models::verify(&path, model)?;
-        }
         emit(
             "download_done",
             json!({
-                "path": path, "cached": cached, "verified": verify,
+                "path": slice, "cached": false, "bytes": download.bytes,
+                "requests": download.requests, "model_bytes": download.model_bytes,
                 "ms": started.elapsed().as_millis() as u64,
             }),
         );
-        Ok(path)
+        Ok(slice)
     }
 
     fn load_shard(&mut self, l: &LoadShard) -> Result<LlamaModel, String> {
@@ -382,22 +364,7 @@ impl Worker {
 
         self.out.status(Status::Downloading, 0.0, "");
         self.transition("downloading", "shard_downloading", json!({}));
-        let full = self.ensure_downloaded(&l.repo, &l.file, &l.revision)?;
-
-        self.out.status(Status::Slicing, 0.0, "");
-        self.transition("slicing", "shard_slicing", json!({}));
-        let started = Instant::now();
-        let slice = slice_path(&full, l.layer_start, l.layer_end);
-        let cached = slice.exists();
-        if !cached {
-            gguf::write_slice(&full, &slice, l.layer_start.into(), l.layer_end.into())
-                .map_err(|e| format!("could not slice {}: {e}", full.display()))?;
-        }
-        let bytes = std::fs::metadata(&slice).map_or(0, |m| m.len());
-        emit(
-            "slice_done",
-            json!({ "path": slice, "cached": cached, "bytes": bytes, "ms": started.elapsed().as_millis() as u64 }),
-        );
+        let slice = self.ensure_slice(l)?;
 
         self.out.status(Status::Loading, 0.0, "");
         self.transition("loading", "shard_loading", json!({}));
@@ -418,10 +385,13 @@ impl Worker {
     }
 }
 
-/// `<dir>/<stem>.L{a}-{b}.gguf`, next to the full file.
-fn slice_path(full: &Path, a: u32, b: u32) -> PathBuf {
-    let stem = full.file_stem().unwrap_or_default().to_string_lossy();
-    full.with_file_name(format!("{stem}.L{a}-{b}.gguf"))
+/// `<stem>.L{a}-{b}.gguf` for the model file `file`.
+fn slice_name(file: &str, a: u32, b: u32) -> String {
+    let stem = Path::new(file)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    format!("{stem}.L{a}-{b}.gguf")
 }
 
 fn forward(stage: &mut Stage, f: &Forward) -> Result<forward_result::Output, String> {

@@ -48,7 +48,7 @@ infer: ## Run one request through the engine: make infer MODEL=tools REQ=crates/
 	cd src-tauri && cargo run -p nodea-inference --bin nodea-infer -- --model $(or $(MODEL),smoke) \
 		$(if $(REQ),--request $(REQ),--prompt "Hello") --format pretty $(ARGS)
 
-pipeline-e2e: ## Run the pipeline prototype end to end, every model and orchestrator placement (needs: make fetch-test-models ONLY=smoke,tools,medium)
+pipeline-e2e: ## Run the pipeline prototype end to end, every model and orchestrator placement (needs: make fetch-test-models ONLY=smoke,lfm2,tools,gemma3,medium)
 	cd src-tauri && NODEA_PIPELINE_E2E=1 NODEA_REQUIRE_TEST_MODELS=1 \
 		cargo test -p nodea-pipeline --test e2e -- --nocapture
 

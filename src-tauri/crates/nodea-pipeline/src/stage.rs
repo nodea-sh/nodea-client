@@ -238,22 +238,20 @@ fn argmax(logits: &[f32]) -> usize {
 
 /// Greedy generation through `stages` in process: the prompt, then one token
 /// at a time, until an end-of-generation token (included) or `max_tokens`.
+/// A prompt longer than [`N_BATCH`] goes through in chunks of that size.
 /// With one stage over the full model this is the single-process reference.
 pub fn generate(stages: &mut [Stage], prompt: &str, max_tokens: usize) -> Result<Vec<i32>, String> {
     let mut input = stages[0].tokenize(prompt)?;
     let mut pos = 0;
+    while input.len() > N_BATCH as usize {
+        let rest = input.split_off(N_BATCH as usize);
+        forward_all(stages, &input, pos)?;
+        pos += input.len() as i32;
+        input = rest;
+    }
     let mut tokens = Vec::new();
     while tokens.len() < max_tokens {
-        let mut out = stages[0].forward_tokens(&input, pos)?;
-        for stage in &mut stages[1..] {
-            out = match out {
-                Output::Hidden { data, n_tokens } => stage.forward_hidden(&data, n_tokens, pos)?,
-                Output::Token { .. } => return Err("a middle stage returned a token".into()),
-            };
-        }
-        let Output::Token { id, is_eog, .. } = out else {
-            return Err("the last stage returned a hidden state".into());
-        };
+        let (id, is_eog) = forward_all(stages, &input, pos)?;
         pos += input.len() as i32;
         tokens.push(id);
         if is_eog {
@@ -262,6 +260,26 @@ pub fn generate(stages: &mut [Stage], prompt: &str, max_tokens: usize) -> Result
         input = vec![LlamaToken(id)];
     }
     Ok(tokens)
+}
+
+/// `tokens` at `pos..` through every stage: the last stage's greedy token
+/// and whether it ends generation.
+fn forward_all(
+    stages: &mut [Stage],
+    tokens: &[LlamaToken],
+    pos: i32,
+) -> Result<(i32, bool), String> {
+    let mut out = stages[0].forward_tokens(tokens, pos)?;
+    for stage in &mut stages[1..] {
+        out = match out {
+            Output::Hidden { data, n_tokens } => stage.forward_hidden(&data, n_tokens, pos)?,
+            Output::Token { .. } => return Err("a middle stage returned a token".into()),
+        };
+    }
+    match out {
+        Output::Token { id, is_eog, .. } => Ok((id, is_eog)),
+        Output::Hidden { .. } => Err("the last stage returned a hidden state".into()),
+    }
 }
 
 #[cfg(test)]
