@@ -177,12 +177,6 @@ impl ModelSlice {
     }
 }
 
-fn arch_of(model: &LlamaModel) -> String {
-    model
-        .meta_val_str("general.architecture", 128)
-        .unwrap_or_default()
-}
-
 fn load_blocking(
     path: &Path,
     range: LayerRange,
@@ -190,20 +184,21 @@ fn load_blocking(
 ) -> Result<ModelSlice, SliceError> {
     let backend = backend();
 
-    // Peek the architecture with a metadata-only load so the refusal is ours
-    // and specific, not llama.cpp's generic range error. A header-only load is
-    // cheap: `with_layer_range(0, 0)` would still map tensors, so we load with
-    // zero GPU layers and the smallest range, then inspect.
-    super::take_last_error();
-    let probe_params = LlamaModelParams::default().with_n_gpu_layers(0);
-    let probe = LlamaModel::load_from_file(backend, path, &probe_params)
-        .map_err(|e| load_error(e.to_string()))?;
-    let arch = arch_of(&probe);
+    // Read the architecture and the whole-model layer count straight from the
+    // GGUF header KVs, without loading any tensors. A tensor-mapping probe (a
+    // whole-range load) would fail on a *partial* file, which physically holds
+    // only its range's tensors — so reading `{arch}.block_count` from the header
+    // is both cheaper and the only thing that works for both whole and partial
+    // files. The refusal for a non-splittable arch stays ours and specific.
+    let header = crate::partial::gguf::read_header(path)
+        .map_err(|e| SliceError::Load(format!("reading GGUF header: {e}")))?;
+    let arch = header.arch().unwrap_or_default().to_string();
     if !SPLITTABLE_ARCHS.contains(&arch.as_str()) {
         return Err(SliceError::NotSplittable(arch));
     }
-    let n_layer_all = probe.n_layer() as u32;
-    drop(probe);
+    let n_layer_all = header
+        .block_count()
+        .ok_or_else(|| SliceError::Load("header has no block_count".into()))?;
 
     let end = if range.end == 0 {
         n_layer_all
