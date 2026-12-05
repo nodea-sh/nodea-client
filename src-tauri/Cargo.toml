@@ -77,6 +77,17 @@ custom-protocol = ["tauri/custom-protocol"]
 # llama.cpp's Vulkan backend: NVIDIA, AMD and Intel GPUs on Windows and Linux.
 vulkan = ["nodea-inference/vulkan"]
 
+# Our fork of llama-cpp-4 / llama-cpp-sys-4 (nodea-sh/llama-cpp-rs, branched
+# from the v0.12.0 tag). Its vendored llama.cpp submodule is repointed to
+# nodea-sh/llama.cpp@883b621ae (branch layer-range-012-base-fix: the layer-range
+# change re-cut onto 1c2adc75, v0.12.0's base), which adds
+# llama_model_params.layer_start/layer_end and
+# LlamaModelParams::with_layer_range. Pinned by rev; removable once the
+# layer-range API lands upstream.
+[patch.crates-io]
+llama-cpp-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "315d786502400e2f4d9595e767e0d54dda33c232" }
+llama-cpp-sys-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "315d786502400e2f4d9595e767e0d54dda33c232" }
+
 # Keep debug builds small: line numbers in our crate's backtraces, no
 # debuginfo for dependencies, which otherwise grows target/ past what a
 # GitHub-hosted runner has free.

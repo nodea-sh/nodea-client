@@ -2349,9 +2349,8 @@ checksum = "6373607a59f0be73a39b6fe456b8192fcc3585f602af20751600e974dd455e77"
 
 [[package]]
 name = "llama-cpp-4"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51569cd1e166802987b7d784b0bb90c54fc000bd0a15e88c0608b4e169ee9d07"
+version = "0.12.0"
+source = "git+https://github.com/nodea-sh/llama-cpp-rs?rev=315d786502400e2f4d9595e767e0d54dda33c232#315d786502400e2f4d9595e767e0d54dda33c232"
 dependencies = [
  "enumflags2",
  "llama-cpp-sys-4",
@@ -2361,9 +2360,8 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-sys-4"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "814738cddce0c910aa0f5192fd9d3e2ff7e447453e66326dd2f5df7f1375aea3"
+version = "0.12.0"
+source = "git+https://github.com/nodea-sh/llama-cpp-rs?rev=315d786502400e2f4d9595e767e0d54dda33c232#315d786502400e2f4d9595e767e0d54dda33c232"
 dependencies = [
  "bindgen",
  "cc",

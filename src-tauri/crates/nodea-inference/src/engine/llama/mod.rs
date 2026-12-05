@@ -272,3 +272,24 @@ fn describe(inner: &Inner) -> ModelInfo {
             || inner.templates.supports_enable_thinking(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::LlamaModelParams;
+
+    // Pins the forked llama-cpp-4's layer-range API (nodea-sh/llama-cpp-rs):
+    // `with_layer_range` must exist and map to the half-open
+    // `llama_model_params.layer_start`/`layer_end` fields the repointed
+    // llama.cpp submodule adds. No model is loaded, so this runs in CI.
+    #[test]
+    fn with_layer_range_sets_half_open_bounds() {
+        let params = LlamaModelParams::default().with_layer_range(4, 8);
+        assert_eq!(params.layer_start(), 4);
+        assert_eq!(params.layer_end(), 8);
+
+        // The default loads the whole model: start 0, end 0 ("to last layer").
+        let all = LlamaModelParams::default();
+        assert_eq!(all.layer_start(), 0);
+        assert_eq!(all.layer_end(), 0);
+    }
+}

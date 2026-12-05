@@ -10142,6 +10142,8 @@ limitations under the License.
 
 Used by:
 
+- llama-cpp-4 0.12.0 (https://github.com/eugenehp/llama-cpp-rs)
+- llama-cpp-sys-4 0.12.0 (https://github.com/eugenehp/llama-cpp-rs)
 - ai4all-tauri 0.1.0 (https://github.com/ai4all-io/nodea-client)
 - nodea-inference 0.1.0
 - nodea-proto 0.1.0
@@ -10162,8 +10164,6 @@ Used by:
 - itoa 1.0.18 (https://github.com/dtolnay/itoa)
 - libappindicator-sys 0.9.0
 - libc 0.2.191 (https://github.com/rust-lang/libc)
-- llama-cpp-4 0.11.0 (https://github.com/eugenehp/llama-cpp-rs)
-- llama-cpp-sys-4 0.11.0 (https://github.com/eugenehp/llama-cpp-rs)
 - miniz_oxide 0.8.9 (https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
 - objc2-app-kit 0.3.2 (https://github.com/madsmtm/objc2)
 - objc2-core-foundation 0.3.2 (https://github.com/madsmtm/objc2)
