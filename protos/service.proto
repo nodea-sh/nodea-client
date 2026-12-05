@@ -71,6 +71,22 @@ message GeneratedText {
 message Heartbeat {
 }
 
+// A half-open [start, end) range of transformer layers, shared by holdings and
+// pool placements (spec §11.1).
+message LayerRange {
+  uint32 start = 1;
+  uint32 end = 2;
+}
+
+// One model file a device has on disk. A whole file leaves `layers` unset; a
+// partial file carries the half-open [start, end) range it holds (spec §10.1).
+message ModelHolding {
+  string model_ref = 1;            // registry key, as cached_model_refs today
+  string revision = 2;             // HF commit SHA the bytes came from ("" if unknown, old files)
+  optional LayerRange layers = 3;  // absent = the whole file
+  uint64 size_bytes = 4;           // size on disk
+}
+
 message DeviceIdentity {
   string device_id = 1;
   string device_type = 2;
@@ -111,6 +127,10 @@ message DeviceIdentity {
   // per-(node, model): a cached target reloads in seconds, a cold one costs a
   // multi-GB download. The node maps key -> filename for is_model_cached itself.
   repeated string cached_model_refs = 12;
+  // One entry per file in the cache, including partial files (a layer range of
+  // a model). Supersedes cached_model_refs, which stays for old backends; a new
+  // backend reads holdings and derives cached_model_refs from the whole files.
+  repeated ModelHolding holdings = 13;
 }
 
 

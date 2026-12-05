@@ -21,8 +21,8 @@ use ai4all_tauri::proto::ai4_all_service_client::Ai4AllServiceClient;
 use ai4all_tauri::proto::ai4_all_service_server::{Ai4AllService, Ai4AllServiceServer};
 use ai4all_tauri::proto::{
     stream_events_request, stream_events_response, CancelGeneration, ChatCompletionRequest,
-    ChatMessage, DeviceIdentity, GeneratedText, Heartbeat, LoadModel, StreamEventsRequest,
-    StreamEventsResponse, UnloadModel, Usage,
+    ChatMessage, DeviceIdentity, GeneratedText, Heartbeat, LayerRange, LoadModel, ModelHolding,
+    StreamEventsRequest, StreamEventsResponse, UnloadModel, Usage,
 };
 use ai4all_tauri::protocol::{classify, ServerAction};
 use std::collections::HashMap;
@@ -338,6 +338,20 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
             accelerator_memory_mb: Some(10922),
             loaded_model_ref: None,
             cached_model_refs: Vec::new(),
+            holdings: vec![
+                ModelHolding {
+                    model_ref: "owner/whole-GGUF:Q4_K_M".to_string(),
+                    revision: "sha-whole".to_string(),
+                    layers: None,
+                    size_bytes: 1000,
+                },
+                ModelHolding {
+                    model_ref: "owner/part-GGUF:Q4_K_M".to_string(),
+                    revision: "sha-part".to_string(),
+                    layers: Some(LayerRange { start: 0, end: 8 }),
+                    size_bytes: 500,
+                },
+            ],
         })),
         user_id: String::new(),
         device_id: "device-1".to_string(),
@@ -371,6 +385,14 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
             "{capability} did not survive the wire",
         );
     }
+    assert_eq!(identity.holdings.len(), 2);
+    let whole = &identity.holdings[0];
+    assert_eq!(whole.model_ref, "owner/whole-GGUF:Q4_K_M");
+    assert_eq!(whole.revision, "sha-whole");
+    assert_eq!(whole.layers, None);
+    assert_eq!(whole.size_bytes, 1000);
+    let part = &identity.holdings[1];
+    assert_eq!(part.layers, Some(LayerRange { start: 0, end: 8 }));
     assert!(matches!(
         received[1].msg,
         Some(stream_events_request::Msg::Heartbeat(_))
