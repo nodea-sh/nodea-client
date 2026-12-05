@@ -79,14 +79,16 @@ vulkan = ["nodea-inference/vulkan"]
 
 # Our fork of llama-cpp-4 / llama-cpp-sys-4 (nodea-sh/llama-cpp-rs, branched
 # from the v0.12.0 tag). Its vendored llama.cpp submodule is repointed to
-# nodea-sh/llama.cpp@883b621ae (branch layer-range-012-base-fix: the layer-range
-# change re-cut onto 1c2adc75, v0.12.0's base), which adds
-# llama_model_params.layer_start/layer_end and
+# nodea-sh/llama.cpp@833d53d6 (branch layer-range-012-tailfix: the layer-range
+# change re-cut onto 1c2adc75, made RANGE-AWARE for the non-blk globals, and with
+# is_tail fixed + the per-arch output head guarded so a non-tail slice loads as a
+# physical head/middle partial — no token_embd on a non-head, no output_norm/output
+# on a non-tail), which adds llama_model_params.layer_start/layer_end and
 # LlamaModelParams::with_layer_range. Pinned by rev; removable once the
 # layer-range API lands upstream.
 [patch.crates-io]
-llama-cpp-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "315d786502400e2f4d9595e767e0d54dda33c232" }
-llama-cpp-sys-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "315d786502400e2f4d9595e767e0d54dda33c232" }
+llama-cpp-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "81c3765bc5623d0dfd4ab966438e1d183f0682d9" }
+llama-cpp-sys-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "81c3765bc5623d0dfd4ab966438e1d183f0682d9" }
 
 # Keep debug builds small: line numbers in our crate's backtraces, no
 # debuginfo for dependencies, which otherwise grows target/ past what a

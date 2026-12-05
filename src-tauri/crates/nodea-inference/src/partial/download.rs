@@ -162,7 +162,14 @@ pub fn plan_slice(header: &Header, start: u32, end: u32) -> Result<Vec<ByteRange
         )));
     }
     let role = role_of(start, end, n_layer);
-    let names = role_tensors(&header.tensors, start, end, role, has_output_weight(header));
+    let names = role_tensors(
+        &header.tensors,
+        start,
+        end,
+        role,
+        has_output_weight(header),
+        header.arch(),
+    );
 
     let mut ranges = Vec::new();
     for name in &names {
@@ -242,7 +249,14 @@ fn build_plan(
         .block_count()
         .ok_or_else(|| DownloadError::Plan("no block_count".into()))?;
     let role = role_of(start, end, n_layer);
-    let names = role_tensors(&header.tensors, start, end, role, has_output_weight(header));
+    let names = role_tensors(
+        &header.tensors,
+        start,
+        end,
+        role,
+        has_output_weight(header),
+        header.arch(),
+    );
     let mut kept_infos: Vec<TensorInfo> = Vec::new();
     for name in &names {
         let t = header
@@ -640,11 +654,11 @@ mod tests {
             let net = MemSource::new(image.clone());
             fetch_header(&net, 1 << 20, 1 << 20).unwrap().0
         };
-        // A head keeps token_embd + blk.0..blk.3 (contiguous) + output_norm
-        // (at the file's end), so the plan coalesces to a couple of runs.
+        // A head keeps token_embd + blk.0..blk.3 (contiguous), but NOT the tail's
+        // output_norm (§9.1), so the plan coalesces to a single leading run.
         let ranges = plan_slice(&header, 0, 4).unwrap();
         assert!(!ranges.is_empty());
-        assert!(ranges.len() <= 3, "head plan should coalesce: {ranges:?}");
+        assert!(ranges.len() <= 2, "head plan should coalesce: {ranges:?}");
         // The total planned bytes equal the kept tensors' bytes.
         let planned: u64 = ranges.iter().map(|r| r.len()).sum();
         let kept: u64 = [
@@ -653,7 +667,6 @@ mod tests {
             "blk.1.w",
             "blk.2.w",
             "blk.3.w",
-            "output_norm.weight",
         ]
         .iter()
         .map(|n| header.tensor(n).unwrap().n_bytes)

@@ -56,10 +56,9 @@ pub fn plan_partial(
     // A partial source holds only a sub-range, so verify it actually covers
     // every layer of the requested range (role_tensors can only classify the
     // tensors that are present, so it cannot notice a layer that simply is not
-    // there). The non-`blk` globals (token_embd, the arch's output norm, output)
-    // are kept on every stage, so any whole or wider partial source already
-    // carries them — no per-arch anchor name to special-case here (lfm2's final
-    // norm is `token_embd_norm`, not `output_norm`, for instance).
+    // there). A role-aware source carries only its role's non-`blk` globals, so
+    // re-cutting a head/tail/middle out of a wider partial relies on that source
+    // already holding the globals the new range's role needs.
     let have_layer = source_layers(source);
     for i in start..end {
         if !have_layer.contains(&i) {
@@ -69,7 +68,14 @@ pub fn plan_partial(
         }
     }
 
-    let names = role_tensors(&source.tensors, start, end, role, has_output_weight(source));
+    let names = role_tensors(
+        &source.tensors,
+        start,
+        end,
+        role,
+        has_output_weight(source),
+        source.arch(),
+    );
     let mut kept_infos: Vec<TensorInfo> = Vec::with_capacity(names.len());
     for name in &names {
         let info = source.tensor(name).ok_or_else(|| {
@@ -231,11 +237,14 @@ mod tests {
         let n = cut_from_file(&whole, &dest, 0, 4, &keys(0, 4)).unwrap();
 
         let header = read_header(&dest).unwrap();
-        // The loader requires both globals for any range, so a head keeps
-        // token_embd + output_norm + blk.0..blk.3 = 6 tensors.
-        assert_eq!(n, 6);
+        // A head keeps its input global + its layers, and DROPS the tail's
+        // output_norm (§9.1): token_embd + blk.0..blk.3 = 5 tensors.
+        assert_eq!(n, 5);
         assert!(header.tensor("token_embd.weight").is_some());
-        assert!(header.tensor("output_norm.weight").is_some());
+        assert!(
+            header.tensor("output_norm.weight").is_none(),
+            "a head drops output_norm (§9.1)"
+        );
         assert!(header.tensor("blk.3.w").is_some());
         // The out-of-range layers are physically absent — the disk saving.
         assert!(header.tensor("blk.4.w").is_none());
