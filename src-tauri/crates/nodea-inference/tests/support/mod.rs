@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 use nodea_inference::proto::{ChatCompletionRequest, GeneratedText};
+use nodea_inference::slice::{LayerRange, ModelSlice};
 use nodea_inference::{
     request, test_models, wire, GenerationOutcome, LoadOptions, Model, RenderedPrompt,
 };
@@ -196,6 +197,67 @@ pub fn render(model: &Model, req: &ChatCompletionRequest) -> RenderedPrompt {
     model
         .render_prompt(&request::chat_turns(req), &request::generation_options(req))
         .expect("render_prompt failed")
+}
+
+/// The whole model's layer count, read from a full-range slice load.
+pub fn n_layer(name: &str) -> Option<u32> {
+    let path = model_path(name)?;
+    let slice = rt()
+        .block_on(ModelSlice::load(&path, LayerRange::all(), FIXTURE_LOAD))
+        .unwrap_or_else(|e| panic!("could not load {name} as a whole slice: {e}"));
+    Some(slice.info().n_layer)
+}
+
+/// Cut `name` into `bounds.len() - 1` stages at the given layer bounds (which
+/// must start at 0 and end at `n_layer`), load each as a `ModelSlice`, and run
+/// `req` through them as a stage chain. The in-process pooled path (§8.2).
+pub fn split_run(whole: &Model, name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> Run {
+    let _serialised = generation_lock();
+    let path = model_path(name).expect("split_run on an unfetched model");
+
+    let slices: Vec<ModelSlice> = bounds
+        .windows(2)
+        .map(|w| {
+            let range = LayerRange {
+                start: w[0],
+                end: w[1],
+            };
+            rt().block_on(ModelSlice::load(&path, range, FIXTURE_LOAD))
+                .unwrap_or_else(|e| panic!("could not load {name} range [{}, {}): {e}", w[0], w[1]))
+        })
+        .collect();
+
+    let turns = request::chat_turns(req);
+    let options = request::generation_options(req);
+    let mut messages = Vec::new();
+    let cancel = CancellationToken::new();
+
+    let start = Instant::now();
+    let outcome = rt().block_on(whole.generate_split_streaming(
+        slices,
+        &turns,
+        &options,
+        &cancel,
+        |update| {
+            messages.push(wire::generated_text("test", &update));
+            Ok(())
+        },
+    ));
+    let elapsed = start.elapsed();
+
+    if let Err(error) = &outcome {
+        messages.push(wire::generation_error("test", error));
+    }
+    Run {
+        messages,
+        outcome,
+        elapsed,
+    }
+}
+
+/// Layer bounds that cut `n_layer` into `parts` stages at even fractions.
+pub fn even_cuts(n_layer: u32, parts: u32) -> Vec<u32> {
+    (0..=parts).map(|i| n_layer * i / parts).collect()
 }
 
 /// Template and control markers that must never reach a client as text.
@@ -469,6 +531,18 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
         &[
             "contract_chat::new_arch_lfm2_chats",
             "contract_chat::new_arch_gemma3_chats",
+        ],
+    ),
+    // Loads a layer range and runs it as a pipeline stage, token-exact with the
+    // whole model and through the same sampler chain. Advertised by §8.4 app
+    // integration once grpc_client routes stage messages; the engine capability
+    // itself is proven here.
+    (
+        "layer_split_v1",
+        &[
+            "contract_slice::two_way_splits_match_the_whole_model",
+            "contract_slice::three_way_splits_match_the_whole_model_on_a_long_prompt",
+            "contract_slice::the_tail_runs_the_same_sampler_chain",
         ],
     ),
 ];

@@ -2,8 +2,10 @@
 
 mod chat;
 mod generate;
+mod logits_source;
 mod logprobs;
 mod sampling;
+pub mod slice;
 mod stop;
 mod utf8;
 
@@ -172,6 +174,52 @@ impl Model {
         let inner = self.inner.clone();
         let cancel = cancel.clone();
         let task = tokio::task::spawn_blocking(move || generate::run(&inner, &plan, &cancel, &tx));
+
+        while let Some(update) = rx.recv().await {
+            if let Err(error) = callback(update) {
+                drop(rx);
+                let _ = task.await;
+                return Err(error);
+            }
+        }
+        task.await
+            .map_err(|e| format!("Generation panicked: {e}"))?
+    }
+
+    /// Generate a response by running `slices` as a stage chain in process,
+    /// streaming each `TokenUpdate` to `callback`. The plan — prompt, template,
+    /// sampler chain, grammar, stop, logprobs — is this (whole) model's, and
+    /// the shared decode loop runs it, so a correct split is token-exact with
+    /// `generate_streaming` (§8.2). The in-process reference for a pool.
+    ///
+    /// `self` must be the whole model the slices were cut from; it provides the
+    /// template, tokenizer and vocabulary every slice shares.
+    pub async fn generate_split_streaming<F>(
+        &self,
+        slices: Vec<slice::ModelSlice>,
+        turns: &[ChatTurn],
+        options: &GenerationOptions,
+        cancel: &CancellationToken,
+        mut callback: F,
+    ) -> Result<GenerationOutcome, String>
+    where
+        F: FnMut(TokenUpdate) -> Result<(), String>,
+    {
+        if turns.is_empty() {
+            return Err("No messages in chat request".to_string());
+        }
+
+        let inputs = ChatInputs::from_request(turns, options)?;
+        let applied = self.inner.apply(&inputs)?;
+        let plan = generate::Plan::new(&self.inner, &inputs, applied, options)?;
+        let n_ctx = self.inner.n_ctx;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let inner = self.inner.clone();
+        let cancel = cancel.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            generate::run_split(&inner.model, &slices, n_ctx, &plan, &cancel, &tx)
+        });
 
         while let Some(update) = rx.recv().await {
             if let Err(error) = callback(update) {

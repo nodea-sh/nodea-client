@@ -12,4 +12,5 @@
 //! the same contract suite (tests/contract_*.rs).
 
 pub mod llama;
+pub use self::llama::slice;
 pub use self::llama::Model;
