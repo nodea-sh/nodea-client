@@ -497,4 +497,27 @@ mod tests {
             assert!(SPLITTABLE_ARCHS.contains(&arch), "{arch} is not splittable");
         }
     }
+
+    /// The allowlist must not drift from the shared fixture, which is committed
+    /// byte-identical into the backend too (`backend/fixtures/splittable_archs.json`,
+    /// read by `services.model_pooling`). The backend's own drift test guards its
+    /// copy against the same fixture, so together they pin both sides (§8.1).
+    #[test]
+    fn splittable_archs_match_the_shared_fixture() {
+        let fixture = include_str!("../../../fixtures/splittable_archs.json");
+        let parsed: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let fixture_archs: std::collections::BTreeSet<String> = parsed["archs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let ours: std::collections::BTreeSet<String> =
+            SPLITTABLE_ARCHS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            ours, fixture_archs,
+            "SPLITTABLE_ARCHS has drifted from fixtures/splittable_archs.json; \
+             edit the fixture and both repos' copies together"
+        );
+    }
 }
