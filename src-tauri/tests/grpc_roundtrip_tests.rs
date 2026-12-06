@@ -22,7 +22,7 @@ use ai4all_tauri::proto::ai4_all_service_server::{Ai4AllService, Ai4AllServiceSe
 use ai4all_tauri::proto::{
     stream_events_request, stream_events_response, CancelGeneration, ChatCompletionRequest,
     ChatMessage, DeviceIdentity, GeneratedText, Heartbeat, LayerRange, LoadModel, ModelHolding,
-    StreamEventsRequest, StreamEventsResponse, UnloadModel, Usage,
+    PoolPlacement, PoolRole, StreamEventsRequest, StreamEventsResponse, UnloadModel, Usage,
 };
 use ai4all_tauri::protocol::{classify, ServerAction};
 use std::collections::HashMap;
@@ -138,6 +138,14 @@ fn fully_populated_request() -> ChatCompletionRequest {
         logit_bias: HashMap::from([(1234u32, 5.0f32)]),
         web_search_options: Some(r#"{"search_context_size":"low"}"#.to_string()),
         reasoning_effort: Some("high".to_string()),
+        placement: Some(PoolPlacement {
+            pool_id: "pool-1".to_string(),
+            role: PoolRole::Head as i32,
+            layers: Some(LayerRange { start: 0, end: 8 }),
+            position: 0,
+            pool_size: 2,
+            n_layer: 16,
+        }),
     }
 }
 

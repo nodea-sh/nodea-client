@@ -62,6 +62,15 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
             ServerAction::Cancel { request_id }
         }
         Some(stream_events_response::Msg::UnloadModel(_)) => ServerAction::Unload,
+        // Pool stage instructions (spec §11.1). This node does not advertise
+        // `layer_split_v1` yet, so it is not sent these; treat them like any
+        // unrecognised variant - logged, never fatal - until task 012 adds the
+        // stage task that handles them.
+        Some(stream_events_response::Msg::LoadShard(_))
+        | Some(stream_events_response::Msg::StageForward(_))
+        | Some(stream_events_response::Msg::EndStage(_)) => {
+            ServerAction::Malformed { request_id }
+        }
         None => ServerAction::Malformed { request_id },
     }
 }

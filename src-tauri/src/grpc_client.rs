@@ -1142,6 +1142,8 @@ impl LoadStatusReporter {
                     progress_pct,
                     load_ms,
                     error,
+                    // This node loads whole models, not pool shards (task 012).
+                    placement: None,
                 },
             )),
             user_id: String::new(),
