@@ -47,19 +47,33 @@ impl Plan {
         applied: ChatParams,
         options: &GenerationOptions,
     ) -> Result<Self, String> {
-        let model = &inner.model;
-        let n_vocab = model.n_vocab() as u32;
-        let sampler = sampling::config(options, n_vocab)?;
-
-        let add_bos = if model.add_bos_token() {
+        let add_bos = if inner.model.add_bos_token() {
             AddBos::Always
         } else {
             AddBos::Never
         };
         let prompt = applied
-            .tokenize_prompt(model, add_bos)
+            .tokenize_prompt(&inner.model, add_bos)
             .map_err(|e| format!("Could not tokenize the prompt: {e}"))?;
-        let n_ctx = inner.n_ctx as usize;
+        Self::with_prompt(&inner.model, inner.n_ctx, inputs, applied, options, prompt)
+    }
+
+    /// Build a plan over `model`'s vocabulary with the prompt already
+    /// tokenized. A distributed tail builds its plan this way: the head
+    /// tokenized (`StageSession::prepare`) and the tail provides its own
+    /// slice's model for vocabulary-level operations (§8.2, §8.3).
+    pub fn with_prompt(
+        model: &LlamaModel,
+        n_ctx: u32,
+        inputs: &ChatInputs,
+        applied: ChatParams,
+        options: &GenerationOptions,
+        prompt: Vec<LlamaToken>,
+    ) -> Result<Self, String> {
+        let n_vocab = model.n_vocab() as u32;
+        let sampler = sampling::config(options, n_vocab)?;
+
+        let n_ctx = n_ctx as usize;
         if prompt.len() + 1 > n_ctx {
             return Err(format!(
                 "The prompt is {} tokens, which does not fit this model's {}-token context",
@@ -132,6 +146,57 @@ pub(super) fn run_split(
     run_choices(model, plan, cancel, tx, |_| {
         super::logits_source::SplitModel::new(slices, n_ctx)
     })
+}
+
+/// Drive a stage chain built from independently-opened `StageSession`s — a
+/// distributed head/middle/tail — through the shared decode loop, streaming
+/// `GeneratedText` (§8.2 `TailDriver`). The head already tokenized via
+/// `StageSession::prepare`; `prompt` is what it returned, and `tail_model` is
+/// the tail slice's own model, which provides the vocabulary the loop needs
+/// (EOG, detokenize, grammar). The sampler, stop, logprobs and `GeneratedText`
+/// assembly are the same as whole-model generation — one path, not two.
+///
+/// `n == 1` only (§8.3, Q2): a pool serves one choice. `stages` must be a head
+/// (or a whole slice alone), zero or more middles, then a tail.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_stages(
+    tail_model: &LlamaModel,
+    stages: Vec<super::slice::StageSession<'_>>,
+    inputs: &ChatInputs,
+    applied: ChatParams,
+    options: &GenerationOptions,
+    prompt: Vec<LlamaToken>,
+    n_ctx: u32,
+    cancel: &CancellationToken,
+    tx: &Sender<TokenUpdate>,
+) -> Result<GenerationOutcome, String> {
+    let plan = Plan::with_prompt(tail_model, n_ctx, inputs, applied, options, prompt)?;
+    let mut source = super::logits_source::SplitModel::from_stages(stages)?;
+    let mut completion_tokens = 0usize;
+    let start = Instant::now();
+    match run_with_source(
+        tail_model,
+        &mut source,
+        &plan,
+        0,
+        cancel,
+        tx,
+        &mut completion_tokens,
+    ) {
+        Ok(Some(())) => {}
+        Ok(None) => return Ok(GenerationOutcome::Cancelled),
+        Err(error) => {
+            eprintln!("{error}");
+            return Err(error);
+        }
+    }
+    eprintln!(
+        "Pooled generation complete: {} prompt + {} completion tokens in {:.2}s",
+        plan.prompt.len(),
+        completion_tokens,
+        start.elapsed().as_secs_f64()
+    );
+    Ok(GenerationOutcome::Completed)
 }
 
 /// The shared choice loop: build a fresh logits source per choice (each needs
@@ -249,9 +314,7 @@ pub(super) fn run_with_source(
             break;
         }
 
-        let token = sampler
-            .try_sample(source.logits_ctx(), source.logits_at())
-            .map_err(|e| format!("Sampling failed: {e}"))?;
+        let token = source.sample(&sampler)?;
 
         if model.is_eog_token(token) {
             finish = "stop";

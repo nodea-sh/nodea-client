@@ -255,6 +255,56 @@ pub fn split_run(whole: &Model, name: &str, bounds: &[u32], req: &ChatCompletion
     }
 }
 
+/// Cut `name` into stages at `bounds` and run `req` through the *distributed*
+/// pooled path — `slice::generate_pooled_streaming`, driven purely through the
+/// public per-stage entry points (the head's own slice tokenizes, the tail's
+/// own slice samples), with no whole model involved in the run (§8.2). The
+/// caller still loads the whole model separately to compare tokens against.
+pub fn pooled_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> Run {
+    let _serialised = generation_lock();
+    let path = model_path(name).expect("pooled_run on an unfetched model");
+
+    let slices: Vec<ModelSlice> = bounds
+        .windows(2)
+        .map(|w| {
+            let range = LayerRange {
+                start: w[0],
+                end: w[1],
+            };
+            rt().block_on(ModelSlice::load(&path, range, FIXTURE_LOAD))
+                .unwrap_or_else(|e| panic!("could not load {name} range [{}, {}): {e}", w[0], w[1]))
+        })
+        .collect();
+
+    let turns = request::chat_turns(req);
+    let options = request::generation_options(req);
+    let mut messages = Vec::new();
+    let cancel = CancellationToken::new();
+
+    let start = Instant::now();
+    let outcome = rt().block_on(nodea_inference::slice::generate_pooled_streaming(
+        slices,
+        &turns,
+        &options,
+        FIXTURE_LOAD.n_ctx,
+        &cancel,
+        |update| {
+            messages.push(wire::generated_text("test", &update));
+            Ok(())
+        },
+    ));
+    let elapsed = start.elapsed();
+
+    if let Err(error) = &outcome {
+        messages.push(wire::generation_error("test", error));
+    }
+    Run {
+        messages,
+        outcome,
+        elapsed,
+    }
+}
+
 /// Layer bounds that cut `n_layer` into `parts` stages at even fractions.
 pub fn even_cuts(n_layer: u32, parts: u32) -> Vec<u32> {
     (0..=parts).map(|i| n_layer * i / parts).collect()
@@ -543,6 +593,9 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_slice::two_way_splits_match_the_whole_model",
             "contract_slice::three_way_splits_match_the_whole_model_on_a_long_prompt",
             "contract_slice::the_tail_runs_the_same_sampler_chain",
+            "contract_slice::the_pooled_path_matches_the_whole_model",
+            "contract_slice::the_pooled_path_matches_on_a_long_prompt_with_a_middle",
+            "contract_slice::the_pooled_tail_runs_the_same_sampler_chain",
         ],
     ),
 ];

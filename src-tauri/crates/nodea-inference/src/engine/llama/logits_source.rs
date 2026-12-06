@@ -12,6 +12,7 @@ use super::{backend, Inner};
 use llama_cpp_4::context::params::LlamaContextParams;
 use llama_cpp_4::context::LlamaContext;
 use llama_cpp_4::llama_batch::LlamaBatch;
+use llama_cpp_4::sampling::LlamaSampler;
 use llama_cpp_4::token::LlamaToken;
 use std::num::NonZeroU32;
 
@@ -24,6 +25,16 @@ pub(super) trait LogitsSource {
     fn advance(&mut self, token: LlamaToken) -> Result<(), String>;
     fn logits_ctx(&self) -> &LlamaContext<'_>;
     fn logits_at(&self) -> i32;
+
+    /// Sample the next token from the most recent logits. The default samples
+    /// the context directly; a stage-chain tail routes it through the public
+    /// `StageSession::sample` so the in-process and distributed paths share the
+    /// one sampling primitive (§8.2).
+    fn sample(&mut self, sampler: &LlamaSampler) -> Result<LlamaToken, String> {
+        sampler
+            .try_sample(self.logits_ctx(), self.logits_at())
+            .map_err(|e| format!("Sampling failed: {e}"))
+    }
 }
 
 /// One llama context over the whole model — the original decode path.
@@ -95,35 +106,47 @@ impl LogitsSource for WholeModel<'_> {
     }
 }
 
-/// A head, zero or more middles, and a tail, run in one process. The head
-/// takes tokens; each stage forwards hidden states to the next; the tail ends
-/// in logits. This is the in-process reference for a pooled request, and what
-/// the split-equality contract test drives.
+/// A head, zero or more middles, and a tail: the stage chain behind a pooled
+/// request. The head takes tokens; each stage forwards hidden states on; the
+/// tail ends in logits and samples through its own `StageSession::sample`, the
+/// one sampling primitive the in-process and distributed paths share (§8.2).
+///
+/// Built either from a slice list it opens itself (`new`, the in-process
+/// reference the split-equality test drives) or from sessions the caller opened
+/// independently (`from_stages`, the distributed pooled path).
 pub(super) struct SplitModel<'s> {
     stages: Vec<StageSession<'s>>,
     pos: i32,
 }
 
 impl<'s> SplitModel<'s> {
-    /// Build sessions over `slices` in order: the first must be a head (or a
-    /// whole slice if there is only one), the last a tail.
+    /// Open sessions over `slices` in order and chain them.
     pub(super) fn new(slices: &'s [ModelSlice], n_ctx: u32) -> Result<Self, String> {
         if slices.is_empty() {
             return Err("a split needs at least one slice".into());
-        }
-        let last = slices.len() - 1;
-        if slices.len() > 1 {
-            if slices[0].info().role != StageRole::Head {
-                return Err("the first slice must be a head".into());
-            }
-            if slices[last].info().role != StageRole::Tail {
-                return Err("the last slice must be a tail".into());
-            }
         }
         let stages = slices
             .iter()
             .map(|slice| slice.open(n_ctx).map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
+        Self::from_stages(stages)
+    }
+
+    /// Chain `stages` the caller opened: the first must be a head (or a whole
+    /// slice if there is only one), the last a tail.
+    pub(super) fn from_stages(stages: Vec<StageSession<'s>>) -> Result<Self, String> {
+        if stages.is_empty() {
+            return Err("a split needs at least one stage".into());
+        }
+        let last = stages.len() - 1;
+        if stages.len() > 1 {
+            if stages[0].info().role != StageRole::Head {
+                return Err("the first stage must be a head".into());
+            }
+            if stages[last].info().role != StageRole::Tail {
+                return Err("the last stage must be a tail".into());
+            }
+        }
         Ok(Self { stages, pos: 0 })
     }
 
@@ -170,6 +193,17 @@ impl LogitsSource for SplitModel<'_> {
 
     fn logits_at(&self) -> i32 {
         self.stages.last().unwrap().last_output_row()
+    }
+
+    /// Route sampling through the tail's public `StageSession::sample` — the
+    /// same primitive a distributed tail calls — so there is one sampler path.
+    fn sample(&mut self, sampler: &LlamaSampler) -> Result<LlamaToken, String> {
+        self.stages
+            .last_mut()
+            .unwrap()
+            .sample(sampler)
+            .map(|s| LlamaToken(s.token as i32))
+            .map_err(|e| e.to_string())
     }
 }
 

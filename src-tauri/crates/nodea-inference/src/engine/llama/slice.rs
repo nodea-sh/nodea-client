@@ -18,13 +18,15 @@
 //! - The tail produces logits for the last row; the shared generation loop
 //!   samples them with the same sampler chain whole-model generation uses.
 
+use llama_cpp_4::chat::ChatTemplates;
 use llama_cpp_4::context::params::LlamaContextParams;
 use llama_cpp_4::context::tensor_capture::TensorCapture;
 use llama_cpp_4::context::LlamaContext;
 use llama_cpp_4::llama_batch::LlamaBatch;
 use llama_cpp_4::llama_batch_ext::{EmbeddingRows, LlamaBatchExt, LlamaProcessType};
 use llama_cpp_4::model::params::LlamaModelParams;
-use llama_cpp_4::model::LlamaModel;
+use llama_cpp_4::model::{AddBos, LlamaModel};
+use llama_cpp_4::sampling::LlamaSampler;
 use llama_cpp_4::token::LlamaToken;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
@@ -32,7 +34,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::backend;
-use crate::types::LoadOptions;
+use super::chat::ChatInputs;
+use crate::types::{ChatTurn, GenerationOptions, LoadOptions};
 
 /// Largest batch one forward takes. The capture keeps one tensor per name, so
 /// a batch split into several ubatches would lose all but the last; a single
@@ -113,6 +116,29 @@ pub enum StageOutput {
     Logits(Vec<f32>),
 }
 
+/// What a head stage renders a `ChatCompletionRequest` down to: the prompt
+/// tokens the chain forwards, and the count the tail reports as `prompt_tokens`
+/// (§8.3). The head renders and tokenizes authoritatively; a distributed tail
+/// re-renders the same request only for its own grammar/stop/parse state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedPrompt {
+    pub tokens: Vec<u32>,
+}
+
+impl PreparedPrompt {
+    /// The prompt as `LlamaToken`s for the forward path.
+    pub fn as_tokens(&self) -> Vec<LlamaToken> {
+        self.tokens.iter().map(|&t| LlamaToken(t as i32)).collect()
+    }
+}
+
+/// One token the tail sampled. Its logits stay in the tail context, where the
+/// shared loop reads logprobs for it after sampling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampledToken {
+    pub token: u32,
+}
+
 /// Why a slice could not be loaded or run.
 #[derive(Debug)]
 pub enum SliceError {
@@ -145,6 +171,11 @@ impl std::error::Error for SliceError {}
 /// per-request state itself.
 pub struct ModelSlice {
     model: Arc<LlamaModel>,
+    /// The chat templates, read from the GGUF header metadata (present on every
+    /// slice, head or not, since they are not layer tensors). A head renders
+    /// the prompt from these; a tail re-renders the same request for its parse
+    /// state. `None` only if the slice's file has no usable template.
+    templates: Option<ChatTemplates>,
     info: SliceInfo,
     n_ctx: u32,
 }
@@ -235,8 +266,12 @@ fn load_blocking(
         range,
         role,
     };
+    // The template lives in the header KVs, so even a non-head slice carries
+    // it; building it here is cheap and keeps `prepare` a pure session call.
+    let templates = ChatTemplates::from_model(&model, None).ok();
     Ok(ModelSlice {
         model: Arc::new(model),
+        templates,
         info,
         n_ctx,
     })
@@ -438,6 +473,59 @@ impl<'s> StageSession<'s> {
         self.output(n_tokens, last.map_or(0, |e| e.index()))
     }
 
+    /// Head only: render the chat template and tokenize the request against
+    /// this slice's own model (§8.2 `prepare`). A distributed head needs no
+    /// whole model — the tokenizer and template are header metadata every slice
+    /// carries. Returns the prompt tokens and their count for the tail's usage.
+    pub fn prepare(
+        &self,
+        turns: &[ChatTurn],
+        options: &GenerationOptions,
+    ) -> Result<PreparedPrompt, SliceError> {
+        if !self.is_head() {
+            return Err(SliceError::Forward(
+                "only a head stage renders and tokenizes the prompt".into(),
+            ));
+        }
+        let model = &self.slice.model;
+        let templates =
+            self.slice.templates.as_ref().ok_or_else(|| {
+                SliceError::Forward("this slice has no usable chat template".into())
+            })?;
+        let inputs = ChatInputs::from_request(turns, options).map_err(SliceError::Forward)?;
+        let params = inputs.apply_params(model.add_bos_token(), model.add_eos_token());
+        let applied = templates
+            .apply(&params)
+            .map_err(|e| SliceError::Forward(format!("the chat template could not render: {e}")))?;
+        let add_bos = if model.add_bos_token() {
+            AddBos::Always
+        } else {
+            AddBos::Never
+        };
+        let tokens = applied
+            .tokenize_prompt(model, add_bos)
+            .map_err(|e| SliceError::Forward(format!("could not tokenize the prompt: {e}")))?;
+        Ok(PreparedPrompt {
+            tokens: tokens.into_iter().map(|t| t.0 as u32).collect(),
+        })
+    }
+
+    /// Tail only: sample one token from the logits the last forward produced,
+    /// using the shared sampler chain (§8.2 `sample`). This is the one sampling
+    /// primitive both the in-process split and a distributed tail call, so the
+    /// token stream is identical. Read logprobs straight from `ctx()` after.
+    pub fn sample(&mut self, sampler: &LlamaSampler) -> Result<SampledToken, SliceError> {
+        if !self.is_tail() {
+            return Err(SliceError::Forward("only a tail stage samples".into()));
+        }
+        let token = sampler
+            .try_sample(&self.ctx, self.last_output_row)
+            .map_err(|e| SliceError::Forward(format!("sampling failed: {e}")))?;
+        Ok(SampledToken {
+            token: token.0 as u32,
+        })
+    }
+
     fn clear_capture(&mut self) {
         if let Some(capture) = self.capture {
             // SAFETY: no forward is running, so llama.cpp is not writing to it.
@@ -477,6 +565,91 @@ impl<'s> StageSession<'s> {
             data: t.data.clone(),
         }))
     }
+}
+
+/// Run a request through a chain of slices as a distributed pool, driving it
+/// purely through the public per-stage entry points: the head renders and
+/// tokenizes (`StageSession::prepare`), each stage forwards, and the tail
+/// samples (`StageSession::sample`) and streams `GeneratedText` through the
+/// same assembly as whole-model generation (§8.2 `TailDriver`). This is the
+/// engine entry a pooled request uses; the backend relay (task 013) and the
+/// client routing (task 012) drive it. `slices` must be a head (or a whole
+/// slice alone), zero or more middles, then a tail.
+///
+/// Unlike `Model::generate_split_streaming`, this needs no whole model: the
+/// head's own slice tokenizes and the tail's own slice provides the vocabulary.
+/// Decoding runs on a blocking thread (the llama.cpp contexts are not `Send`),
+/// so `slices` is moved in and the sessions are opened there.
+pub async fn generate_pooled_streaming<F>(
+    slices: Vec<ModelSlice>,
+    turns: &[ChatTurn],
+    options: &GenerationOptions,
+    n_ctx: u32,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut callback: F,
+) -> Result<crate::types::GenerationOutcome, String>
+where
+    F: FnMut(crate::types::TokenUpdate) -> Result<(), String>,
+{
+    if slices.is_empty() {
+        return Err("a pool needs at least one slice".into());
+    }
+    if turns.is_empty() {
+        return Err("No messages in chat request".to_string());
+    }
+
+    // Everything that can reject the request does so here, before a token: the
+    // tail's own slice renders (for its parse/grammar state) and provides the
+    // vocabulary the decode loop needs.
+    let inputs = ChatInputs::from_request(turns, options)?;
+    let turns = turns.to_vec();
+    let options = options.clone();
+    let cancel = cancel.clone();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let task = tokio::task::spawn_blocking(move || {
+        let n_ctx = n_ctx.min(slices[0].n_ctx);
+        let mut stages = Vec::with_capacity(slices.len());
+        for slice in &slices {
+            stages.push(slice.open(n_ctx).map_err(|e| e.to_string())?);
+        }
+        // The head renders and tokenizes from its own slice — no whole model.
+        let prompt = stages[0]
+            .prepare(&turns, &options)
+            .map_err(|e| e.to_string())?
+            .as_tokens();
+
+        let tail = slices.last().unwrap();
+        let params = inputs.apply_params(tail.model.add_bos_token(), tail.model.add_eos_token());
+        let applied = tail
+            .templates
+            .as_ref()
+            .ok_or_else(|| "the tail slice has no usable chat template".to_string())?
+            .apply(&params)
+            .map_err(|e| format!("the chat template could not render this request: {e}"))?;
+
+        super::generate::run_stages(
+            &tail.model,
+            stages,
+            &inputs,
+            applied,
+            &options,
+            prompt,
+            n_ctx,
+            &cancel,
+            &tx,
+        )
+    });
+
+    while let Some(update) = rx.recv().await {
+        if let Err(error) = callback(update) {
+            drop(rx);
+            let _ = task.await;
+            return Err(error);
+        }
+    }
+    task.await
+        .map_err(|e| format!("Pooled generation panicked: {e}"))?
 }
 
 #[cfg(test)]

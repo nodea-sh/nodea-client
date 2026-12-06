@@ -19,7 +19,8 @@ mod support;
 use nodea_inference::slice::{LayerRange, ModelSlice, SliceError, StageRole};
 use nodea_inference::LoadOptions;
 use support::{
-    assert_invariants, even_cuts, model, model_path, n_layer, req, rt, run, split_run, FIXTURE_LOAD,
+    assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, req, rt, run, split_run,
+    FIXTURE_LOAD,
 };
 
 /// The models the suite can split, with the arch each reports. `smoke` (llama),
@@ -104,6 +105,113 @@ fn three_way_splits_match_the_whole_model_on_a_long_prompt() {
     for name in SPLITTABLE {
         assert_matches_whole(name, 3, &long_request());
     }
+}
+
+/// Greedy generation through the *distributed* pooled path (the head's own
+/// slice tokenizes, the tail's own slice samples — `generate_pooled_streaming`,
+/// §8.2) must match the whole model token-for-token, exactly as the in-process
+/// split does. No whole model drives the run; the head and tail work from their
+/// own slices alone. This proves the two public per-stage entry points.
+fn assert_pooled_matches_whole(
+    name: &str,
+    parts: u32,
+    req: &nodea_inference::proto::ChatCompletionRequest,
+) {
+    let Some(whole) = model(name) else { return };
+    let Some(n_layer) = n_layer(name) else { return };
+    assert!(
+        n_layer >= parts,
+        "{name} has only {n_layer} layers; cannot cut into {parts}"
+    );
+    let bounds = even_cuts(n_layer, parts);
+
+    let whole_run = run(&whole, req);
+    assert_invariants(req, &whole_run);
+
+    let pooled = pooled_run(name, &bounds, req);
+    assert_invariants(req, &pooled);
+
+    assert_eq!(
+        pooled.text(0),
+        whole_run.text(0),
+        "{name} {parts}-way pooled path at {bounds:?} diverged from the whole model\n  whole: {:?}\n  pooled: {:?}",
+        whole_run.text(0),
+        pooled.text(0),
+    );
+    assert_eq!(
+        pooled.finish_reason(0),
+        whole_run.finish_reason(0),
+        "{name} {parts}-way pooled path finished differently"
+    );
+    assert_eq!(
+        pooled.usage().completion_tokens,
+        whole_run.usage().completion_tokens,
+        "{name} {parts}-way pooled path produced a different number of tokens"
+    );
+}
+
+/// The pooled path — a head and a tail each driving only their own slice
+/// through the public `prepare`/`sample` entry points — is token-exact with the
+/// whole model on a short greedy prompt (AC2).
+#[test]
+fn the_pooled_path_matches_the_whole_model() {
+    for name in SPLITTABLE {
+        assert_pooled_matches_whole(name, 2, &short_request());
+    }
+}
+
+/// The pooled path with a middle stage, on a prompt over one batch, also stays
+/// token-exact (AC2 — exercises a middle driven purely through the entry points).
+#[test]
+fn the_pooled_path_matches_on_a_long_prompt_with_a_middle() {
+    for name in SPLITTABLE {
+        assert_pooled_matches_whole(name, 3, &long_request());
+    }
+}
+
+/// The tail samples through its own `StageSession::sample` and assembles the
+/// same `GeneratedText` — stop, logprobs and grammar — as whole-model
+/// generation, because both run the one shared sampler (AC1/AC3). Checked on
+/// `tools` (qwen3), which supports all three, through the pooled path.
+#[test]
+fn the_pooled_tail_runs_the_same_sampler_chain() {
+    let name = "tools";
+    let Some(whole) = model(name) else { return };
+    let Some(n_layer) = n_layer(name) else { return };
+    let bounds = even_cuts(n_layer, 2);
+
+    let logprobs_req = req(r#"{"messages":[{"role":"user","content":"Count: one two"}],
+        "max_tokens":8,"temperature":0,"logprobs":true,"top_logprobs":3}"#);
+    let whole_run = run(&whole, &logprobs_req);
+    let pooled = pooled_run(name, &bounds, &logprobs_req);
+    assert_invariants(&logprobs_req, &pooled);
+    assert_eq!(
+        pooled.text(0),
+        whole_run.text(0),
+        "pooled logprobs diverged"
+    );
+
+    let stop_req = req(
+        r#"{"messages":[{"role":"user","content":"Say: alpha beta gamma delta"}],
+        "max_tokens":32,"temperature":0,"stop":["gamma"]}"#,
+    );
+    let whole_run = run(&whole, &stop_req);
+    let pooled = pooled_run(name, &bounds, &stop_req);
+    assert_invariants(&stop_req, &pooled);
+    assert_eq!(pooled.text(0), whole_run.text(0), "pooled stop diverged");
+
+    let json_req = req(
+        r#"{"messages":[{"role":"user","content":"Give a JSON object with a name."}],
+        "max_tokens":40,"temperature":0,"response_format":{"type":"json_object"}}"#,
+    );
+    let whole_run = run(&whole, &json_req);
+    let pooled = pooled_run(name, &bounds, &json_req);
+    assert_invariants(&json_req, &pooled);
+    assert_eq!(
+        pooled.text(0),
+        whole_run.text(0),
+        "pooled json_object grammar diverged"
+    );
 }
 
 /// A non-splittable architecture is refused at load, before llama.cpp, with a
