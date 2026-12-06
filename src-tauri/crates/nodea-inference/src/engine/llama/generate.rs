@@ -172,12 +172,25 @@ pub(super) fn run_stages(
 ) -> Result<GenerationOutcome, String> {
     let plan = Plan::with_prompt(tail_model, n_ctx, inputs, applied, options, prompt)?;
     let mut source = super::logits_source::SplitModel::from_stages(stages)?;
+    run_pooled(tail_model, &mut source, &plan, cancel, tx)
+}
+
+/// Run a pool's one choice (§8.3, Q2) over `source`, the tail end of a stage
+/// chain, through the shared decode loop. Used by the in-process stage chain
+/// and by a distributed tail alike.
+pub(super) fn run_pooled(
+    tail_model: &LlamaModel,
+    source: &mut dyn LogitsSource,
+    plan: &Plan,
+    cancel: &CancellationToken,
+    tx: &Sender<TokenUpdate>,
+) -> Result<GenerationOutcome, String> {
     let mut completion_tokens = 0usize;
     let start = Instant::now();
     match run_with_source(
         tail_model,
-        &mut source,
-        &plan,
+        source,
+        plan,
         0,
         cancel,
         tx,

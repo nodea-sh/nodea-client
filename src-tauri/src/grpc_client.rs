@@ -1,8 +1,8 @@
 use crate::model_manager;
 use crate::proto::ai4_all_service_client::Ai4AllServiceClient;
 use crate::proto::{
-    stream_events_request, DeviceIdentity, Heartbeat, LayerRange, ModelHolding, ModelLoadStatus,
-    StreamEventsRequest,
+    stream_events_request, DeviceIdentity, Heartbeat, LayerRange, LoadShard, ModelHolding,
+    ModelLoadStatus, PoolPlacement, StreamEventsRequest,
 };
 use crate::protocol::{self, ServerAction};
 use crate::reconnect::{
@@ -12,7 +12,8 @@ use crate::reconnect::{
 use crate::status;
 use crate::{set_connection_status, set_model_status, AppState, MessageLogEntry};
 use ai4all_tauri::catalogue;
-use ai4all_tauri::reload::{self, ReloadEvent, ReloadTimeouts};
+use ai4all_tauri::reload::{self, LoadTarget, ReloadEvent, ReloadTimeouts};
+use ai4all_tauri::stage::{self, SliceEngine, StageRouter};
 use futures::stream::{self, StreamExt};
 use nodea_inference::wire;
 use std::sync::Arc;
@@ -840,7 +841,22 @@ async fn handle_server_message(
 ) {
     // The decision itself lives in `protocol::classify`, which is pure and
     // therefore testable over a real gRPC connection without a desktop app.
-    match protocol::classify(message) {
+    // Stage messages (a pooled request, StageForward, EndStage) are routed by
+    // `stage::StageRouter`, unit-tested with a fake engine; it hands back
+    // everything else, and a cancel too, after dropping any stage session.
+    let router = StageRouter {
+        sessions: state.stage_sessions.clone(),
+        generations: state.generations.clone(),
+        engine: Arc::new(SliceEngine {
+            model_manager: state.model_manager.clone(),
+        }),
+        outbox: tx.clone(),
+        device_id: device_id.to_string(),
+    };
+    let Some(action) = router.route(protocol::classify(message)).await else {
+        return;
+    };
+    match action {
         ServerAction::Generate {
             request_id,
             turns,
@@ -951,6 +967,7 @@ async fn handle_server_message(
             let reporter = LoadStatusReporter {
                 tx: tx.clone(),
                 device_id: device_id.to_string(),
+                placement: None,
             };
 
             tokio::spawn(async move {
@@ -995,6 +1012,46 @@ async fn handle_server_message(
                 handle_unload_model(&state_clone, &app_handle_clone).await;
             });
         }
+        ServerAction::LoadShard(shard) => {
+            let placement = shard.placement.clone();
+            let content = format!(
+                "LoadShard: {} layers {:?} (ref: {}, key: {})",
+                shard.model_name,
+                placement
+                    .as_ref()
+                    .and_then(|p| p.layers.as_ref())
+                    .map(|l| (l.start, l.end)),
+                shard.model_ref,
+                shard.model_key
+            );
+            log_message(&state.message_log, app_handle, "LoadShard", &content).await;
+
+            let state_clone = state.clone();
+            let app_handle_clone = app_handle.clone();
+            let reporter = LoadStatusReporter {
+                tx: tx.clone(),
+                device_id: device_id.to_string(),
+                placement,
+            };
+            tokio::spawn(async move {
+                if let Err(e) =
+                    handle_load_shard(&state_clone, &app_handle_clone, &reporter, *shard).await
+                {
+                    eprintln!("Failed to load pool part: {}", e);
+                    log_message(
+                        &state_clone.message_log,
+                        &app_handle_clone,
+                        "ModelError",
+                        &format!("Failed to load pool part: {}", e),
+                    )
+                    .await;
+                }
+            });
+        }
+        // Handled by the router above, which never hands these back.
+        ServerAction::Stage { .. }
+        | ServerAction::StageForward(_)
+        | ServerAction::EndStage { .. } => {}
         ServerAction::Malformed { request_id } => {
             // Log empty/malformed message but don't crash the connection
             let warning_msg = format!(
@@ -1123,6 +1180,8 @@ async fn handle_chat_completion(
 struct LoadStatusReporter {
     tx: tokio::sync::mpsc::Sender<StreamEventsRequest>,
     device_id: String,
+    /// Set while loading a pool part: every status names the pool and range.
+    placement: Option<PoolPlacement>,
 }
 
 impl LoadStatusReporter {
@@ -1133,6 +1192,7 @@ impl LoadStatusReporter {
         load_ms: Option<u32>,
         error: Option<String>,
         device_id: &str,
+        placement: Option<PoolPlacement>,
     ) -> StreamEventsRequest {
         StreamEventsRequest {
             msg: Some(stream_events_request::Msg::ModelLoadStatus(
@@ -1142,8 +1202,7 @@ impl LoadStatusReporter {
                     progress_pct,
                     load_ms,
                     error,
-                    // This node loads whole models, not pool shards (task 012).
-                    placement: None,
+                    placement,
                 },
             )),
             user_id: String::new(),
@@ -1169,6 +1228,7 @@ impl LoadStatusReporter {
             load_ms,
             error,
             &self.device_id,
+            self.placement.clone(),
         );
         if let Err(e) = self.tx.send(message).await {
             eprintln!("Could not report {} for {}: {}", status, model_ref, e);
@@ -1186,6 +1246,7 @@ impl LoadStatusReporter {
             None,
             None,
             &self.device_id,
+            self.placement.clone(),
         );
         let _ = self.tx.try_send(message);
     }
@@ -1317,7 +1378,7 @@ async fn handle_load_model(
         let cached_path = cache_dir.join(model_name);
         if cached_path.exists() {
             println!("Model found in cache: {}", model_name);
-            return Ok(cached_path);
+            return Ok(LoadTarget::Whole(cached_path));
         }
 
         println!("Model not in cache, downloading...");
@@ -1402,6 +1463,7 @@ async fn handle_load_model(
             progress_callback,
         )
         .await
+        .map(LoadTarget::Whole)
     };
 
     // reload() reports synchronously; the reports need awaiting, in order.
@@ -1430,6 +1492,178 @@ async fn handle_load_model(
     };
     let (result, ()) = tokio::join!(switch, report_events);
     result
+}
+
+/// LoadShard (spec §8.4, §9.3): get this node's layer range on disk — a local
+/// cut or a ranged download of only the bytes it needs — then drain, unload
+/// and load it as a pool part, exactly as a whole-model switch does. Every
+/// status carries the placement.
+async fn handle_load_shard(
+    state: &AppState,
+    app_handle: &tauri::AppHandle,
+    reporter: &LoadStatusReporter,
+    shard: LoadShard,
+) -> Result<(), String> {
+    let _switch = state.model_switch.lock().await;
+    let registry_key: Option<String> =
+        (!shard.model_key.is_empty()).then(|| shard.model_key.clone());
+
+    let plan = match stage::plan_shard(&shard) {
+        Ok(plan) => plan,
+        Err(e) => {
+            set_model_status(
+                state,
+                app_handle,
+                status::ModelStatus::Error { message: e.clone() },
+            )
+            .await;
+            reporter
+                .send(
+                    registry_key.as_deref(),
+                    "failed",
+                    None,
+                    None,
+                    Some(e.clone()),
+                )
+                .await;
+            return Err(e);
+        }
+    };
+    if let Some(key) = &registry_key {
+        // So the partial is named in holdings after a restart.
+        catalogue::remember(&state.model_cache_dir, &plan.file_name, key);
+    }
+
+    if state
+        .model_manager
+        .lock()
+        .await
+        .is_model_loaded_and_matches(&plan.file_name)
+    {
+        println!(
+            "Pool part {} already loaded - skipping reload",
+            plan.file_name
+        );
+        set_model_status(
+            state,
+            app_handle,
+            status::ModelStatus::Ready {
+                model_name: plan.file_name.clone(),
+                load_ms: None,
+            },
+        )
+        .await;
+        reporter
+            .send(registry_key.as_deref(), "ready", Some(100), None, None)
+            .await;
+        return Ok(());
+    }
+
+    let cache_dir = state.model_cache_dir.clone();
+    let dest = cache_dir.join(&plan.file_name);
+    let range = plan.range;
+    let download = async {
+        if dest.exists() {
+            println!("Pool part found in cache: {}", plan.file_name);
+            return Ok(LoadTarget::Part {
+                path: dest.clone(),
+                range,
+            });
+        }
+        set_model_status(
+            state,
+            app_handle,
+            status::ModelStatus::Downloading {
+                model_name: plan.file_name.clone(),
+                progress: 0,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                bytes_per_sec: 0,
+            },
+        )
+        .await;
+        reporter
+            .send(registry_key.as_deref(), "downloading", Some(0), None, None)
+            .await;
+
+        // Local files of the same model to cut from before downloading (§9.3):
+        // the whole file, and any partial of it.
+        let local = local_sources(&cache_dir, &shard.model_name);
+        let (dest_for_task, shard_for_task) = (dest.clone(), shard.clone());
+        tokio::task::spawn_blocking(move || {
+            use nodea_inference::partial::{download_partial, http::HttpRangeSource, Source};
+            let net = HttpRangeSource::new(
+                &shard_for_task.model_ref,
+                &shard_for_task.revision,
+                &shard_for_task.model_name,
+            )?;
+            let source = Source {
+                net: &net,
+                repo: shard_for_task.model_ref.clone(),
+                revision: shard_for_task.revision.clone(),
+                filename: shard_for_task.model_name.clone(),
+                expected_file_sha256: shard_for_task.file_sha256.clone(),
+            };
+            download_partial(&source, range.start, range.end, &dest_for_task, &local)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("The part download panicked: {e}"))??;
+        Ok(LoadTarget::Part {
+            path: dest.clone(),
+            range,
+        })
+    };
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ReloadEvent>();
+    let switch = reload::reload(
+        &*state.model_manager,
+        &state.generations,
+        download,
+        ReloadTimeouts::default(),
+        move |event| {
+            let _ = events_tx.send(event);
+        },
+    );
+    let report_events = async {
+        while let Some(event) = events_rx.recv().await {
+            report_reload_event(
+                state,
+                app_handle,
+                reporter,
+                &plan.file_name,
+                registry_key.as_deref(),
+                event,
+            )
+            .await;
+        }
+    };
+    let (result, ()) = tokio::join!(switch, report_events);
+    result
+}
+
+/// The cached files a part of `model_name` can be cut from: the whole file
+/// and any partial of the same model.
+fn local_sources(cache_dir: &std::path::Path, model_name: &str) -> Vec<std::path::PathBuf> {
+    use nodea_inference::partial::{self, naming::gguf_stem, Holding as CacheHolding};
+    let Some(stem) = gguf_stem(model_name) else {
+        return Vec::new();
+    };
+    let Ok(scan) = partial::scan(cache_dir) else {
+        return Vec::new();
+    };
+    scan.holdings
+        .into_iter()
+        .filter_map(|holding| match holding {
+            CacheHolding::Whole { path, file_name } if file_name == model_name => Some(path),
+            CacheHolding::Partial {
+                path, file_name, ..
+            } => partial::parse_partial_file_name(&file_name)
+                .filter(|(s, _)| s == stem)
+                .map(|_| path),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn report_reload_event(
@@ -1535,6 +1769,11 @@ async fn report_reload_event(
             )
             .await;
             let previous_key = catalogue::registry_key(&state.model_cache_dir, &previous);
+            // The placement is the failed shard's, not the restored model's.
+            let reporter = LoadStatusReporter {
+                placement: None,
+                ..reporter.clone()
+            };
             reporter
                 .send(
                     previous_key.as_deref(),
@@ -1597,6 +1836,47 @@ async fn log_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pool_part_status_carries_its_placement_and_range() {
+        let placement = PoolPlacement {
+            pool_id: "pool-1".to_string(),
+            role: crate::proto::PoolRole::Head as i32,
+            layers: Some(LayerRange { start: 0, end: 14 }),
+            position: 0,
+            pool_size: 2,
+            n_layer: 28,
+        };
+        let message = LoadStatusReporter::message(
+            "qwen3-8b",
+            "ready",
+            Some(100),
+            Some(1200),
+            None,
+            "device-1",
+            Some(placement.clone()),
+        );
+        match message.msg {
+            Some(stream_events_request::Msg::ModelLoadStatus(status)) => {
+                assert_eq!(status.model_ref, "qwen3-8b");
+                assert_eq!(status.placement, Some(placement));
+            }
+            other => panic!("expected a ModelLoadStatus, got {other:?}"),
+        }
+
+        // A whole model reports no placement, as before.
+        let whole =
+            LoadStatusReporter::message("qwen3-8b", "ready", None, None, None, "device-1", None);
+        assert!(matches!(
+            whole.msg,
+            Some(stream_events_request::Msg::ModelLoadStatus(
+                ModelLoadStatus {
+                    placement: None,
+                    ..
+                }
+            ))
+        ));
+    }
 
     #[test]
     fn describe_chat_request_carries_counts_not_content() {

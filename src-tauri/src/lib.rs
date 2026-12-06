@@ -14,6 +14,7 @@ pub mod private_file;
 pub mod protocol;
 pub mod reconnect;
 pub mod reload;
+pub mod stage;
 pub mod status;
 pub mod updater;
 

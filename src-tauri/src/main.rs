@@ -198,6 +198,8 @@ struct AppState {
     // In-flight generations: per-request cancellation, and the gate a model
     // switch closes to drain them (see generations.rs).
     generations: Arc<ai4all_tauri::generations::Generations>,
+    // Open pool stage sessions, by request id (see stage.rs).
+    stage_sessions: Arc<ai4all_tauri::stage::StageSessions>,
     // Also inside model_manager, but a download has to reach it without
     // taking that lock (see reload.rs).
     model_cache_dir: Arc<PathBuf>,
@@ -1274,6 +1276,7 @@ fn main() {
                 model_status: Arc::new(Mutex::new(status::ModelStatus::NoModel)),
                 active_connection_cancel: Arc::new(Mutex::new(None)),
                 generations: Arc::new(ai4all_tauri::generations::Generations::new()),
+                stage_sessions: Arc::new(ai4all_tauri::stage::StageSessions::new()),
                 model_cache_dir: Arc::new(model_cache_dir),
                 model_switch: Arc::new(Mutex::new(())),
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),

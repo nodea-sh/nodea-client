@@ -12,7 +12,9 @@
 
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
-use crate::proto::{stream_events_response, StreamEventsResponse};
+use crate::proto::{
+    stream_events_response, LoadShard, PoolPlacement, PoolRole, StageForward, StreamEventsResponse,
+};
 
 /// A backend instruction, with the request id it applies to.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +33,20 @@ pub enum ServerAction {
         /// cannot be derived from the filename; see LoadModel in the proto.
         model_key: String,
     },
+    /// Run this node's stage of a pooled request (spec §8.4): the same
+    /// request a whole-model node gets, plus where this node sits in the pool.
+    Stage {
+        request_id: String,
+        placement: PoolPlacement,
+        turns: Vec<ChatTurn>,
+        options: Box<GenerationOptions>,
+    },
+    /// Download (or cut locally) and load a layer range of a model.
+    LoadShard(Box<LoadShard>),
+    /// One input for a running stage, for its inbox.
+    StageForward(Box<StageForward>),
+    /// The pooled request is over; drop its stage session.
+    EndStage { request_id: String },
     /// Stop generating for this request; its client went away.
     Cancel { request_id: String },
     /// Free the loaded model and stay connected, unassigned.
@@ -46,6 +62,16 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
     let request_id = message.request_id.clone();
 
     match message.msg {
+        Some(stream_events_response::Msg::ChatCompletionRequest(chat_request))
+            if pool_role(&chat_request.placement).is_some() =>
+        {
+            ServerAction::Stage {
+                request_id,
+                turns: chat_turns(&chat_request),
+                options: Box::new(generation_options(&chat_request)),
+                placement: chat_request.placement.unwrap(),
+            }
+        }
         Some(stream_events_response::Msg::ChatCompletionRequest(chat_request)) => {
             ServerAction::Generate {
                 request_id,
@@ -62,15 +88,31 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
             ServerAction::Cancel { request_id }
         }
         Some(stream_events_response::Msg::UnloadModel(_)) => ServerAction::Unload,
-        // Pool stage instructions (spec §11.1). This node does not advertise
-        // `layer_split_v1` yet, so it is not sent these; treat them like any
-        // unrecognised variant - logged, never fatal - until task 012 adds the
-        // stage task that handles them.
-        Some(stream_events_response::Msg::LoadShard(_))
-        | Some(stream_events_response::Msg::StageForward(_))
-        | Some(stream_events_response::Msg::EndStage(_)) => {
-            ServerAction::Malformed { request_id }
+        Some(stream_events_response::Msg::LoadShard(load_shard)) => {
+            ServerAction::LoadShard(Box::new(load_shard))
         }
+        Some(stream_events_response::Msg::StageForward(mut forward)) => {
+            if forward.request_id.is_empty() {
+                forward.request_id = request_id;
+            }
+            ServerAction::StageForward(Box::new(forward))
+        }
+        Some(stream_events_response::Msg::EndStage(end_stage)) => ServerAction::EndStage {
+            request_id: if end_stage.request_id.is_empty() {
+                request_id
+            } else {
+                end_stage.request_id
+            },
+        },
         None => ServerAction::Malformed { request_id },
     }
+}
+
+/// The pool role a placement gives this node; None for a whole-model request
+/// (no placement, or `POOL_ROLE_UNSPECIFIED`).
+pub fn pool_role(placement: &Option<PoolPlacement>) -> Option<PoolRole> {
+    placement
+        .as_ref()
+        .and_then(|p| PoolRole::try_from(p.role).ok())
+        .filter(|role| *role != PoolRole::Unspecified)
 }

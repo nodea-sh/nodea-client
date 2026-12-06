@@ -1,6 +1,7 @@
 //! The llama.cpp engine, through `llama-cpp-4`.
 
 mod chat;
+mod distributed;
 mod generate;
 mod logits_source;
 mod logprobs;

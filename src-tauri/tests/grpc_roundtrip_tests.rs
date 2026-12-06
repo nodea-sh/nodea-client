@@ -169,14 +169,21 @@ async fn a_chat_completion_request_survives_the_wire_with_every_field_intact() {
 
     let message = inbound.next().await.unwrap().unwrap();
 
-    // Classified exactly as the node's own handle_server_message does.
+    // Classified exactly as the node's own handle_server_message does. The
+    // request carries a pool placement, so it is a stage of a pooled request
+    // (spec §8.4), with the same turns and options a whole-model one gets.
     match classify(message) {
-        ServerAction::Generate {
+        ServerAction::Stage {
             request_id,
+            placement,
             turns,
             options,
         } => {
             assert_eq!(request_id, "req-1");
+            assert_eq!(placement.pool_id, "pool-1");
+            assert_eq!(placement.role, PoolRole::Head as i32);
+            assert_eq!(placement.layers, Some(LayerRange { start: 0, end: 8 }));
+            assert_eq!((placement.pool_size, placement.n_layer), (2, 16));
 
             // Messages, including the fields that only exist for tool calls.
             assert_eq!(turns.len(), 2);
@@ -206,7 +213,7 @@ async fn a_chat_completion_request_survives_the_wire_with_every_field_intact() {
             // A protobuf `map`, which encodes quite differently from the rest.
             assert_eq!(options.logit_bias, HashMap::from([(1234u32, 5.0f32)]));
         }
-        other => panic!("expected a Generate action, got {other:?}"),
+        other => panic!("expected a Stage action, got {other:?}"),
     }
 }
 
@@ -319,6 +326,112 @@ async fn load_model_unload_and_cancel_are_recognised_over_the_wire() {
                 request_id: "req-4".to_string()
             },
         ]
+    );
+}
+
+#[tokio::test]
+async fn pool_stage_messages_are_recognised_over_the_wire() {
+    use ai4all_tauri::proto::{
+        stage_forward, EndStage, HiddenDtype, HiddenStates, LoadShard, StageForward,
+    };
+    let placement = PoolPlacement {
+        pool_id: "pool-1".to_string(),
+        role: PoolRole::Tail as i32,
+        layers: Some(LayerRange { start: 14, end: 28 }),
+        position: 1,
+        pool_size: 2,
+        n_layer: 28,
+    };
+    let shard = LoadShard {
+        model_key: "qwen3-8b".to_string(),
+        model_ref: "Qwen/Qwen3-8B-GGUF".to_string(),
+        model_name: "Qwen3-8B-Q4_K_M.gguf".to_string(),
+        revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        placement: Some(placement.clone()),
+        file_sha256: Some("ab".repeat(32)),
+    };
+    let forward = StageForward {
+        request_id: "req-1".to_string(),
+        step: 1,
+        chunk: 2,
+        last_chunk: true,
+        pos: 512,
+        payload: Some(stage_forward::Payload::Hidden(HiddenStates {
+            n_tokens: 1,
+            n_embd: 2,
+            dtype: HiddenDtype::F32 as i32,
+            data: [1.0f32, -2.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        })),
+    };
+    let backend = MockBackend::default();
+    backend.to_send.lock().await.extend([
+        StreamEventsResponse {
+            request_id: "req-1".to_string(),
+            msg: Some(stream_events_response::Msg::ChatCompletionRequest(
+                ChatCompletionRequest {
+                    messages: vec![ChatMessage {
+                        role: "user".to_string(),
+                        content: "hi".to_string(),
+                        ..Default::default()
+                    }],
+                    placement: Some(placement.clone()),
+                    ..Default::default()
+                },
+            )),
+        },
+        StreamEventsResponse {
+            request_id: String::new(),
+            msg: Some(stream_events_response::Msg::LoadShard(shard.clone())),
+        },
+        StreamEventsResponse {
+            request_id: "req-1".to_string(),
+            msg: Some(stream_events_response::Msg::StageForward(forward.clone())),
+        },
+        StreamEventsResponse {
+            request_id: "req-1".to_string(),
+            msg: Some(stream_events_response::Msg::EndStage(EndStage {
+                request_id: "req-1".to_string(),
+            })),
+        },
+    ]);
+
+    let (mut client, _server) = connect(backend).await;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(1);
+    let mut inbound = client
+        .stream_events(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+
+    match classify(inbound.next().await.unwrap().unwrap()) {
+        ServerAction::Stage {
+            request_id,
+            placement: got,
+            turns,
+            ..
+        } => {
+            assert_eq!(request_id, "req-1");
+            assert_eq!(got, placement);
+            assert_eq!(turns.len(), 1);
+        }
+        other => panic!("expected a Stage action, got {other:?}"),
+    }
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::LoadShard(Box::new(shard))
+    );
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::StageForward(Box::new(forward))
+    );
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::EndStage {
+            request_id: "req-1".to_string()
+        }
     );
 }
 

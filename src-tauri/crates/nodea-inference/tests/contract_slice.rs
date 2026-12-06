@@ -19,8 +19,8 @@ mod support;
 use nodea_inference::slice::{LayerRange, ModelSlice, SliceError, StageRole};
 use nodea_inference::LoadOptions;
 use support::{
-    assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, req, rt, run, split_run,
-    FIXTURE_LOAD,
+    assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, relayed_run, req, rt,
+    run, split_run, FIXTURE_LOAD,
 };
 
 /// The models the suite can split, with the arch each reports. `smoke` (llama),
@@ -117,6 +117,25 @@ fn assert_pooled_matches_whole(
     parts: u32,
     req: &nodea_inference::proto::ChatCompletionRequest,
 ) {
+    assert_runner_matches_whole(name, parts, req, pooled_run);
+}
+
+/// As `assert_pooled_matches_whole`, through `relayed_run`: each member drives
+/// its own slice and talks to the others only through relay messages.
+fn assert_relayed_matches_whole(
+    name: &str,
+    parts: u32,
+    req: &nodea_inference::proto::ChatCompletionRequest,
+) {
+    assert_runner_matches_whole(name, parts, req, relayed_run);
+}
+
+fn assert_runner_matches_whole(
+    name: &str,
+    parts: u32,
+    req: &nodea_inference::proto::ChatCompletionRequest,
+    runner: fn(&str, &[u32], &nodea_inference::proto::ChatCompletionRequest) -> support::Run,
+) {
     let Some(whole) = model(name) else { return };
     let Some(n_layer) = n_layer(name) else { return };
     assert!(
@@ -128,7 +147,7 @@ fn assert_pooled_matches_whole(
     let whole_run = run(&whole, req);
     assert_invariants(req, &whole_run);
 
-    let pooled = pooled_run(name, &bounds, req);
+    let pooled = runner(name, &bounds, req);
     assert_invariants(req, &pooled);
 
     assert_eq!(
@@ -212,6 +231,56 @@ fn the_pooled_tail_runs_the_same_sampler_chain() {
         whole_run.text(0),
         "pooled json_object grammar diverged"
     );
+}
+
+/// A distributed pool — each member driving only its own slice
+/// (`run_head` / `generate_tail_streaming`) and exchanging hidden states and
+/// token ids only as relay messages, as members on separate devices do — is
+/// token-exact with the whole model on a short greedy prompt.
+#[test]
+fn the_relayed_pool_matches_the_whole_model() {
+    for name in SPLITTABLE {
+        assert_relayed_matches_whole(name, 2, &short_request());
+    }
+}
+
+/// The relayed pool with a middle member (`run_middle`) on a prompt over one
+/// prefill chunk, so the head sends it in several chunks, stays token-exact.
+#[test]
+fn the_relayed_pool_matches_on_a_long_prompt_with_a_middle() {
+    for name in SPLITTABLE {
+        assert_relayed_matches_whole(name, 3, &long_request());
+    }
+}
+
+/// A relayed tail runs the shared sampler chain: logprobs, stop and a
+/// json_object grammar match the whole model.
+#[test]
+fn the_relayed_tail_runs_the_same_sampler_chain() {
+    let name = "tools";
+    let Some(whole) = model(name) else { return };
+    let Some(n_layer) = n_layer(name) else { return };
+    let bounds = even_cuts(n_layer, 2);
+
+    for body in [
+        r#"{"messages":[{"role":"user","content":"Count: one two"}],
+        "max_tokens":8,"temperature":0,"logprobs":true,"top_logprobs":3}"#,
+        r#"{"messages":[{"role":"user","content":"Say: alpha beta gamma delta"}],
+        "max_tokens":32,"temperature":0,"stop":["gamma"]}"#,
+        r#"{"messages":[{"role":"user","content":"Give a JSON object with a name."}],
+        "max_tokens":40,"temperature":0,"response_format":{"type":"json_object"}}"#,
+    ] {
+        let request = req(body);
+        let whole_run = run(&whole, &request);
+        let relayed = relayed_run(name, &bounds, &request);
+        assert_invariants(&request, &relayed);
+        assert_eq!(
+            relayed.text(0),
+            whole_run.text(0),
+            "relayed run diverged on {body}"
+        );
+        assert_eq!(relayed.finish_reason(0), whole_run.finish_reason(0));
+    }
 }
 
 /// A non-splittable architecture is refused at load, before llama.cpp, with a

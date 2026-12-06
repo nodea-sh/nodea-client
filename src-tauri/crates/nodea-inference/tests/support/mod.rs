@@ -12,7 +12,10 @@
 #![allow(dead_code)]
 
 use nodea_inference::proto::{ChatCompletionRequest, GeneratedText};
-use nodea_inference::slice::{LayerRange, ModelSlice};
+use nodea_inference::slice::{
+    generate_tail_streaming, run_head, run_middle, LayerRange, ModelSlice, StageEmit, StageInput,
+    StageLink,
+};
 use nodea_inference::{
     request, test_models, wire, GenerationOutcome, LoadOptions, Model, RenderedPrompt,
 };
@@ -305,6 +308,165 @@ pub fn pooled_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> Ru
     }
 }
 
+/// One member's end of `relayed_run`'s in-test relay.
+struct ChanLink {
+    position: usize,
+    inbox: std::sync::mpsc::Receiver<StageInput>,
+    outbox: std::sync::mpsc::Sender<(usize, StageEmit)>,
+}
+
+impl StageLink for ChanLink {
+    fn recv(&mut self) -> Result<Option<StageInput>, String> {
+        // The relay dropping the inbox is the request ending (EndStage).
+        Ok(self.inbox.recv().ok())
+    }
+    fn send(&mut self, out: StageEmit) -> Result<(), String> {
+        self.outbox
+            .send((self.position, out))
+            .map_err(|_| "the relay is gone".to_string())
+    }
+}
+
+/// Cut `name` into stages at `bounds` and run `req` as a *distributed* pool:
+/// each member drives only its own slice through its own driver
+/// (`run_head`/`run_middle`/`generate_tail_streaming`) and talks to the others
+/// only through messages, via an in-test relay that does what the backend's
+/// does (§12.4): member i's hidden states → member i+1 at the next position,
+/// the tail's token after step k → the head for step k+1. No whole model and
+/// no shared memory between the stages.
+pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> Run {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let _serialised = generation_lock();
+    let path = model_path(name).expect("relayed_run on an unfetched model");
+    let slices: Vec<Arc<ModelSlice>> = bounds
+        .windows(2)
+        .map(|w| {
+            let range = LayerRange {
+                start: w[0],
+                end: w[1],
+            };
+            Arc::new(
+                rt().block_on(ModelSlice::load(&path, range, FIXTURE_LOAD))
+                    .unwrap_or_else(|e| panic!("could not load {name} [{}, {}): {e}", w[0], w[1])),
+            )
+        })
+        .collect();
+    let n = slices.len();
+    assert!(n >= 2, "a relayed run needs at least a head and a tail");
+
+    let turns = request::chat_turns(req);
+    let options = request::generation_options(req);
+    let (emit_tx, emit_rx) = mpsc::channel::<(usize, StageEmit)>();
+    let mut inboxes = Vec::new();
+    let mut links = Vec::new();
+    for position in 0..n {
+        let (tx, rx) = mpsc::channel();
+        inboxes.push(tx);
+        links.push(ChanLink {
+            position,
+            inbox: rx,
+            outbox: emit_tx.clone(),
+        });
+    }
+    drop(emit_tx);
+    let tail_link = links.pop().unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let relay = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            // Rows already forwarded into each member: the next `pos`.
+            let mut pos = vec![0u32; n];
+            while !done.load(Ordering::SeqCst) {
+                let Ok((from, emit)) = emit_rx.recv_timeout(Duration::from_millis(20)) else {
+                    continue;
+                };
+                match emit {
+                    StageEmit::Hidden {
+                        step,
+                        chunk,
+                        last_chunk,
+                        hidden,
+                        ..
+                    } => {
+                        let to = from + 1;
+                        let at = pos[to];
+                        pos[to] += hidden.n_tokens;
+                        if from == 0 {
+                            pos[0] += hidden.n_tokens;
+                        }
+                        let _ = inboxes[to].send(StageInput::Hidden {
+                            step,
+                            chunk,
+                            last_chunk,
+                            pos: at,
+                            hidden,
+                        });
+                    }
+                    StageEmit::Token { step, token } => {
+                        let _ = inboxes[0].send(StageInput::Token {
+                            step: step + 1,
+                            pos: pos[0],
+                            token,
+                        });
+                    }
+                }
+            }
+            // Dropping the inboxes is EndStage for every member still running.
+        }
+    });
+
+    let mut stages = Vec::new();
+    for (position, mut link) in links.into_iter().enumerate() {
+        let slice = slices[position].clone();
+        let (turns, options) = (turns.clone(), options.clone());
+        stages.push(std::thread::spawn(move || {
+            if position == 0 {
+                run_head(&slice, &turns, &options, FIXTURE_LOAD.n_ctx, &mut link)
+            } else {
+                run_middle(&slice, FIXTURE_LOAD.n_ctx, &mut link)
+            }
+        }));
+    }
+
+    let mut messages = Vec::new();
+    let cancel = CancellationToken::new();
+    let start = Instant::now();
+    let outcome = rt().block_on(generate_tail_streaming(
+        slices[n - 1].clone(),
+        &turns,
+        &options,
+        FIXTURE_LOAD.n_ctx,
+        &cancel,
+        tail_link,
+        |update| {
+            messages.push(wire::generated_text("test", &update));
+            Ok(())
+        },
+    ));
+    let elapsed = start.elapsed();
+
+    done.store(true, Ordering::SeqCst);
+    relay.join().unwrap();
+    for stage in stages {
+        stage
+            .join()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("a {name} stage failed: {e}"));
+    }
+
+    if let Err(error) = &outcome {
+        messages.push(wire::generation_error("test", error));
+    }
+    Run {
+        messages,
+        outcome,
+        elapsed,
+    }
+}
+
 /// Layer bounds that cut `n_layer` into `parts` stages at even fractions.
 pub fn even_cuts(n_layer: u32, parts: u32) -> Vec<u32> {
     (0..=parts).map(|i| n_layer * i / parts).collect()
@@ -584,9 +746,8 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
         ],
     ),
     // Loads a layer range and runs it as a pipeline stage, token-exact with the
-    // whole model and through the same sampler chain. Advertised by §8.4 app
-    // integration once grpc_client routes stage messages; the engine capability
-    // itself is proven here.
+    // whole model and through the same sampler chain — in process, and as
+    // members exchanging only relay messages (the drivers grpc_client runs).
     (
         "layer_split_v1",
         &[
@@ -596,6 +757,9 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_slice::the_pooled_path_matches_the_whole_model",
             "contract_slice::the_pooled_path_matches_on_a_long_prompt_with_a_middle",
             "contract_slice::the_pooled_tail_runs_the_same_sampler_chain",
+            "contract_slice::the_relayed_pool_matches_the_whole_model",
+            "contract_slice::the_relayed_pool_matches_on_a_long_prompt_with_a_middle",
+            "contract_slice::the_relayed_tail_runs_the_same_sampler_chain",
         ],
     ),
 ];

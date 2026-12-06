@@ -35,6 +35,10 @@ use std::sync::Arc;
 
 use super::backend;
 use super::chat::ChatInputs;
+pub use super::distributed::{
+    generate_tail_streaming, prefill_chunk_tokens, run_head, run_middle, StageEmit, StageInput,
+    StageLink, MAX_STAGE_MESSAGE_BYTES, PREFILL_CHUNK_TOKENS,
+};
 use crate::types::{ChatTurn, GenerationOptions, LoadOptions};
 
 /// Largest batch one forward takes. The capture keeps one tensor per name, so
@@ -205,6 +209,20 @@ impl ModelSlice {
     /// `n_ctx` is clamped to the context this slice was loaded with.
     pub fn open(&self, n_ctx: u32) -> Result<StageSession<'_>, SliceError> {
         StageSession::new(self, n_ctx.min(self.n_ctx))
+    }
+
+    /// The slice's own model: vocabulary and tokenizer for a distributed tail.
+    pub(super) fn model(&self) -> &LlamaModel {
+        &self.model
+    }
+
+    pub(super) fn templates(&self) -> Option<&ChatTemplates> {
+        self.templates.as_ref()
+    }
+
+    /// The context this slice was loaded with; `open` clamps to it.
+    pub(super) fn n_ctx(&self) -> u32 {
+        self.n_ctx
     }
 }
 

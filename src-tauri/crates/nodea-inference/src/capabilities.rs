@@ -35,6 +35,11 @@ pub fn node_capabilities() -> Vec<String> {
         // rollout the backend offers the wider catalog only to nodes that
         // report this.
         "llama_cpp_engine".to_string(),
+        // Serves part of a pooled model: loads a layer range on a LoadShard,
+        // runs a head/middle/tail stage session per pooled request, handles
+        // StageForward/EndStage, and reports holdings (spec §11.3). The
+        // backend never sends a LoadShard to a node without it.
+        "layer_split_v1".to_string(),
     ]
 }
 
@@ -61,6 +66,7 @@ mod tests {
             "cancel",
             "scheduler_v1",
             "llama_cpp_engine",
+            "layer_split_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),
