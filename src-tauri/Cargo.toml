@@ -6,7 +6,7 @@ authors = ["GAYOSO LLC"]
 license = "Apache-2.0"
 repository = "https://github.com/ai4all-io/nodea-client"
 edition = "2021"
-# src/bin/nodea-stage-node.rs is a second binary (task 028); `cargo run` and
+# src/bin/nodea-node.rs is a second binary, the headless node; `cargo run` and
 # the Tauri CLI still mean the app.
 default-run = "ai4all-tauri"
 
@@ -90,8 +90,8 @@ vulkan = ["nodea-inference/vulkan"]
 # LlamaModelParams::with_layer_range. Pinned by rev; removable once the
 # layer-range API lands upstream.
 [patch.crates-io]
-llama-cpp-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "81c3765bc5623d0dfd4ab966438e1d183f0682d9" }
-llama-cpp-sys-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "81c3765bc5623d0dfd4ab966438e1d183f0682d9" }
+llama-cpp-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "f8f344b8bab9584f4a5df73bd01c089c48ea52fa" }
+llama-cpp-sys-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "f8f344b8bab9584f4a5df73bd01c089c48ea52fa" }
 
 # Keep debug builds small: line numbers in our crate's backtraces, no
 # debuginfo for dependencies, which otherwise grows target/ past what a

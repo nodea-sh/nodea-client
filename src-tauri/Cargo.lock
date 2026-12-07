@@ -2350,7 +2350,7 @@ checksum = "6373607a59f0be73a39b6fe456b8192fcc3585f602af20751600e974dd455e77"
 [[package]]
 name = "llama-cpp-4"
 version = "0.12.0"
-source = "git+https://github.com/nodea-sh/llama-cpp-rs?rev=81c3765bc5623d0dfd4ab966438e1d183f0682d9#81c3765bc5623d0dfd4ab966438e1d183f0682d9"
+source = "git+https://github.com/nodea-sh/llama-cpp-rs?rev=f8f344b8bab9584f4a5df73bd01c089c48ea52fa#f8f344b8bab9584f4a5df73bd01c089c48ea52fa"
 dependencies = [
  "enumflags2",
  "llama-cpp-sys-4",
@@ -2361,7 +2361,7 @@ dependencies = [
 [[package]]
 name = "llama-cpp-sys-4"
 version = "0.12.0"
-source = "git+https://github.com/nodea-sh/llama-cpp-rs?rev=81c3765bc5623d0dfd4ab966438e1d183f0682d9#81c3765bc5623d0dfd4ab966438e1d183f0682d9"
+source = "git+https://github.com/nodea-sh/llama-cpp-rs?rev=f8f344b8bab9584f4a5df73bd01c089c48ea52fa#f8f344b8bab9584f4a5df73bd01c089c48ea52fa"
 dependencies = [
  "bindgen",
  "cc",
