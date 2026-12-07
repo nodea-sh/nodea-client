@@ -1,0 +1,282 @@
+//! A headless node: connects to a backend over gRPC and does everything the
+//! app's node does - no Tauri, no UI.
+//!
+//!   cargo run --bin nodea-node -- \
+//!     --backend http://localhost:50051 --device-id node-a --cache-dir /tmp/node-a \
+//!     [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N]
+//!
+//! Every message from the backend goes to `node::handle_message`, the same
+//! code the app runs: LoadModel (a whole model, downloaded into the cache dir)
+//! and plain ChatCompletionRequests, LoadShard and the pool stages,
+//! CancelGeneration and UnloadModel. It reports what is loaded and the files
+//! in its cache dir, and reconnects with the app's backoff when the stream
+//! ends (a backend restart), keeping the loaded model warm; it exits only when
+//! retrying cannot help, such as refused credentials.
+//! The connection loop is this file's own; the app's, in grpc_client.rs, is
+//! fuller (token refresh, connection status, the user pausing).
+
+use ai4all_tauri::catalogue;
+use ai4all_tauri::model_manager::DownloadProgress;
+use ai4all_tauri::node::{self, NodeCore, NodeEvents, PoolPart};
+use ai4all_tauri::proto::ai4_all_service_client::Ai4AllServiceClient;
+use ai4all_tauri::proto::{stream_events_request, DeviceIdentity, Heartbeat, StreamEventsRequest};
+use ai4all_tauri::reconnect;
+use ai4all_tauri::status::ModelStatus;
+use futures::stream::{self, StreamExt};
+use std::path::PathBuf;
+use std::time::Duration;
+use tonic::metadata::MetadataValue;
+use tonic::transport::{Channel, ClientTlsConfig};
+use tonic::Request;
+
+const USAGE: &str = "usage: nodea-node --backend <grpc url> --device-id <id> --cache-dir <dir>
+                  [--token <jwt>] [--memory-mb N]
+
+  --backend    the backend's gRPC endpoint, e.g. http://localhost:50051
+  --device-id  this node's device id
+  --cache-dir  where models and parts are downloaded or cut to (and found again)
+  --token      the access token; defaults to $NODEA_ACCESS_TOKEN
+  --memory-mb  total memory to report instead of the probed amount";
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+struct Args {
+    backend: String,
+    device_id: String,
+    cache_dir: PathBuf,
+    token: String,
+    memory_mb: Option<u32>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let (mut backend, mut device_id, mut cache_dir) = (None, None, None);
+    let mut token = std::env::var("NODEA_ACCESS_TOKEN").ok();
+    let mut memory_mb = None;
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--backend" => backend = Some(value()?),
+            "--device-id" => device_id = Some(value()?),
+            "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--token" => token = Some(value()?),
+            "--memory-mb" => {
+                memory_mb = Some(value()?.parse().map_err(|e| format!("--memory-mb: {e}"))?)
+            }
+            "-h" | "--help" => return Err(String::new()),
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    Ok(Args {
+        backend: backend.ok_or("--backend is required")?,
+        device_id: device_id.ok_or("--device-id is required")?,
+        cache_dir: cache_dir.ok_or("--cache-dir is required")?,
+        token: token.ok_or("--token or NODEA_ACCESS_TOKEN is required")?,
+        memory_mb,
+    })
+}
+
+/// The headless node shows what it does on stdout.
+#[derive(Clone)]
+struct Console;
+
+impl NodeEvents for Console {
+    async fn model_status(&self, status: ModelStatus) {
+        // Download progress is already printed per update by the download.
+        if !matches!(status, ModelStatus::Downloading { .. }) {
+            println!("model: {status:?}");
+        }
+    }
+
+    async fn pool_part(&self, part: Option<PoolPart>) {
+        match part {
+            Some(part) => println!("pool part: {:?}", part.view),
+            None => println!("pool part: none"),
+        }
+    }
+
+    async fn log(&self, message_type: &str, content: &str) {
+        println!("[{message_type}] {content}");
+    }
+
+    fn download_progress(&self, _progress: &DownloadProgress) {}
+}
+
+#[tokio::main]
+async fn main() {
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(error) => {
+            if !error.is_empty() {
+                eprintln!("{error}\n");
+            }
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&args.cache_dir) {
+        eprintln!("nodea-node: {}: {e}", args.cache_dir.display());
+        std::process::exit(1);
+    }
+    // Outlives every connection, so a reconnect finds the model still loaded.
+    let core = NodeCore::new(args.cache_dir.clone());
+    let mut attempt = 0;
+    loop {
+        match run(&args, &core).await {
+            Ended::Fatal(error) => {
+                eprintln!("nodea-node: {error}");
+                std::process::exit(1);
+            }
+            Ended::Retry { error, established } => {
+                attempt = reconnect::attempt_after_failure(attempt + 1, established);
+                let delay = reconnect::retry_delay_secs(attempt);
+                eprintln!("nodea-node: {error}; reconnecting in {delay}s");
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+        }
+    }
+}
+
+/// Why a connection ended.
+enum Ended {
+    /// Worth another attempt. `established`: the stream had been up, so the
+    /// backend was reachable moments ago and the backoff starts again.
+    Retry { error: String, established: bool },
+    /// Retrying cannot help: refused credentials, an invalid token.
+    Fatal(String),
+}
+
+impl Ended {
+    fn from_status(context: &str, status: tonic::Status, established: bool) -> Self {
+        let error = format!("{context}: {status}");
+        if reconnect::is_auth_error(&status) {
+            Ended::Fatal(error)
+        } else {
+            Ended::Retry { error, established }
+        }
+    }
+}
+
+fn envelope(device_id: &str, msg: stream_events_request::Msg) -> StreamEventsRequest {
+    StreamEventsRequest {
+        msg: Some(msg),
+        user_id: String::new(),
+        device_id: device_id.to_string(),
+    }
+}
+
+async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
+    let memory = ai4all_tauri::memory::probe();
+    let (total, accelerator) = match args.memory_mb {
+        Some(mb) => (mb, None),
+        None => (memory.total_memory_mb, memory.accelerator_memory_mb),
+    };
+    // What is already resident, as a registry key, so the backend adopts a
+    // warm node after a reconnect instead of reloading it.
+    let loaded_model_ref = core
+        .model_manager
+        .lock()
+        .await
+        .loaded_model_path()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .and_then(|name| catalogue::registry_key(&args.cache_dir, name));
+    DeviceIdentity {
+        device_id: args.device_id.clone(),
+        device_type: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        device_name: format!("node {}", args.device_id),
+        device_model: "nodea-node".to_string(),
+        free_memory_mb: total,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        capabilities: ai4all_tauri::node_capabilities(),
+        total_memory_mb: total,
+        available_memory_mb: memory.available_memory_mb.min(total),
+        accelerator_memory_mb: accelerator,
+        loaded_model_ref,
+        cached_model_refs: catalogue::cached_model_refs(&args.cache_dir),
+        holdings: catalogue::scan_holdings(&args.cache_dir),
+    }
+}
+
+async fn connect(backend: &str) -> Result<Channel, String> {
+    let mut endpoint = Channel::from_shared(backend.to_string())
+        .map_err(|e| format!("invalid backend URL {backend}: {e}"))?;
+    if backend.starts_with("https://") {
+        endpoint = endpoint
+            .tls_config(ClientTlsConfig::new())
+            .map_err(|e| format!("invalid TLS config for {backend}: {e}"))?;
+    }
+    endpoint
+        .connect()
+        .await
+        .map_err(|e| format!("cannot connect to {backend}: {e}"))
+}
+
+async fn run(args: &Args, core: &NodeCore) -> Ended {
+    let mut client = match connect(&args.backend).await {
+        Ok(channel) => Ai4AllServiceClient::new(channel),
+        Err(error) => {
+            return Ended::Retry {
+                error,
+                established: false,
+            }
+        }
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(100);
+    let hello = envelope(
+        &args.device_id,
+        stream_events_request::Msg::DeviceIdentity(identity(args, core).await),
+    );
+    let outbound =
+        stream::once(async move { hello }).chain(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let mut request = Request::new(outbound);
+    let metadata = request.metadata_mut();
+    match MetadataValue::try_from(format!("Bearer {}", args.token)) {
+        Ok(value) => metadata.insert("authorization", value),
+        Err(e) => return Ended::Fatal(format!("invalid token: {e}")),
+    };
+    match MetadataValue::try_from(args.device_id.clone()) {
+        Ok(value) => metadata.insert("device-id", value),
+        Err(e) => return Ended::Fatal(format!("invalid device id: {e}")),
+    };
+    let mut inbound = match client.stream_events(request).await {
+        Ok(response) => response.into_inner(),
+        Err(status) => return Ended::from_status("stream_events refused", status, false),
+    };
+    println!("connected to {} as {}", args.backend, args.device_id);
+
+    let heartbeat = {
+        let (tx, device_id) = (tx.clone(), args.device_id.clone());
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
+            loop {
+                ticker.tick().await;
+                let beat = envelope(
+                    &device_id,
+                    stream_events_request::Msg::Heartbeat(Heartbeat {}),
+                );
+                if tx.send(beat).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+
+    let ended = loop {
+        match inbound.message().await {
+            Ok(Some(message)) => {
+                node::handle_message(core, &Console, &tx, &args.device_id, message).await
+            }
+            Ok(None) => {
+                break Ended::Retry {
+                    error: "the backend closed the stream".into(),
+                    established: true,
+                }
+            }
+            Err(status) => break Ended::from_status("stream ended", status, true),
+        }
+    };
+    heartbeat.abort();
+    ended
+}

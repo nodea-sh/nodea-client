@@ -440,7 +440,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   # The real two-node end-to-end pooled request (task 028, Q14/ADR-011): two
-  # headless `nodea-stage-node` processes (src-tauri/src/bin) join a real
+  # headless `nodea-node` processes (src-tauri/src/bin) join a real
   # nodea backend's pool of the smoke model, and one /v1/chat/completions
   # through them must match the whole model token for token. The test lives in
   # nodea (backend/tests/integration/test_pool_e2e_real_node.py).
@@ -503,7 +503,7 @@ jobs:
       - name: Install backend dependencies
         run: pip install -r nodea/backend/requirements.txt
 
-      # The test builds nodea-stage-node and nodea-infer itself (cargo build),
+      # The test builds nodea-node and nodea-infer itself (cargo build),
       # spawns the two nodes and runs the backend in process (SQLite).
       - name: Two-node pooled request e2e
         working-directory: nodea

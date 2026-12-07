@@ -10,6 +10,7 @@ pub mod devlog;
 pub mod download_rate;
 pub mod generations;
 pub mod model_manager;
+pub mod node;
 pub mod private_file;
 pub mod protocol;
 pub mod reconnect;

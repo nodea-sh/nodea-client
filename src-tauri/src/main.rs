@@ -245,9 +245,9 @@ struct AppState {
     // switches downloading the same file at once.
     model_switch: Arc<Mutex<()>>,
     // The pool part this device holds, while it holds one (see
-    // grpc_client::PoolPart): the Node page's pool_placement, and what a
+    // ai4all_tauri::node::PoolPart): the Node page's pool_placement, and what a
     // pause reports as draining.
-    pool_part: Arc<Mutex<Option<grpc_client::PoolPart>>>,
+    pool_part: Arc<Mutex<Option<ai4all_tauri::node::PoolPart>>>,
     // Created on first use: picking GPU or CPU probes the accelerator.
     usage_sampler: Arc<std::sync::Mutex<Option<nodea_usage::UsageSampler>>>,
 }
@@ -457,7 +457,7 @@ async fn get_all_status(
 pub(crate) async fn set_pool_part(
     state: &AppState,
     app_handle: &tauri::AppHandle,
-    part: Option<grpc_client::PoolPart>,
+    part: Option<ai4all_tauri::node::PoolPart>,
 ) {
     let view = part.as_ref().map(|p| p.view.clone());
     *state.pool_part.lock().await = part;
@@ -559,10 +559,10 @@ async fn drain_and_disconnect_grpc(
 ) -> Result<(), String> {
     let part = state.pool_part.lock().await.clone();
     if let Some(part) = part {
-        let outcome = grpc_client::drain_pool_part(
+        let outcome = ai4all_tauri::node::drain_pool_part(
             &part,
             &state.generations,
-            grpc_client::POOL_DRAIN_TIMEOUT,
+            ai4all_tauri::node::POOL_DRAIN_TIMEOUT,
         )
         .await;
         println!(
