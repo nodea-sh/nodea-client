@@ -62,9 +62,12 @@ export function PlaygroundPage() {
             name: modelName,
           }))
           setModels(modelList)
-          if (modelList.length > 0 && !selectedModel) {
-            setSelectedModel(modelList[0].id)
-          }
+          // The stream resends the list every second: keep the user's choice
+          // while it is still served. Read it through the updater - this
+          // handler is created once, so `selectedModel` here is always ''.
+          setSelectedModel((current) =>
+            modelList.some((m: Model) => m.id === current) ? current : (modelList[0]?.id ?? ''),
+          )
         }
       } catch (err) {
         console.error('[Playground] Failed to parse models:', err)

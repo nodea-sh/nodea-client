@@ -822,9 +822,17 @@ class MockEventSource {
       if (this.closed) return
 
       switch (type) {
-        case 'models':
-          this.sendMessage(JSON.stringify(mockServedModels))
+        case 'models': {
+          // Match /v1/available-models-stream: registry keys in an
+          // { type: 'available_models', ... } envelope, resent every second.
+          const send = () =>
+            this.sendMessage(
+              JSON.stringify({ type: 'available_models', value: mockServedModels.map((m) => m.id) }),
+            )
+          send()
+          this.interval = window.setInterval(send, 1000)
           break
+        }
 
         case 'devices':
         case 'fleet': {
