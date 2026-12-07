@@ -163,7 +163,9 @@ mod tests {
 
     /// A one-shot HTTP server shaped like Hugging Face: `/resolve` answers 302
     /// with `X-Linked-Etag` and sends the client on to `/cdn`, which serves the
-    /// range with only its own ETag. Returns the base URL.
+    /// range with only its own ETag. Returns the base URL. One request per
+    /// connection, so every response says `Connection: close` - otherwise the
+    /// client reuses the first connection for `/cdn` and finds it closed.
     fn hf_like_server(body: &'static [u8]) -> String {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -184,12 +186,12 @@ mod tests {
                     }
                 }
                 let response = if request_line.contains("/resolve") {
-                    "HTTP/1.1 302 Found\r\nLocation: /cdn\r\n\
+                    "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: /cdn\r\n\
                      X-Linked-Etag: \"cafef00d\"\r\nContent-Length: 0\r\n\r\n"
                         .to_string()
                 } else {
                     format!(
-                        "HTTP/1.1 206 Partial Content\r\nETag: \"xet-hash\"\r\n\
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"xet-hash\"\r\n\
                          Content-Range: bytes 0-{}/4096\r\nContent-Length: {}\r\n\r\n",
                         body.len() - 1,
                         body.len()
