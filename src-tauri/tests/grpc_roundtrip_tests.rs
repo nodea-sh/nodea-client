@@ -21,8 +21,8 @@ use ai4all_tauri::proto::ai4_all_service_client::Ai4AllServiceClient;
 use ai4all_tauri::proto::ai4_all_service_server::{Ai4AllService, Ai4AllServiceServer};
 use ai4all_tauri::proto::{
     stream_events_request, stream_events_response, CancelGeneration, ChatCompletionRequest,
-    ChatMessage, DeviceIdentity, GeneratedText, Heartbeat, LoadModel, StreamEventsRequest,
-    StreamEventsResponse, UnloadModel, Usage,
+    ChatMessage, DeviceIdentity, GeneratedText, Heartbeat, LayerRange, LoadModel, ModelHolding,
+    PoolPlacement, PoolRole, StreamEventsRequest, StreamEventsResponse, UnloadModel, Usage,
 };
 use ai4all_tauri::protocol::{classify, ServerAction};
 use std::collections::HashMap;
@@ -138,6 +138,14 @@ fn fully_populated_request() -> ChatCompletionRequest {
         logit_bias: HashMap::from([(1234u32, 5.0f32)]),
         web_search_options: Some(r#"{"search_context_size":"low"}"#.to_string()),
         reasoning_effort: Some("high".to_string()),
+        placement: Some(PoolPlacement {
+            pool_id: "pool-1".to_string(),
+            role: PoolRole::Head as i32,
+            layers: Some(LayerRange { start: 0, end: 8 }),
+            position: 0,
+            pool_size: 2,
+            n_layer: 16,
+        }),
     }
 }
 
@@ -161,14 +169,21 @@ async fn a_chat_completion_request_survives_the_wire_with_every_field_intact() {
 
     let message = inbound.next().await.unwrap().unwrap();
 
-    // Classified exactly as the node's own handle_server_message does.
+    // Classified exactly as the node's own handle_server_message does. The
+    // request carries a pool placement, so it is a stage of a pooled request
+    // (spec §8.4), with the same turns and options a whole-model one gets.
     match classify(message) {
-        ServerAction::Generate {
+        ServerAction::Stage {
             request_id,
+            placement,
             turns,
             options,
         } => {
             assert_eq!(request_id, "req-1");
+            assert_eq!(placement.pool_id, "pool-1");
+            assert_eq!(placement.role, PoolRole::Head as i32);
+            assert_eq!(placement.layers, Some(LayerRange { start: 0, end: 8 }));
+            assert_eq!((placement.pool_size, placement.n_layer), (2, 16));
 
             // Messages, including the fields that only exist for tool calls.
             assert_eq!(turns.len(), 2);
@@ -198,7 +213,7 @@ async fn a_chat_completion_request_survives_the_wire_with_every_field_intact() {
             // A protobuf `map`, which encodes quite differently from the rest.
             assert_eq!(options.logit_bias, HashMap::from([(1234u32, 5.0f32)]));
         }
-        other => panic!("expected a Generate action, got {other:?}"),
+        other => panic!("expected a Stage action, got {other:?}"),
     }
 }
 
@@ -315,6 +330,112 @@ async fn load_model_unload_and_cancel_are_recognised_over_the_wire() {
 }
 
 #[tokio::test]
+async fn pool_stage_messages_are_recognised_over_the_wire() {
+    use ai4all_tauri::proto::{
+        stage_forward, EndStage, HiddenDtype, HiddenStates, LoadShard, StageForward,
+    };
+    let placement = PoolPlacement {
+        pool_id: "pool-1".to_string(),
+        role: PoolRole::Tail as i32,
+        layers: Some(LayerRange { start: 14, end: 28 }),
+        position: 1,
+        pool_size: 2,
+        n_layer: 28,
+    };
+    let shard = LoadShard {
+        model_key: "qwen3-8b".to_string(),
+        model_ref: "Qwen/Qwen3-8B-GGUF".to_string(),
+        model_name: "Qwen3-8B-Q4_K_M.gguf".to_string(),
+        revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        placement: Some(placement.clone()),
+        file_sha256: Some("ab".repeat(32)),
+    };
+    let forward = StageForward {
+        request_id: "req-1".to_string(),
+        step: 1,
+        chunk: 2,
+        last_chunk: true,
+        pos: 512,
+        payload: Some(stage_forward::Payload::Hidden(HiddenStates {
+            n_tokens: 1,
+            n_embd: 2,
+            dtype: HiddenDtype::F32 as i32,
+            data: [1.0f32, -2.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        })),
+    };
+    let backend = MockBackend::default();
+    backend.to_send.lock().await.extend([
+        StreamEventsResponse {
+            request_id: "req-1".to_string(),
+            msg: Some(stream_events_response::Msg::ChatCompletionRequest(
+                ChatCompletionRequest {
+                    messages: vec![ChatMessage {
+                        role: "user".to_string(),
+                        content: "hi".to_string(),
+                        ..Default::default()
+                    }],
+                    placement: Some(placement.clone()),
+                    ..Default::default()
+                },
+            )),
+        },
+        StreamEventsResponse {
+            request_id: String::new(),
+            msg: Some(stream_events_response::Msg::LoadShard(shard.clone())),
+        },
+        StreamEventsResponse {
+            request_id: "req-1".to_string(),
+            msg: Some(stream_events_response::Msg::StageForward(forward.clone())),
+        },
+        StreamEventsResponse {
+            request_id: "req-1".to_string(),
+            msg: Some(stream_events_response::Msg::EndStage(EndStage {
+                request_id: "req-1".to_string(),
+            })),
+        },
+    ]);
+
+    let (mut client, _server) = connect(backend).await;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(1);
+    let mut inbound = client
+        .stream_events(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+
+    match classify(inbound.next().await.unwrap().unwrap()) {
+        ServerAction::Stage {
+            request_id,
+            placement: got,
+            turns,
+            ..
+        } => {
+            assert_eq!(request_id, "req-1");
+            assert_eq!(got, placement);
+            assert_eq!(turns.len(), 1);
+        }
+        other => panic!("expected a Stage action, got {other:?}"),
+    }
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::LoadShard(Box::new(shard))
+    );
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::StageForward(Box::new(forward))
+    );
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::EndStage {
+            request_id: "req-1".to_string()
+        }
+    );
+}
+
+#[tokio::test]
 async fn the_device_identity_handshake_carries_capabilities_version_and_memory() {
     // B1: capability strings are the feature-gating mechanism, because every
     // build reports app_version 0.1.0 and a version compare is a no-op. If
@@ -338,6 +459,20 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
             accelerator_memory_mb: Some(10922),
             loaded_model_ref: None,
             cached_model_refs: Vec::new(),
+            holdings: vec![
+                ModelHolding {
+                    model_ref: "owner/whole-GGUF:Q4_K_M".to_string(),
+                    revision: "sha-whole".to_string(),
+                    layers: None,
+                    size_bytes: 1000,
+                },
+                ModelHolding {
+                    model_ref: "owner/part-GGUF:Q4_K_M".to_string(),
+                    revision: "sha-part".to_string(),
+                    layers: Some(LayerRange { start: 0, end: 8 }),
+                    size_bytes: 500,
+                },
+            ],
         })),
         user_id: String::new(),
         device_id: "device-1".to_string(),
@@ -371,6 +506,14 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
             "{capability} did not survive the wire",
         );
     }
+    assert_eq!(identity.holdings.len(), 2);
+    let whole = &identity.holdings[0];
+    assert_eq!(whole.model_ref, "owner/whole-GGUF:Q4_K_M");
+    assert_eq!(whole.revision, "sha-whole");
+    assert_eq!(whole.layers, None);
+    assert_eq!(whole.size_bytes, 1000);
+    let part = &identity.holdings[1];
+    assert_eq!(part.layers, Some(LayerRange { start: 0, end: 8 }));
     assert!(matches!(
         received[1].msg,
         Some(stream_events_request::Msg::Heartbeat(_))

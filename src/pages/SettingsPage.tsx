@@ -48,7 +48,8 @@ export function SettingsPage() {
       <div className="flex flex-col gap-0.5">
         <NodeNameRow />
         <Row title="Share compute" description="Whenever this device is awake and plugged in."
-             control={<Switch on={node.sharing} onChange={node.setSharing} />} />
+             control={<Switch on={node.sharing}
+                              onChange={(on) => (on ? node.setSharing(true) : node.requestPause())} />} />
         <Row last title="Model cache"
              description={cache ? `${formatGB(cache.size_bytes)} in ${cache.path}` : 'Calculating…'}
              control={<GhostButton onClick={revealCache} disabled={!cache}>Reveal</GhostButton>} />

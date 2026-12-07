@@ -1,0 +1,13 @@
+{
+  "_comment": "Canonical splittable-architecture allowlist (spec §8.1). The llama.cpp fork's llm_arch_supports_layer_range allowlist, copied as data so the backend (services.model_pooling.SPLITTABLE_ARCHS, to set registry_models.splittable) and the desktop client (nodea-inference slice::SPLITTABLE_ARCHS, to refuse at load) cannot drift. This file is committed byte-identical into both repos; each repo's drift test asserts its own copy of the constant equals this fixture.",
+  "archs": [
+    "llama",
+    "qwen2",
+    "qwen2moe",
+    "qwen3",
+    "qwen3moe",
+    "gemma3",
+    "lfm2",
+    "phi3"
+  ]
+}

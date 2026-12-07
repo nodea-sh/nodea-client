@@ -6,6 +6,9 @@ authors = ["GAYOSO LLC"]
 license = "Apache-2.0"
 repository = "https://github.com/ai4all-io/nodea-client"
 edition = "2021"
+# src/bin/nodea-node.rs is a second binary, the headless node; `cargo run` and
+# the Tauri CLI still mean the app.
+default-run = "ai4all-tauri"
 
 [lib]
 name = "ai4all_tauri"
@@ -76,6 +79,19 @@ default = []
 custom-protocol = ["tauri/custom-protocol"]
 # llama.cpp's Vulkan backend: NVIDIA, AMD and Intel GPUs on Windows and Linux.
 vulkan = ["nodea-inference/vulkan"]
+
+# Our fork of llama-cpp-4 / llama-cpp-sys-4 (nodea-sh/llama-cpp-rs, branched
+# from the v0.12.0 tag). Its vendored llama.cpp submodule is repointed to
+# nodea-sh/llama.cpp@833d53d6 (branch layer-range-012-tailfix: the layer-range
+# change re-cut onto 1c2adc75, made RANGE-AWARE for the non-blk globals, and with
+# is_tail fixed + the per-arch output head guarded so a non-tail slice loads as a
+# physical head/middle partial — no token_embd on a non-head, no output_norm/output
+# on a non-tail), which adds llama_model_params.layer_start/layer_end and
+# LlamaModelParams::with_layer_range. Pinned by rev; removable once the
+# layer-range API lands upstream.
+[patch.crates-io]
+llama-cpp-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "f8f344b8bab9584f4a5df73bd01c089c48ea52fa" }
+llama-cpp-sys-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", rev = "f8f344b8bab9584f4a5df73bd01c089c48ea52fa" }
 
 # Keep debug builds small: line numbers in our crate's backtraces, no
 # debuginfo for dependencies, which otherwise grows target/ past what a

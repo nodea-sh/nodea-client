@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { apiClient, type DeviceResponse } from '@/lib/api'
+import { apiClient, type DeviceResponse, type FleetPool } from '@/lib/api'
+import { modelDisplayName } from '@/lib/recommendedModels'
 import { isDemoMode, mockInvoke } from '@/lib/mockTauri'
 import { WEB_CONSOLE_URL, consoleDeviceUrl } from '@/lib/webConsole'
 import { ConsoleLink } from '@/components/ConsoleLink'
@@ -72,10 +73,14 @@ export function FleetPage() {
                 </span>
                 <span className="mt-[3px] block text-[13px] leading-[1.3] text-[var(--n-text-3)]">{d.type}</span>
               </span>
-              <span className="text-[14px] leading-[1.3]"
-                    style={{ color: d.connected ? 'var(--n-text-2)' : 'var(--n-text-4)' }}>
-                {d.model || '—'}
-              </span>
+              {d.pool ? (
+                <PoolPart pool={d.pool} connected={d.connected} />
+              ) : (
+                <span className="text-[14px] leading-[1.3]"
+                      style={{ color: d.connected ? 'var(--n-text-2)' : 'var(--n-text-4)' }}>
+                  {d.model || '—'}
+                </span>
+              )}
               <span className="flex items-center gap-[7px] text-[14px] font-medium leading-none"
                     style={{ color: d.connected ? 'var(--n-accent-300)' : 'var(--n-text-4)' }}>
                 <span className="h-1.5 w-1.5 rounded-full"
@@ -97,5 +102,32 @@ export function FleetPage() {
         </a>
       </div>
     </div>
+  )
+}
+
+// The pool's status dot, as on the web console's fleet row (spec §16.3).
+const POOL_DOT: Record<string, string> = {
+  ready: 'var(--n-accent-400)',
+  forming: '#f59e0b',
+  degraded: '#ef4444',
+  draining: 'var(--n-mute-4)',
+}
+
+// A pool member's part: "Llama 3.3 70B Instruct · Part 1 of 2", layers below
+// (spec §17.3, US-065).
+function PoolPart({ pool, connected }: { pool: FleetPool; connected: boolean }) {
+  return (
+    <span className="min-w-0" data-testid="pool-part">
+      <span className="flex items-center gap-1.5 text-[14px] leading-[1.3]"
+            style={{ color: connected ? 'var(--n-text-2)' : 'var(--n-text-4)' }}>
+        <span role="img" aria-label={`Pool ${pool.status}`} title={`Pool ${pool.status}`}
+              className="inline-block h-2 w-2 shrink-0 rounded-full"
+              style={{ background: POOL_DOT[pool.status] ?? 'var(--n-mute-4)' }} />
+        <span className="truncate">{modelDisplayName(pool.model_ref)} · Part {pool.part} of {pool.of}</span>
+      </span>
+      <span className="mt-[3px] block text-[13px] leading-[1.3] tabular-nums text-[var(--n-text-3)]">
+        Layers {pool.layers.first}–{pool.layers.last}
+      </span>
+    </span>
   )
 }

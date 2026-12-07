@@ -24,7 +24,11 @@ mod tests {
         async fn get_all_status(&self) -> StatusSnapshot {
             let connection = self.connection_status.lock().await.clone();
             let model = self.model_status.lock().await.clone();
-            StatusSnapshot { connection, model }
+            StatusSnapshot {
+                connection,
+                model,
+                pool_placement: None,
+            }
         }
 
         async fn set_connection_status(&self, status: ConnectionStatus) {

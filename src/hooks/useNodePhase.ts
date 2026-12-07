@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { isDemoMode, mockInvoke, mockListen, initMockTauri } from '@/lib/mockTauri'
 import { useAuth } from '@/contexts/AuthContext'
 import { apiClient, type OrgModel } from '@/lib/api'
+import { modelDisplayName } from '@/lib/recommendedModels'
 
 /* Existing backend shapes — see src-tauri/src/status.rs */
 export interface ConnectionStatus {
@@ -24,9 +25,58 @@ export interface ModelStatus {
   /** Ready: null when nothing was loaded (already resident) */
   load_ms?: number | null
 }
+/** This device's part of a pool, from the Tauri status (src-tauri/src/status.rs
+ * PoolPlacementView); null while it serves a whole model. */
+export interface PoolPlacement {
+  pool_id: string
+  model_ref: string
+  part: number
+  of: number
+  first_layer: number
+  last_layer: number
+  n_layer: number
+}
 interface StatusSnapshot {
   connection: ConnectionStatus
   model: ModelStatus
+  pool_placement?: PoolPlacement | null
+}
+
+/* This device's pool as the Node page shows it (spec §17.1): the placement is
+ * the node's own; the other members and the pool's status are the backend's
+ * (/v1/models `pooling.pools`, matched by pool id), unknown until read. */
+export interface PoolInfo {
+  part: number
+  of: number
+  firstLayer: number
+  lastLayer: number
+  modelName: string
+  /** forming | ready | degraded | draining | dissolved; undefined until known */
+  status?: string
+  /** The other members' names, in pipeline order */
+  others: string[]
+  /** The other members that are not ready yet */
+  waitingFor: string[]
+}
+
+export function poolInfo(placement: PoolPlacement | null | undefined, models: OrgModel[] | null): PoolInfo | undefined {
+  if (!placement) return undefined
+  const model = models?.find((m) => m.pooling?.pools.some((p) => p.id === placement.pool_id))
+  const pool = model?.pooling?.pools.find((p) => p.id === placement.pool_id)
+  const others = (pool?.members ?? [])
+    .filter((m) => m.position !== placement.part - 1)
+    .sort((a, b) => a.position - b.position)
+  const name = (m: { name: string | null }) => m.name ?? 'another device'
+  return {
+    part: placement.part,
+    of: placement.of,
+    firstLayer: placement.first_layer,
+    lastLayer: placement.last_layer,
+    modelName: modelDisplayName(model?.ref ?? placement.model_ref),
+    status: pool?.status,
+    others: others.map(name),
+    waitingFor: others.filter((m) => m.status !== 'ready').map(name),
+  }
 }
 
 /* The phases the UI renders. Derived, never stored.
@@ -46,6 +96,14 @@ export type NodePhase =
   | 'offline'
   | 'refused'
   | 'no-models'
+  /* A pool member whose part is loaded: waiting for the others to be ready,
+   * or the pool lost a member and waits to be repaired (spec §17.1). */
+  | 'pool-waiting'
+  | 'pool-degraded'
+
+/** The model is loaded and the Sharing toggle applies. */
+export const isReadyPhase = (phase: NodePhase): boolean =>
+  phase === 'serving' || phase === 'paused' || phase === 'pool-waiting' || phase === 'pool-degraded'
 
 export interface NodeState {
   phase: NodePhase
@@ -66,11 +124,20 @@ export interface NodeState {
   message?: string
   sharing: boolean
   setSharing: (on: boolean) => void
+  /** Pause from any entry point (widget, Settings, tray): a pool member asks
+   * for confirmation first (US-066), anything else pauses right away. */
+  requestPause: () => void
+  /** The pool pause confirmation is open */
+  confirmingPause: boolean
+  /** Close the confirmation: confirm drains then leaves, cancel changes nothing */
+  resolvePause: (confirmed: boolean) => void
   retry: () => void
   /** Null while unknown; see derivePhase. */
   orgHasModels: boolean | null
   /** An enabled model of the organization, for the API examples. */
   orgModelRef: string | null
+  /** Set while this device holds a part of a pooled model */
+  pool?: PoolInfo
 }
 
 const SHARING_KEY = 'nodea.sharing'
@@ -91,14 +158,20 @@ export function derivePhase(
   model: ModelStatus | undefined,
   sharing: boolean,
   accountInactive: boolean,
-  orgHasModels: boolean | null = null
+  orgHasModels: boolean | null = null,
+  pool?: PoolInfo
 ): NodePhase {
   if (accountInactive || connection?.type === 'Refused') return 'refused'
   if (model?.type === 'Error') return 'stalled'
   if (connection?.type === 'Error') return 'offline'
   if (model?.type === 'Downloading') return 'downloading'
   if (model?.type === 'Loading') return 'loading'
-  if (model?.type === 'Ready' && connection?.type === 'Connected') return sharing ? 'serving' : 'paused'
+  if (model?.type === 'Ready' && connection?.type === 'Connected') {
+    if (!sharing) return 'paused'
+    if (pool?.status === 'degraded') return 'pool-degraded'
+    if (pool && (pool.status === 'forming' || pool.waitingFor.length > 0)) return 'pool-waiting'
+    return 'serving'
+  }
   if (!sharing) return 'paused'
   if (orgHasModels === false) return 'no-models'
   return 'connecting'
@@ -113,6 +186,9 @@ export function useNodePhase(): NodeState {
   const orgHasModels = orgModels === null ? null : enabledModel !== null
   const [snapshot, setSnapshot] = useState<StatusSnapshot | null>(null)
   const [backend, setBackend] = useState<string>()
+  const [confirmingPause, setConfirmingPause] = useState(false)
+  // Bumped by the tray's Sharing item when a pool member asks to pause.
+  const [pauseRequests, setPauseRequests] = useState(0)
   const [now, setNow] = useState(() => Date.now())
   const [sharing, setSharingState] = useState(() => {
     if (demo) {
@@ -152,6 +228,9 @@ export function useNodePhase(): NodeState {
       lis<ModelStatus>('model-status-changed', (e) =>
         setSnapshot((p) => (p ? { ...p, model: e.payload } : p))
       ),
+      lis<PoolPlacement | null>('pool-placement-changed', (e) =>
+        setSnapshot((p) => (p ? { ...p, pool_placement: e.payload } : p))
+      ),
       // The tray's "Pause/Resume sharing" item (src-tauri/src/main.rs) calls
       // connect_grpc/disconnect_grpc directly and emits this so the app's own
       // Sharing toggle - a local preference this hook doesn't otherwise
@@ -160,6 +239,9 @@ export function useNodePhase(): NodeState {
         setSharingState(e.payload)
         localStorage.setItem(SHARING_KEY, String(e.payload))
       }),
+      // The tray's Sharing item on a pool member: it leaves the pause to the
+      // app's confirmation (US-066) instead of disconnecting.
+      lis<null>('pause-requested', () => setPauseRequests((n) => n + 1)),
     ]
 
     return () => {
@@ -190,13 +272,31 @@ export function useNodePhase(): NodeState {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [statusKnown, organizationKey, accountInactive])
 
+  const pool = poolInfo(snapshot?.pool_placement, orgModels)
+
+  // Pausing a pool member drains first: the pool takes no new requests, the
+  // ones in progress finish, then the device leaves (spec §12.8). The UI asks
+  // for confirmation before calling this (US-066).
   const setSharing = (on: boolean) => {
     setSharingState(on)
     if (on && organizationKey) sessionOrganization = organizationKey
     localStorage.setItem(SHARING_KEY, String(on))
     const inv = demo ? mockInvoke : invoke
-    inv(on ? 'connect_grpc' : 'disconnect_grpc').catch(console.error)
+    inv(on ? 'connect_grpc' : pool ? 'drain_and_disconnect_grpc' : 'disconnect_grpc').catch(console.error)
   }
+
+  const requestPause = () => (pool ? setConfirmingPause(true) : setSharing(false))
+
+  const resolvePause = (confirmed: boolean) => {
+    setConfirmingPause(false)
+    if (confirmed) setSharing(false)
+  }
+
+  // A tray request is handled here, where the pool is known.
+  useEffect(() => {
+    if (pauseRequests > 0) requestPause()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pauseRequests])
 
   const retry = () => {
     if (organizationKey) sessionOrganization = organizationKey
@@ -207,7 +307,7 @@ export function useNodePhase(): NodeState {
   const connection = snapshot?.connection
   const model = snapshot?.model
 
-  const phase = derivePhase(connection, model, sharing, accountInactive, orgHasModels)
+  const phase = derivePhase(connection, model, sharing, accountInactive, orgHasModels, pool)
 
   // Tick once a second while loading, for the elapsed counter.
   const loadStartedAt = model?.type === 'Loading' ? model.started_at_ms : undefined
@@ -234,9 +334,13 @@ export function useNodePhase(): NodeState {
     message: phase === 'stalled' ? model?.message : connection?.message ?? model?.message,
     sharing,
     setSharing,
+    requestPause,
+    confirmingPause,
+    resolvePause,
     retry,
     orgHasModels,
     orgModelRef: enabledModel?.ref ?? null,
+    pool,
   }
 }
 

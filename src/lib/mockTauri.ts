@@ -1,6 +1,8 @@
 // Mock Tauri API for demo mode
 // This simulates the status indicator behavior without a real backend
 
+import type { PoolView } from './api'
+
 interface ConnectionStatus {
   type: 'Disconnected' | 'Connecting' | 'Connected' | 'Error' | 'Refused'
   message?: string
@@ -18,9 +20,20 @@ interface ModelStatus {
   load_ms?: number | null
 }
 
+interface PoolPlacement {
+  pool_id: string
+  model_ref: string
+  part: number
+  of: number
+  first_layer: number
+  last_layer: number
+  n_layer: number
+}
+
 export interface StatusSnapshot {
   connection: ConnectionStatus
   model: ModelStatus
+  pool_placement?: PoolPlacement | null
 }
 
 // Event listener management
@@ -30,6 +43,11 @@ const eventListeners = new Map<string, Set<EventCallback>>()
 // Current mock state
 let currentConnectionStatus: ConnectionStatus = { type: 'Disconnected' }
 let currentModelStatus: ModelStatus = { type: 'NoModel' }
+let currentPoolPlacement: PoolPlacement | null = null
+
+/** The commands the app invoked, for e2e assertions (tests/node-pool.spec.ts). */
+const invoked: string[] = []
+;(window as unknown as { __mockTauriInvoked: string[] }).__mockTauriInvoked = invoked
 
 // Helper to emit events
 const emitEvent = (eventName: string, payload: any) => {
@@ -38,6 +56,18 @@ const emitEvent = (eventName: string, payload: any) => {
     listeners.forEach(callback => {
       callback({ payload })
     })
+  }
+}
+
+/** A click on the tray's Sharing item while sharing, as main.rs handles it
+ * (tray_toggle_action): a pool member asks the app to confirm (US-066), any
+ * other device disconnects right away. For e2e (tests/tray-settings-pause.spec.ts). */
+;(window as unknown as { __mockTrayPause: () => void }).__mockTrayPause = () => {
+  if (currentPoolPlacement) {
+    emitEvent('pause-requested', null)
+  } else {
+    invoked.push('disconnect_grpc')
+    emitEvent('sharing-changed', false)
   }
 }
 
@@ -149,12 +179,14 @@ const simulateModelLifecycle = () => {
 // Mock Tauri invoke
 export const mockInvoke = async <T>(command: string, args?: any): Promise<T> => {
   console.log(`[Mock Tauri] Invoking command: ${command}`, args)
+  invoked.push(command)
 
   switch (command) {
     case 'get_all_status':
       return {
         connection: currentConnectionStatus,
-        model: currentModelStatus
+        model: currentModelStatus,
+        pool_placement: currentPoolPlacement,
       } as T
 
     case 'connect_grpc':
@@ -165,6 +197,13 @@ export const mockInvoke = async <T>(command: string, args?: any): Promise<T> => 
       return Promise.resolve() as T
 
     case 'disconnect_grpc':
+      return Promise.resolve() as T
+
+    case 'drain_and_disconnect_grpc':
+      // The real command reports draining, waits for requests in progress,
+      // then leaves the pool (src-tauri/src/main.rs).
+      currentPoolPlacement = null
+      emitEvent('pool-placement-changed', null)
       return Promise.resolve() as T
 
     case 'load_model_auto':
@@ -255,6 +294,53 @@ const getForcedPhase = (): string | null => {
 }
 
 /**
+ * A pool this device is part 1 of 2 of, pinned with ?phase=part-downloading |
+ * part-loading | pool-waiting | pool-serving | pool-degraded. The placement is
+ * the Tauri status's; the pool (members, status) is what /v1/models reports,
+ * served by mockApi.getOrgModels via demoPool().
+ */
+const DEMO_POOL_ID = 'pool-demo-1'
+const DEMO_POOL_MODEL = 'bartowski/Llama-3.3-70B-Instruct-GGUF:Q4_K_M'
+const DEMO_PART_BYTES = Math.round(19.8 * 1024 ** 3)
+const DEMO_PLACEMENT: PoolPlacement = {
+  pool_id: DEMO_POOL_ID,
+  model_ref: DEMO_POOL_MODEL,
+  part: 1,
+  of: 2,
+  first_layer: 0,
+  last_layer: 39,
+  n_layer: 80,
+}
+
+export const demoPool = (): { model_ref: string; pool: PoolView } | null => {
+  const phase = getForcedPhase()
+  if (!phase?.startsWith('pool-') && !phase?.startsWith('part-')) return null
+  const officePc = {
+    'part-downloading': 'downloading',
+    'part-loading': 'loading',
+    'pool-waiting': 'loading',
+    'pool-serving': 'ready',
+    'pool-degraded': 'failed',
+  }[phase] ?? 'ready'
+  const status = phase === 'pool-serving' ? 'ready' : phase === 'pool-degraded' ? 'degraded' : 'forming'
+  const self = phase === 'part-downloading' ? 'downloading' : phase === 'part-loading' ? 'loading' : 'ready'
+  return {
+    model_ref: DEMO_POOL_MODEL,
+    pool: {
+      id: DEMO_POOL_ID,
+      status,
+      tokens_per_second: null,
+      members: [
+        { device_id: 'device-001', owner_id: 'demo-user', name: 'Demo MacBook', position: 0, role: 'head',
+          layers: { first: 0, last: 39 }, status: self },
+        { device_id: 'device-002', owner_id: 'demo-user-2', name: 'Office PC', position: 1, role: 'tail',
+          layers: { first: 40, last: 79 }, status: officePc },
+      ],
+    },
+  }
+}
+
+/**
  * The updater's state via ?update=<downloading|ready|installing> (with
  * ?demo=true); idle otherwise. Used by tests/updates.spec.ts.
  */
@@ -328,12 +414,46 @@ const applyForcedPhase = (phase: string) => {
       currentConnectionStatus = { type: 'Refused', message: 'Account is inactive' }
       currentModelStatus = { type: 'Ready', model_name: FORCED_MODEL_NAME, load_ms: FORCED_LOAD_MS }
       break
+    case 'part-downloading':
+      currentConnectionStatus = { type: 'Connected' }
+      currentPoolPlacement = DEMO_PLACEMENT
+      currentModelStatus = {
+        type: 'Downloading',
+        model_name: 'Llama-3.3-70B-Instruct-Q4_K_M.layers-0-39-of-80.gguf',
+        progress: 25,
+        downloaded_bytes: Math.round(DEMO_PART_BYTES * 0.25),
+        total_bytes: DEMO_PART_BYTES,
+        bytes_per_sec: FORCED_BYTES_PER_SEC,
+      }
+      break
+    case 'part-loading':
+      currentConnectionStatus = { type: 'Connected' }
+      currentPoolPlacement = DEMO_PLACEMENT
+      currentModelStatus = {
+        type: 'Loading',
+        model_name: 'Llama-3.3-70B-Instruct-Q4_K_M.layers-0-39-of-80.gguf',
+        started_at_ms: Date.now() - 7_000,
+      }
+      break
+    case 'pool-waiting':
+    case 'pool-serving':
+    case 'pool-degraded':
+      currentConnectionStatus = { type: 'Connected' }
+      currentPoolPlacement = DEMO_PLACEMENT
+      currentModelStatus = {
+        type: 'Ready',
+        model_name: 'Llama-3.3-70B-Instruct-Q4_K_M.layers-0-39-of-80.gguf',
+        load_ms: FORCED_LOAD_MS,
+      }
+      localStorage.setItem('nodea.sharing', 'true')
+      break
     default:
       console.warn(`[Mock Tauri] Unknown forced phase: ${phase}`)
       return
   }
   emitEvent('connection-status-changed', currentConnectionStatus)
   emitEvent('model-status-changed', currentModelStatus)
+  emitEvent('pool-placement-changed', currentPoolPlacement)
 }
 
 // Auto-start simulation when demo mode is enabled

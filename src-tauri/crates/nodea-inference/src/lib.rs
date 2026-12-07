@@ -7,12 +7,14 @@ pub mod capabilities;
 pub mod download;
 pub mod engine;
 pub mod memory;
+pub mod partial;
 pub mod request;
 pub mod test_models;
 pub mod types;
 pub mod wire;
 
 pub use capabilities::node_capabilities;
+pub use engine::slice;
 pub use engine::Model;
 pub use nodea_proto as proto;
 pub use types::*;

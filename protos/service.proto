@@ -71,6 +71,71 @@ message GeneratedText {
 message Heartbeat {
 }
 
+// A half-open [start, end) range of transformer layers, shared by holdings and
+// pool placements (spec §11.1).
+message LayerRange {
+  uint32 start = 1;
+  uint32 end = 2;
+}
+
+// One model file a device has on disk. A whole file leaves `layers` unset; a
+// partial file carries the half-open [start, end) range it holds (spec §10.1).
+message ModelHolding {
+  string model_ref = 1;            // registry key, as cached_model_refs today
+  string revision = 2;             // HF commit SHA the bytes came from ("" if unknown, old files)
+  optional LayerRange layers = 3;  // absent = the whole file
+  uint64 size_bytes = 4;           // size on disk
+}
+
+// A part's place in a pool (layer-range pipeline parallelism, spec §11.1,
+// §12.3). Sent on a LoadShard so the node knows which layers to load and its
+// role, and echoed back on ModelLoadStatus / ChatCompletionRequest so the
+// backend can route hidden states to the next member. POOL_ROLE_UNSPECIFIED
+// means the whole model (not in a pool).
+enum PoolRole {
+  POOL_ROLE_UNSPECIFIED = 0;       // whole model, not in a pool
+  POOL_ROLE_HEAD = 1;
+  POOL_ROLE_MIDDLE = 2;
+  POOL_ROLE_TAIL = 3;
+}
+
+message PoolPlacement {
+  string pool_id = 1;
+  PoolRole role = 2;
+  LayerRange layers = 3;
+  uint32 position = 4;             // 0-based order in the pipeline
+  uint32 pool_size = 5;
+  uint32 n_layer = 6;              // whole-model layer count
+}
+
+// Hidden states passed between pipeline members: the activations a stage emits
+// for the next stage, row-major over tokens. Carried as raw bytes in a known
+// dtype rather than a repeated float so a prefill chunk is one copy on the wire.
+enum HiddenDtype { HIDDEN_DTYPE_F32 = 0; HIDDEN_DTYPE_F16 = 1; }
+
+message HiddenStates {
+  uint32 n_tokens = 1;
+  uint32 n_embd = 2;
+  HiddenDtype dtype = 3;
+  bytes data = 4;                  // row-major, little-endian
+}
+
+// Node -> backend, a stage's output for one (step, chunk). The relay forwards
+// it to the next member in arrival order (spec §11.1, §11.2).
+message StageResult {
+  string request_id = 1;
+  uint32 step = 2;                 // 1 = prefill, k > 1 = decode step
+  uint32 chunk = 3;                // prefill chunk index (0 for decode)
+  bool last_chunk = 4;
+  oneof payload {
+    HiddenStates hidden = 5;       // head/middle -> next member
+    uint32 token_id = 6;           // tail -> head, after sampling step k
+  }
+  optional uint32 prompt_tokens = 7; // head, on step 1 chunk 0
+  optional string error = 8;
+  optional string error_code = 9;  // same meaning as GeneratedText.error_code
+}
+
 message DeviceIdentity {
   string device_id = 1;
   string device_type = 2;
@@ -111,6 +176,10 @@ message DeviceIdentity {
   // per-(node, model): a cached target reloads in seconds, a cold one costs a
   // multi-GB download. The node maps key -> filename for is_model_cached itself.
   repeated string cached_model_refs = 12;
+  // One entry per file in the cache, including partial files (a layer range of
+  // a model). Supersedes cached_model_refs, which stays for old backends; a new
+  // backend reads holdings and derives cached_model_refs from the whole files.
+  repeated ModelHolding holdings = 13;
 }
 
 
@@ -126,6 +195,9 @@ message ModelLoadStatus {
   // Elapsed load time: reported while loading, and total on ready.
   optional uint32 load_ms = 4;
   optional string error = 5;         // set on failed
+  // Set for a pool part, so the backend knows this load is a shard and which
+  // one (spec §11.1). Unset for a whole-model load.
+  optional PoolPlacement placement = 6;
 }
 
 
@@ -136,6 +208,7 @@ message StreamEventsRequest {
     DeviceIdentity device_identity = 5;
     // 6, not 3: 3 and 4 are the top-level user_id/device_id below.
     ModelLoadStatus model_load_status = 6;
+    StageResult stage_result = 7;
   }
 
   string user_id = 3;
@@ -151,6 +224,9 @@ message StreamEventsResponse {
     LoadModel load_model = 3;
     CancelGeneration cancel_generation = 4;
     UnloadModel unload_model = 5;
+    LoadShard load_shard = 6;
+    StageForward stage_forward = 7;
+    EndStage end_stage = 8;
   }
 }
 
@@ -166,9 +242,39 @@ message CancelGeneration {
 // Free the node's loaded model and leave it connected but unassigned. Empty:
 // a node holds one model, so there is nothing to name. The scheduler only
 // sends it when no other model fits the node; otherwise a LoadModel replaces
-// the resident model.
+// the resident model. It unloads whatever the device holds - a whole model or
+// a pool part - so it stays empty even with pools (spec §11.1, D11).
 message UnloadModel {
 }
+
+// Backend -> node: load a pool part (a layer range of a model), analogous to
+// LoadModel but carrying the placement so the node loads only its shard
+// (spec §11.1).
+message LoadShard {
+  string model_key = 1;            // registry key
+  string model_ref = 2;            // HF repo
+  string model_name = 3;           // original GGUF filename
+  string revision = 4;             // commit SHA (pinned)
+  PoolPlacement placement = 5;
+  optional string file_sha256 = 6; // whole-file sha256, if the registry knows it
+}
+
+// Backend -> node: feed a stage its input for one (step, chunk). `pos` is the
+// position of the first row/token (spec §11.1).
+message StageForward {
+  string request_id = 1;
+  uint32 step = 2;
+  uint32 chunk = 3;
+  bool last_chunk = 4;
+  uint32 pos = 5;                  // position of the first row/token
+  oneof payload {
+    HiddenStates hidden = 6;       // to middle/tail
+    uint32 token_id = 7;           // to head, for the next decode step
+  }
+}
+
+// Backend -> node: the request is finished; tear down its stage session.
+message EndStage { string request_id = 1; }
 
 // Sampling fields mirror the OpenAI chat completions API. They are optional so
 // an unset field is distinguishable from a zero value, and so older desktop
@@ -222,6 +328,10 @@ message ChatCompletionRequest {
   // rejects the rest rather than rounding them to the nearest - a caller who asked for "minimal" and
   // silently got "low" is paying for reasoning tokens they tried to avoid.
   optional string reasoning_effort = 17;
+
+  // Set when this request is dispatched to a pool member: which part it is and
+  // the layers it serves (spec §11.1). Unset for a normal whole-model request.
+  optional PoolPlacement placement = 18;
 }
 
 message ChatMessage {

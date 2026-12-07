@@ -14,6 +14,7 @@ import { AdminOnlyNote, DangerButton, EmptyState, GhostButton, PageHeader, Prima
 import { useAuth } from '@/contexts/AuthContext'
 import { announceModelsChanged } from '@/hooks/useNodePhase'
 import { apiClient, type OrgModel } from '@/lib/api'
+import { poolingCopy, pooledDeviceCount } from '@/lib/pooling'
 import { formatMemory, modelDisplayName } from '@/lib/recommendedModels'
 import { consoleModelUrl } from '@/lib/webConsole'
 
@@ -90,11 +91,12 @@ export function ModelsPage() {
                   </ConsoleLink>
                 </span>
                 <span className="mt-[3px] block truncate font-mono text-[12.5px] leading-[1.3] text-[var(--n-text-4)]">{m.ref}</span>
+                <PoolingBadge model={m} />
               </span>
               <span className="text-[14px] text-[var(--n-text-3)]">{formatMemory(m.required_memory_mb)}</span>
               <span className="text-[14px] text-[var(--n-text-3)]">
                 {m.enabled
-                  ? `${m.device_count} ${m.device_count === 1 ? 'device' : 'devices'}${m.pending_device_count ? ` · ${m.pending_device_count} starting` : ''}`
+                  ? `${pooledDeviceCount(m) ?? `${m.device_count} ${m.device_count === 1 ? 'device' : 'devices'}`}${m.pending_device_count ? ` · ${m.pending_device_count} starting` : ''}`
                   : 'Disabled'}
               </span>
               <span className="flex w-[150px] items-center justify-end gap-3">
@@ -124,6 +126,21 @@ export function ModelsPage() {
                       announceModelsChanged()
                     }} />
     </div>
+  )
+}
+
+// The model's pooling state (spec §16.1); nothing for `single` or when the
+// platform has pooling off (no `pooling` object).
+function PoolingBadge({ model }: { model: OrgModel }) {
+  const copy = poolingCopy(model)
+  if (!copy) return null
+  return (
+    <span className="mt-1.5 flex min-w-0 items-center gap-2" data-testid="pooling-badge">
+      <span className="flex-none rounded-[4px] border border-[var(--n-accent-800)] px-[6px] py-0.5 text-[12px] font-medium leading-none text-[var(--n-accent)]">
+        {copy.badge}
+      </span>
+      <span className="truncate text-[12.5px] leading-[1.3] text-[var(--n-text-3)]">{copy.detail}</span>
+    </span>
   )
 }
 

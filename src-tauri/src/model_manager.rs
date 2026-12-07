@@ -3,6 +3,7 @@
 //! `SharedModelManager`, the `ModelSlot` impl in reload.rs and the gRPC
 //! handlers keep their shapes.
 
+use nodea_inference::slice::{LayerRange, ModelSlice};
 use nodea_inference::Model;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,8 +16,15 @@ pub use nodea_inference::{
     TokenUpdate, DEFAULT_SYSTEM_PROMPT, DEFAULT_TEMPERATURE,
 };
 
+/// What the slot holds: a whole model, or one pool member's layer range (D11:
+/// one at a time).
+pub enum Loaded {
+    Whole(Model),
+    Part(Arc<ModelSlice>),
+}
+
 pub struct ModelManager {
-    model: Option<Model>,
+    model: Option<Loaded>,
     model_path: Option<PathBuf>,
     cache_dir: PathBuf,
 }
@@ -44,9 +52,39 @@ impl ModelManager {
 
         let model = Model::load(path, LoadOptions::default()).await?;
 
-        self.model = Some(model);
+        self.model = Some(Loaded::Whole(model));
         self.model_path = Some(path.to_path_buf());
         Ok(())
+    }
+
+    /// Load layers `range` of the (whole or partial) GGUF at `path` as this
+    /// node's part of a pool, freeing whatever was loaded first.
+    pub async fn load_part(
+        &mut self,
+        model_path: impl AsRef<Path>,
+        range: LayerRange,
+    ) -> Result<(), String> {
+        let path = model_path.as_ref();
+        self.unload();
+        let slice = ModelSlice::load(path, range, LoadOptions::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.model = Some(Loaded::Part(Arc::new(slice)));
+        self.model_path = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    /// The loaded pool part, for a stage to run on; None for a whole model.
+    pub fn loaded_part(&self) -> Option<Arc<ModelSlice>> {
+        match &self.model {
+            Some(Loaded::Part(slice)) => Some(slice.clone()),
+            _ => None,
+        }
+    }
+
+    /// The range of the loaded pool part; None for a whole model or nothing.
+    pub fn loaded_range(&self) -> Option<LayerRange> {
+        self.loaded_part().map(|slice| slice.info().range)
     }
 
     /// Generate a reply to a single prompt, greedily.
@@ -81,7 +119,13 @@ impl ModelManager {
     where
         F: FnMut(TokenUpdate) -> Result<(), String> + Send,
     {
-        let model = self.model.as_ref().ok_or("Model not loaded")?;
+        let model = match &self.model {
+            Some(Loaded::Whole(model)) => model,
+            Some(Loaded::Part(_)) => {
+                return Err("This node holds part of a pooled model, not a whole one".into())
+            }
+            None => return Err("Model not loaded".into()),
+        };
         model
             .generate_streaming(turns, options, cancel, callback)
             .await

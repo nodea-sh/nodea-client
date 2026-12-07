@@ -1,9 +1,12 @@
 //! The llama.cpp engine, through `llama-cpp-4`.
 
 mod chat;
+mod distributed;
 mod generate;
+mod logits_source;
 mod logprobs;
 mod sampling;
+pub mod slice;
 mod stop;
 mod utf8;
 
@@ -183,6 +186,52 @@ impl Model {
         task.await
             .map_err(|e| format!("Generation panicked: {e}"))?
     }
+
+    /// Generate a response by running `slices` as a stage chain in process,
+    /// streaming each `TokenUpdate` to `callback`. The plan — prompt, template,
+    /// sampler chain, grammar, stop, logprobs — is this (whole) model's, and
+    /// the shared decode loop runs it, so a correct split is token-exact with
+    /// `generate_streaming` (§8.2). The in-process reference for a pool.
+    ///
+    /// `self` must be the whole model the slices were cut from; it provides the
+    /// template, tokenizer and vocabulary every slice shares.
+    pub async fn generate_split_streaming<F>(
+        &self,
+        slices: Vec<slice::ModelSlice>,
+        turns: &[ChatTurn],
+        options: &GenerationOptions,
+        cancel: &CancellationToken,
+        mut callback: F,
+    ) -> Result<GenerationOutcome, String>
+    where
+        F: FnMut(TokenUpdate) -> Result<(), String>,
+    {
+        if turns.is_empty() {
+            return Err("No messages in chat request".to_string());
+        }
+
+        let inputs = ChatInputs::from_request(turns, options)?;
+        let applied = self.inner.apply(&inputs)?;
+        let plan = generate::Plan::new(&self.inner, &inputs, applied, options)?;
+        let n_ctx = self.inner.n_ctx;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let inner = self.inner.clone();
+        let cancel = cancel.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            generate::run_split(&inner.model, &slices, n_ctx, &plan, &cancel, &tx)
+        });
+
+        while let Some(update) = rx.recv().await {
+            if let Err(error) = callback(update) {
+                drop(rx);
+                let _ = task.await;
+                return Err(error);
+            }
+        }
+        task.await
+            .map_err(|e| format!("Generation panicked: {e}"))?
+    }
 }
 
 impl Inner {
@@ -270,5 +319,26 @@ fn describe(inner: &Inner) -> ModelInfo {
             && with_tools.is_ok(),
         supports_thinking: plain.map(|a| a.supports_thinking).unwrap_or(false)
             || inner.templates.supports_enable_thinking(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LlamaModelParams;
+
+    // Pins the forked llama-cpp-4's layer-range API (nodea-sh/llama-cpp-rs):
+    // `with_layer_range` must exist and map to the half-open
+    // `llama_model_params.layer_start`/`layer_end` fields the repointed
+    // llama.cpp submodule adds. No model is loaded, so this runs in CI.
+    #[test]
+    fn with_layer_range_sets_half_open_bounds() {
+        let params = LlamaModelParams::default().with_layer_range(4, 8);
+        assert_eq!(params.layer_start(), 4);
+        assert_eq!(params.layer_end(), 8);
+
+        // The default loads the whole model: start 0, end 0 ("to last layer").
+        let all = LlamaModelParams::default();
+        assert_eq!(all.layer_start(), 0);
+        assert_eq!(all.layer_end(), 0);
     }
 }

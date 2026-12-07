@@ -16,30 +16,54 @@
 use crate::generations::Generations;
 use crate::model_manager::ModelManager;
 use futures::future::BoxFuture;
+use nodea_inference::slice::LayerRange;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+/// What to load into the slot: a whole model, or a pool part — layers `range`
+/// of a (partial or whole) GGUF.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoadTarget {
+    Whole(PathBuf),
+    Part { path: PathBuf, range: LayerRange },
+}
+
+impl LoadTarget {
+    pub fn path(&self) -> &Path {
+        match self {
+            LoadTarget::Whole(path) | LoadTarget::Part { path, .. } => path,
+        }
+    }
+}
+
 /// The one-model slot reload() swaps. ModelManager in the app; a fake in tests,
 /// since a real model cannot be built without a GPU.
 pub trait ModelSlot: Send {
-    fn loaded_path(&self) -> Option<PathBuf>;
+    fn loaded(&self) -> Option<LoadTarget>;
     fn unload(&mut self);
-    fn load(&mut self, path: PathBuf) -> BoxFuture<'_, Result<(), String>>;
+    fn load(&mut self, target: LoadTarget) -> BoxFuture<'_, Result<(), String>>;
 }
 
 impl ModelSlot for ModelManager {
-    fn loaded_path(&self) -> Option<PathBuf> {
-        self.loaded_model_path().map(Path::to_path_buf)
+    fn loaded(&self) -> Option<LoadTarget> {
+        let path = self.loaded_model_path()?.to_path_buf();
+        Some(match self.loaded_range() {
+            Some(range) => LoadTarget::Part { path, range },
+            None => LoadTarget::Whole(path),
+        })
     }
 
     fn unload(&mut self) {
         ModelManager::unload(self);
     }
 
-    fn load(&mut self, path: PathBuf) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.load_model(path))
+    fn load(&mut self, target: LoadTarget) -> BoxFuture<'_, Result<(), String>> {
+        match target {
+            LoadTarget::Whole(path) => Box::pin(self.load_model(path)),
+            LoadTarget::Part { path, range } => Box::pin(self.load_part(path, range)),
+        }
     }
 }
 
@@ -101,11 +125,11 @@ pub async fn reload<M, D, R>(
 ) -> Result<(), String>
 where
     M: ModelSlot,
-    D: Future<Output = Result<PathBuf, String>>,
+    D: Future<Output = Result<LoadTarget, String>>,
     R: FnMut(ReloadEvent),
 {
-    let path = match download.await {
-        Ok(path) => path,
+    let target = match download.await {
+        Ok(target) => target,
         Err(error) => {
             report(ReloadEvent::Failed {
                 error: error.clone(),
@@ -125,10 +149,10 @@ where
 
     let result = {
         let mut model = manager.lock().await;
-        let previous = model.loaded_path();
+        let previous = model.loaded();
         model.unload();
 
-        match timed_load(&mut *model, path, &timeouts, &mut report).await {
+        match timed_load(&mut *model, target, &timeouts, &mut report).await {
             Ok(load_ms) => {
                 report(ReloadEvent::Ready { load_ms });
                 Ok(())
@@ -167,7 +191,7 @@ pub async fn unload<M: ModelSlot>(
     }
     let was_loaded = {
         let mut model = manager.lock().await;
-        let was_loaded = model.loaded_path().is_some();
+        let was_loaded = model.loaded().is_some();
         model.unload();
         was_loaded
     };
@@ -178,12 +202,12 @@ pub async fn unload<M: ModelSlot>(
 /// Load `path`, re-reporting Loading with the elapsed time until it is done.
 async fn timed_load<M: ModelSlot, R: FnMut(ReloadEvent)>(
     model: &mut M,
-    path: PathBuf,
+    target: LoadTarget,
     timeouts: &ReloadTimeouts,
     report: &mut R,
 ) -> Result<u32, String> {
     let started = Instant::now();
-    let load = tokio::time::timeout(timeouts.load, model.load(path));
+    let load = tokio::time::timeout(timeouts.load, model.load(target));
     tokio::pin!(load);
 
     report(ReloadEvent::Loading { load_ms: 0 });
@@ -207,14 +231,14 @@ async fn timed_load<M: ModelSlot, R: FnMut(ReloadEvent)>(
 
 async fn restore<M: ModelSlot, R: FnMut(ReloadEvent)>(
     model: &mut M,
-    previous: PathBuf,
+    previous: LoadTarget,
     load_timeout: Duration,
     report: &mut R,
 ) {
     let started = Instant::now();
     match tokio::time::timeout(load_timeout, model.load(previous.clone())).await {
         Ok(Ok(())) => report(ReloadEvent::Restored {
-            path: previous,
+            path: previous.path().to_path_buf(),
             load_ms: elapsed_ms(started),
         }),
         Ok(Err(error)) => eprintln!("Could not restore {:?} either: {}", previous, error),
@@ -234,6 +258,8 @@ mod tests {
     #[derive(Default)]
     struct FakeModel {
         resident: Option<PathBuf>,
+        /// The layer range of a resident pool part; None for a whole model.
+        resident_range: Option<LayerRange>,
         /// Loads that started while another model was still resident.
         double_resident_loads: usize,
         load_delay: Duration,
@@ -250,24 +276,34 @@ mod tests {
     }
 
     impl ModelSlot for FakeModel {
-        fn loaded_path(&self) -> Option<PathBuf> {
-            self.resident.clone()
+        fn loaded(&self) -> Option<LoadTarget> {
+            let path = self.resident.clone()?;
+            Some(match self.resident_range {
+                Some(range) => LoadTarget::Part { path, range },
+                None => LoadTarget::Whole(path),
+            })
         }
 
         fn unload(&mut self) {
             self.resident = None;
+            self.resident_range = None;
         }
 
-        fn load(&mut self, path: PathBuf) -> BoxFuture<'_, Result<(), String>> {
+        fn load(&mut self, target: LoadTarget) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
                 if self.resident.is_some() {
                     self.double_resident_loads += 1;
                 }
                 tokio::time::sleep(self.load_delay).await;
+                let (path, range) = match target {
+                    LoadTarget::Whole(path) => (path, None),
+                    LoadTarget::Part { path, range } => (path, Some(range)),
+                };
                 if self.fails.contains(&path) {
                     return Err(format!("cannot load {:?}", path));
                 }
                 self.resident = Some(path);
+                self.resident_range = range;
                 Ok(())
             })
         }
@@ -289,8 +325,8 @@ mod tests {
         }
     }
 
-    async fn ready(path: &str) -> Result<PathBuf, String> {
-        Ok(PathBuf::from(path))
+    async fn ready(path: &str) -> Result<LoadTarget, String> {
+        Ok(LoadTarget::Whole(PathBuf::from(path)))
     }
 
     fn kinds(events: &Events) -> Vec<&'static str> {
@@ -312,7 +348,7 @@ mod tests {
     async fn a_generation_completes_while_a_download_is_in_flight() {
         let manager = Arc::new(Mutex::new(FakeModel::serving(OLD)));
         let generations = Arc::new(Generations::new());
-        let (finish_download, download) = oneshot::channel::<Result<PathBuf, String>>();
+        let (finish_download, download) = oneshot::channel::<Result<LoadTarget, String>>();
         let (events, report) = recorder();
 
         let switch = tokio::spawn({
@@ -353,7 +389,9 @@ mod tests {
             "nothing past downloading yet"
         );
 
-        finish_download.send(Ok(PathBuf::from(NEW))).unwrap();
+        finish_download
+            .send(Ok(LoadTarget::Whole(PathBuf::from(NEW))))
+            .unwrap();
         switch.await.unwrap().unwrap();
 
         assert_eq!(manager.lock().await.resident, Some(PathBuf::from(NEW)));
@@ -536,7 +574,7 @@ mod tests {
 
         let download = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            Ok(PathBuf::from(NEW))
+            Ok(LoadTarget::Whole(PathBuf::from(NEW)))
         };
 
         reload(&manager, &Generations::new(), download, timeouts, report)
@@ -562,5 +600,60 @@ mod tests {
         // The restore is bounded by the same timeout, so it times out too and
         // leaves the node empty rather than hanging.
         assert_eq!(kinds(&events), ["draining", "loading", "failed"]);
+    }
+
+    const PART: &str = "/models/new.layers-0-13-of-28.gguf";
+    const HEAD: LayerRange = LayerRange { start: 0, end: 14 };
+
+    async fn ready_part() -> Result<LoadTarget, String> {
+        Ok(LoadTarget::Part {
+            path: PathBuf::from(PART),
+            range: HEAD,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_shard_switch_loads_the_part_in_place_of_the_whole_model() {
+        let manager = Mutex::new(FakeModel::serving(OLD));
+        let (events, report) = recorder();
+
+        reload(&manager, &Generations::new(), ready_part(), fast(), report)
+            .await
+            .unwrap();
+
+        let model = manager.lock().await;
+        assert_eq!(model.double_resident_loads, 0, "one model at a time (D11)");
+        assert_eq!(
+            model.loaded(),
+            Some(LoadTarget::Part {
+                path: PathBuf::from(PART),
+                range: HEAD
+            })
+        );
+        assert_eq!(kinds(&events), ["draining", "loading", "ready"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_part_load_restores_the_previous_part_with_its_range() {
+        let previous = LoadTarget::Part {
+            path: PathBuf::from(PART),
+            range: HEAD,
+        };
+        let manager = Mutex::new(FakeModel {
+            resident: Some(PathBuf::from(PART)),
+            resident_range: Some(HEAD),
+            fails: vec![PathBuf::from(NEW)],
+            ..Default::default()
+        });
+        let (events, report) = recorder();
+
+        let result = reload(&manager, &Generations::new(), ready(NEW), fast(), report).await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            kinds(&events),
+            ["draining", "loading", "failed", "restored"]
+        );
+        assert_eq!(manager.lock().await.loaded(), Some(previous));
     }
 }

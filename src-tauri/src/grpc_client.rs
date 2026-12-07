@@ -1,19 +1,15 @@
 use crate::model_manager;
 use crate::proto::ai4_all_service_client::Ai4AllServiceClient;
-use crate::proto::{
-    stream_events_request, DeviceIdentity, Heartbeat, ModelLoadStatus, StreamEventsRequest,
-};
-use crate::protocol::{self, ServerAction};
+use crate::proto::{stream_events_request, DeviceIdentity, Heartbeat, StreamEventsRequest};
 use crate::reconnect::{
     attempt_after_failure, graceful_close_outcome, is_auth_error, is_device_limit_error,
     retry_delay_secs, ConnectError, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS,
 };
 use crate::status;
-use crate::{set_connection_status, set_model_status, AppState, MessageLogEntry};
+use crate::{set_connection_status, set_model_status, set_pool_part, AppState, MessageLogEntry};
 use ai4all_tauri::catalogue;
-use ai4all_tauri::reload::{self, ReloadEvent, ReloadTimeouts};
+use ai4all_tauri::node::{self, NodeCore, NodeEvents, PoolPart};
 use futures::stream::{self, StreamExt};
-use nodea_inference::wire;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::Emitter;
@@ -394,9 +390,12 @@ pub async fn connect_and_stream_with_server(
         .and_then(|name| name.to_str())
         .and_then(|name| catalogue::registry_key(&state.model_cache_dir, name));
     let cached_model_refs = catalogue::cached_model_refs(&state.model_cache_dir);
+    let holdings = catalogue::scan_holdings(&state.model_cache_dir);
     println!(
-        "Reporting loaded model {:?}, cached {:?}",
-        loaded_model_ref, cached_model_refs
+        "Reporting loaded model {:?}, cached {:?}, {} holdings",
+        loaded_model_ref,
+        cached_model_refs,
+        holdings.len()
     );
 
     let device_identity = DeviceIdentity {
@@ -414,6 +413,7 @@ pub async fn connect_and_stream_with_server(
         accelerator_memory_mb: memory.accelerator_memory_mb,
         loaded_model_ref,
         cached_model_refs,
+        holdings,
     };
 
     let identity_request = StreamEventsRequest {
@@ -770,6 +770,8 @@ async fn send_heartbeat(
     Ok(())
 }
 
+/// What a node does with each message lives in `node.rs`, shared with the
+/// headless `nodea-node`; the app shows it on the Node page, tray and log.
 async fn handle_server_message(
     message: crate::proto::StreamEventsResponse,
     state: &AppState,
@@ -777,736 +779,52 @@ async fn handle_server_message(
     tx: &tokio::sync::mpsc::Sender<StreamEventsRequest>,
     device_id: &str,
 ) {
-    // The decision itself lives in `protocol::classify`, which is pure and
-    // therefore testable over a real gRPC connection without a desktop app.
-    match protocol::classify(message) {
-        ServerAction::Generate {
-            request_id,
-            turns,
-            options,
-        } => {
-            let content = format!("ChatCompletionRequest with {} messages", turns.len());
-            log_message(
-                &state.message_log,
-                app_handle,
-                "ChatCompletionRequest",
-                &content,
-            )
-            .await;
-
-            // Handle chat completion in a separate task
-            let model_manager_clone = state.model_manager.clone();
-            let app_handle_clone = app_handle.clone();
-            let message_log_clone = state.message_log.clone();
-            let tx_clone = tx.clone();
-            let device_id_clone = device_id.to_string();
-            let request_id_for_error = request_id.clone();
-
-            // Registered before the task starts, so a cancel that arrives
-            // while the model manager lock is still being acquired is not lost.
-            let Some(cancel) = state.generations.begin(&request_id).await else {
-                // Draining for a model switch: the model this was routed for
-                // is about to be unloaded. Fail it now rather than run it on
-                // whatever replaces it.
-                let error = "Node is switching models; retry on another node";
-                log_message(&state.message_log, app_handle, "ChatError", error).await;
-                send_generation_error(tx, device_id, &request_id, error).await;
-                return;
-            };
-            let generations = state.generations.clone();
-            let request_id_for_cleanup = request_id.clone();
-
-            tokio::spawn(async move {
-                let result = handle_chat_completion(
-                    &model_manager_clone,
-                    &app_handle_clone,
-                    &message_log_clone,
-                    &tx_clone,
-                    &device_id_clone,
-                    &request_id,
-                    turns,
-                    *options,
-                    &cancel,
-                )
-                .await;
-
-                generations.finish(&request_id_for_cleanup).await;
-
-                if let Err(e) = result {
-                    eprintln!("Failed to handle chat completion: {}", e);
-                    log_message(
-                        &message_log_clone,
-                        &app_handle_clone,
-                        "ChatError",
-                        &format!("Failed to generate response: {}", e),
-                    )
-                    .await;
-
-                    // Tell the backend. Previously this was logged here and
-                    // dropped, so the backend waited out its timeout and the
-                    // caller got an empty HTTP 200 - the failure was invisible
-                    // to everyone but whoever had the node's console open.
-                    send_generation_error(&tx_clone, &device_id_clone, &request_id_for_error, &e)
-                        .await;
-                }
-            });
-        }
-        ServerAction::Cancel { request_id } => {
-            // The backend's client went away. Cancelling matters because
-            // handle_chat_completion holds the model_manager lock for the whole
-            // generation, so an abandoned request otherwise pins the node until
-            // it finishes on its own.
-            if state.generations.cancel(&request_id).await {
-                log_message(
-                    &state.message_log,
-                    app_handle,
-                    "CancelGeneration",
-                    &format!("Cancelling generation for {}", request_id),
-                )
-                .await;
-            } else {
-                // Normal: the generation already finished, and the cancel
-                // lost the race.
-                debug_log(&format!(
-                    "No in-flight generation to cancel for {}",
-                    request_id
-                ));
-            }
-        }
-        ServerAction::LoadModel {
-            model_name,
-            model_ref,
-            model_key,
-        } => {
-            let content = format!(
-                "LoadModel: {} (ref: {}, key: {})",
-                model_name, model_ref, model_key
-            );
-            log_message(&state.message_log, app_handle, "LoadModel", &content).await;
-
-            // Handle model loading in a separate task
-            let state_clone = state.clone();
-            let app_handle_clone = app_handle.clone();
-            let reporter = LoadStatusReporter {
-                tx: tx.clone(),
-                device_id: device_id.to_string(),
-            };
-
-            tokio::spawn(async move {
-                if let Err(e) = handle_load_model(
-                    &state_clone,
-                    &app_handle_clone,
-                    &reporter,
-                    &model_name,
-                    &model_ref,
-                    &model_key,
-                )
-                .await
-                {
-                    eprintln!("Failed to load model: {}", e);
-                    log_message(
-                        &state_clone.message_log,
-                        &app_handle_clone,
-                        "ModelError",
-                        &format!("Failed to load model: {}", e),
-                    )
-                    .await;
-                }
-            });
-        }
-        ServerAction::Unload => {
-            // No model the organization permits fits this node (e.g. it
-            // disabled the one this node served). The backend has already
-            // stopped routing here; free the model so the node matches it.
-            // Previously only logged, which left the model resident and the
-            // app showing Ready while the backend counted the node as empty.
-            log_message(
-                &state.message_log,
-                app_handle,
-                "UnloadModel",
-                "UnloadModel received; freeing the model",
-            )
-            .await;
-
-            let state_clone = state.clone();
-            let app_handle_clone = app_handle.clone();
-            tokio::spawn(async move {
-                handle_unload_model(&state_clone, &app_handle_clone).await;
-            });
-        }
-        ServerAction::Malformed { request_id } => {
-            // Log empty/malformed message but don't crash the connection
-            let warning_msg = format!(
-                "Received empty or malformed message (request_id: {})",
-                request_id
-            );
-            log_message(
-                &state.message_log,
-                app_handle,
-                "MalformedMessage",
-                &warning_msg,
-            )
-            .await;
-            eprintln!("Warning: {}", warning_msg);
-        }
-    }
-}
-
-/// Report a terminal generation failure to the backend.
-///
-/// Shaped as a GeneratedText with `last` set and `error` populated - the same
-/// shape the backend's own timeout sentinel already produces - so no new
-/// message type or correlation logic is needed.
-async fn send_generation_error(
-    tx: &tokio::sync::mpsc::Sender<StreamEventsRequest>,
-    device_id: &str,
-    request_id: &str,
-    error: &str,
-) {
-    let request = StreamEventsRequest {
-        msg: Some(stream_events_request::Msg::GeneratedText(
-            wire::generation_error(request_id, error),
-        )),
-        user_id: String::new(),
-        device_id: device_id.to_string(),
+    let core = NodeCore {
+        model_manager: state.model_manager.clone(),
+        generations: state.generations.clone(),
+        stage_sessions: state.stage_sessions.clone(),
+        model_cache_dir: state.model_cache_dir.clone(),
+        model_switch: state.model_switch.clone(),
     };
-
-    if let Err(e) = tx.send(request).await {
-        eprintln!("Could not report generation error to the backend: {}", e);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_chat_completion(
-    model_manager: &model_manager::SharedModelManager,
-    app_handle: &tauri::AppHandle,
-    message_log: &Arc<Mutex<Vec<MessageLogEntry>>>,
-    tx: &tokio::sync::mpsc::Sender<StreamEventsRequest>,
-    device_id: &str,
-    request_id: &str,
-    turns: Vec<model_manager::ChatTurn>,
-    options: model_manager::GenerationOptions,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    if turns.is_empty() {
-        return Err("No messages in chat request".to_string());
-    }
-
-    log_message(
-        message_log,
-        app_handle,
-        "ChatGenerate",
-        &describe_chat_request(&turns),
-    )
-    .await;
-
-    // Get a lock on the model manager
-    let model_mgr = model_manager.lock().await;
-
-    // Check if model is loaded
-    if !model_mgr.is_loaded() {
-        return Err("Model not loaded".to_string());
-    }
-
-    // Prepare variables for the callback
-    let tx_clone = tx.clone();
-    let device_id_clone = device_id.to_string();
-    let request_id_clone = request_id.to_string();
-
-    // Generate response with streaming - NOTE: This is now async
-    let outcome = model_mgr
-        .generate_streaming(&turns, &options, cancel, move |update| {
-            let generated_text = wire::generated_text(&request_id_clone, &update);
-
-            // Create the StreamEventsRequest
-            let request = StreamEventsRequest {
-                msg: Some(stream_events_request::Msg::GeneratedText(generated_text)),
-                user_id: String::new(),
-                device_id: device_id_clone.clone(),
-            };
-
-            // Debug: Log token being sent
-            println!("{}", describe_token_update(&request_id_clone, &update));
-
-            // Send the message through the gRPC channel
-            // Use block_in_place to safely block from within the runtime
-            // SendError hands the whole unsent request back, hence its size.
-            #[allow(clippy::result_large_err)]
-            let send_result = tokio::task::block_in_place(|| tx_clone.blocking_send(request));
-
-            match send_result {
-                Ok(_) => println!("✓ Token sent successfully"),
-                Err(ref e) => println!("✗ Failed to send token: {}", e),
-            }
-
-            send_result.map_err(|e| format!("Failed to send generated text: {}", e))?;
-
-            Ok(())
-        })
-        .await?;
-
-    // A cancellation is not a failure: the backend already gave up on this
-    // request, so there is nobody to report anything to.
-    let content = match outcome {
-        model_manager::GenerationOutcome::Completed => "Response generation complete",
-        model_manager::GenerationOutcome::Cancelled => "Generation cancelled by the backend",
+    let events = AppEvents {
+        state: state.clone(),
+        app_handle: app_handle.clone(),
     };
-
-    log_message(message_log, app_handle, "ChatComplete", content).await;
-
-    Ok(())
+    node::handle_message(&core, &events, tx, device_id, message).await;
 }
 
-/// Sends ModelLoadStatus for one connection.
 #[derive(Clone)]
-struct LoadStatusReporter {
-    tx: tokio::sync::mpsc::Sender<StreamEventsRequest>,
-    device_id: String,
+struct AppEvents {
+    state: AppState,
+    app_handle: tauri::AppHandle,
 }
 
-impl LoadStatusReporter {
-    fn message(
-        model_ref: &str,
-        status: &str,
-        progress_pct: Option<u32>,
-        load_ms: Option<u32>,
-        error: Option<String>,
-        device_id: &str,
-    ) -> StreamEventsRequest {
-        StreamEventsRequest {
-            msg: Some(stream_events_request::Msg::ModelLoadStatus(
-                ModelLoadStatus {
-                    model_ref: model_ref.to_string(),
-                    status: status.to_string(),
-                    progress_pct,
-                    load_ms,
-                    error,
-                },
-            )),
-            user_id: String::new(),
-            device_id: device_id.to_string(),
-        }
+impl NodeEvents for AppEvents {
+    async fn model_status(&self, status: status::ModelStatus) {
+        set_model_status(&self.state, &self.app_handle, status).await;
     }
 
-    async fn send(
-        &self,
-        model_ref: Option<&str>,
-        status: &str,
-        progress_pct: Option<u32>,
-        load_ms: Option<u32>,
-        error: Option<String>,
-    ) {
-        // The backend knows models only by registry key; a file outside the
-        // catalogue has nothing it could match.
-        let Some(model_ref) = model_ref else { return };
-        let message = Self::message(
-            model_ref,
-            status,
-            progress_pct,
-            load_ms,
-            error,
-            &self.device_id,
-        );
-        if let Err(e) = self.tx.send(message).await {
-            eprintln!("Could not report {} for {}: {}", status, model_ref, e);
-        }
+    async fn pool_part(&self, part: Option<PoolPart>) {
+        set_pool_part(&self.state, &self.app_handle, part).await;
     }
 
-    /// For the download's progress callback, which cannot await. A dropped
-    /// progress update is harmless; the next one supersedes it.
-    fn try_send_progress(&self, model_ref: Option<&str>, progress_pct: u32) {
-        let Some(model_ref) = model_ref else { return };
-        let message = Self::message(
-            model_ref,
-            "downloading",
-            Some(progress_pct),
-            None,
-            None,
-            &self.device_id,
-        );
-        let _ = self.tx.try_send(message);
-    }
-}
-
-fn file_name(path: &std::path::Path) -> String {
-    path.file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or_default()
-        .to_string()
-}
-
-async fn handle_unload_model(state: &AppState, app_handle: &tauri::AppHandle) {
-    // Serialised with LoadModel, so an unload cannot land mid-switch.
-    let _switch = state.model_switch.lock().await;
-    let was_loaded = reload::unload(
-        &*state.model_manager,
-        &state.generations,
-        ReloadTimeouts::default().drain,
-    )
-    .await;
-    set_model_status(state, app_handle, status::ModelStatus::NoModel).await;
-    log_message(
-        &state.message_log,
-        app_handle,
-        "UnloadModel",
-        if was_loaded {
-            "Model unloaded"
-        } else {
-            "No model was loaded"
-        },
-    )
-    .await;
-}
-
-async fn handle_load_model(
-    state: &AppState,
-    app_handle: &tauri::AppHandle,
-    reporter: &LoadStatusReporter,
-    model_name: &str,
-    model_ref: &str,
-    model_key: &str,
-) -> Result<(), String> {
-    let _switch = state.model_switch.lock().await;
-
-    // What every ModelLoadStatus names: the registry key, never the filename.
-    // Stated by the backend, never derived - and remembered, so this file can
-    // still be named in cached_model_refs after a restart.
-    let registry_key: Option<String> = (!model_key.is_empty()).then(|| model_key.to_string());
-
-    // Both strings become a path and a URL below; refuse anything that is not
-    // a plain file name and an owner/repo id before touching either.
-    if let Err(e) = catalogue::validate_model_file_name(model_name)
-        .and_then(|_| catalogue::validate_model_ref(model_ref))
-    {
-        set_model_status(
-            state,
-            app_handle,
-            status::ModelStatus::Error { message: e.clone() },
-        )
-        .await;
-        reporter
-            .send(
-                registry_key.as_deref(),
-                "failed",
-                None,
-                None,
-                Some(e.clone()),
-            )
-            .await;
-        return Err(e);
-    }
-
-    if registry_key.is_none() {
-        eprintln!(
-            "LoadModel for {} carried no model_key; its load status will not be reported",
-            model_name
-        );
-    } else {
-        catalogue::remember(&state.model_cache_dir, model_name, model_key);
-    }
-
-    // The server sends LoadModel on every fresh connection, including a
-    // reconnect after the user just paused and resumed sharing - it has no
-    // way to know this device already has the model warm in memory.
-    if state
-        .model_manager
-        .lock()
-        .await
-        .is_model_loaded_and_matches(model_name)
-    {
-        println!("Model {} already loaded - skipping reload", model_name);
-        set_model_status(
-            state,
-            app_handle,
-            status::ModelStatus::Ready {
-                model_name: model_name.to_string(),
-                load_ms: None,
-            },
-        )
-        .await;
-        reporter
-            .send(registry_key.as_deref(), "ready", Some(100), None, None)
-            .await;
-        return Ok(());
-    }
-
-    log_message(
-        &state.message_log,
-        app_handle,
-        "ModelInit",
-        &format!("Starting model load: {} from {}", model_name, model_ref),
-    )
-    .await;
-
-    // Build HuggingFace URL from ref and model name
-    // The ref should contain the repository path: {owner}/{repo}
-    // Example: bartowski/Llama-3.2-1B-Instruct-GGUF
-    // The model_name contains the filename: Llama-3.2-1B-Instruct-Q4_K_M.gguf
-    let model_url = format!(
-        "https://huggingface.co/{}/resolve/main/{}",
-        model_ref, model_name
-    );
-
-    // No model_manager lock anywhere in here: the current model keeps serving
-    // for the whole download (see reload.rs).
-    let cache_dir = state.model_cache_dir.clone();
-    let download = async {
-        let cached_path = cache_dir.join(model_name);
-        if cached_path.exists() {
-            println!("Model found in cache: {}", model_name);
-            return Ok(cached_path);
-        }
-
-        println!("Model not in cache, downloading...");
+    async fn log(&self, message_type: &str, content: &str) {
         log_message(
-            &state.message_log,
-            app_handle,
-            "ModelDownload",
-            &format!("Downloading from: {}", model_url),
+            &self.state.message_log,
+            &self.app_handle,
+            message_type,
+            content,
         )
         .await;
-        set_model_status(
-            state,
-            app_handle,
-            status::ModelStatus::Downloading {
-                model_name: model_name.to_string(),
-                progress: 0,
-                downloaded_bytes: 0,
-                total_bytes: 0,
-                bytes_per_sec: 0,
-            },
-        )
-        .await;
-        reporter
-            .send(registry_key.as_deref(), "downloading", Some(0), None, None)
-            .await;
+    }
 
-        let app_handle_clone = app_handle.clone();
-        let model_name_clone = model_name.to_string();
-        let state_clone = state.clone();
-        let progress_reporter = reporter.clone();
-        // Owned: the callback outlives this frame.
-        let progress_key = registry_key.clone();
-        // The callback is Fn, so the meter needs interior mutability.
-        let rate = std::sync::Mutex::new(ai4all_tauri::download_rate::RateMeter::default());
-
-        let progress_callback = move |progress: model_manager::DownloadProgress| {
-            println!(
-                "Download progress: {:.1}% - {}",
-                progress.percentage, progress.status
-            );
-
-            // Emit legacy event for compatibility
-            app_handle_clone
-                .emit("model-download-progress", progress.clone())
-                .ok();
-
-            // At 100% the switch moves on to draining/loading, which report themselves.
-            if progress.percentage < 100.0 {
-                progress_reporter
-                    .try_send_progress(progress_key.as_deref(), progress.percentage as u32);
-                let bytes_per_sec = rate
-                    .lock()
-                    .map(|mut meter| meter.record(Instant::now(), progress.downloaded_bytes))
-                    .unwrap_or(0);
-
-                let app_handle_clone2 = app_handle_clone.clone();
-                let model_name_clone2 = model_name_clone.clone();
-                let state_clone2 = state_clone.clone();
-
-                tokio::spawn(async move {
-                    set_model_status(
-                        &state_clone2,
-                        &app_handle_clone2,
-                        status::ModelStatus::Downloading {
-                            model_name: model_name_clone2,
-                            progress: progress.percentage as u8,
-                            downloaded_bytes: progress.downloaded_bytes,
-                            total_bytes: progress.total_bytes,
-                            bytes_per_sec,
-                        },
-                    )
-                    .await;
-                });
-            }
-        };
-
-        model_manager::download_model_to(
-            &cache_dir,
-            &model_url,
-            model_name,
-            model_manager::DownloadTimeouts::default(),
-            progress_callback,
-        )
-        .await
-    };
-
-    // reload() reports synchronously; the reports need awaiting, in order.
-    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ReloadEvent>();
-    let switch = reload::reload(
-        &*state.model_manager,
-        &state.generations,
-        download,
-        ReloadTimeouts::default(),
-        move |event| {
-            let _ = events_tx.send(event);
-        },
-    );
-    let report_events = async {
-        while let Some(event) = events_rx.recv().await {
-            report_reload_event(
-                state,
-                app_handle,
-                reporter,
-                model_name,
-                registry_key.as_deref(),
-                event,
-            )
-            .await;
-        }
-    };
-    let (result, ()) = tokio::join!(switch, report_events);
-    result
-}
-
-async fn report_reload_event(
-    state: &AppState,
-    app_handle: &tauri::AppHandle,
-    reporter: &LoadStatusReporter,
-    model_name: &str,
-    registry_key: Option<&str>,
-    event: ReloadEvent,
-) {
-    match event {
-        ReloadEvent::Draining => {
-            log_message(
-                &state.message_log,
-                app_handle,
-                "ModelDrain",
-                &format!(
-                    "Draining in-flight generations before loading {}",
-                    model_name
-                ),
-            )
-            .await;
-            reporter
-                .send(registry_key, "draining", None, None, None)
-                .await;
-        }
-        ReloadEvent::Loading { load_ms } => {
-            if load_ms == 0 {
-                set_model_status(
-                    state,
-                    app_handle,
-                    status::ModelStatus::Loading {
-                        model_name: model_name.to_string(),
-                        started_at_ms: status::unix_ms_now(),
-                    },
-                )
-                .await;
-            }
-            reporter
-                .send(registry_key, "loading", None, Some(load_ms), None)
-                .await;
-        }
-        ReloadEvent::Ready { load_ms } => {
-            log_message(
-                &state.message_log,
-                app_handle,
-                "ModelLoaded",
-                &format!(
-                    "Model loaded successfully: {} in {} ms",
-                    model_name, load_ms
-                ),
-            )
-            .await;
-            set_model_status(
-                state,
-                app_handle,
-                status::ModelStatus::Ready {
-                    model_name: model_name.to_string(),
-                    load_ms: Some(load_ms),
-                },
-            )
-            .await;
-            reporter
-                .send(registry_key, "ready", Some(100), Some(load_ms), None)
-                .await;
-        }
-        ReloadEvent::Failed { error } => {
-            log_message(
-                &state.message_log,
-                app_handle,
-                "ModelError",
-                &format!("Model load failed: {}", error),
-            )
-            .await;
-            set_model_status(
-                state,
-                app_handle,
-                status::ModelStatus::Error {
-                    message: error.clone(),
-                },
-            )
-            .await;
-            reporter
-                .send(registry_key, "failed", None, None, Some(error))
-                .await;
-        }
-        ReloadEvent::Restored { path, load_ms } => {
-            let previous = file_name(&path);
-            log_message(
-                &state.message_log,
-                app_handle,
-                "ModelLoaded",
-                &format!("Restored previous model {} in {} ms", previous, load_ms),
-            )
-            .await;
-            set_model_status(
-                state,
-                app_handle,
-                status::ModelStatus::Ready {
-                    model_name: previous.clone(),
-                    load_ms: Some(load_ms),
-                },
-            )
-            .await;
-            let previous_key = catalogue::registry_key(&state.model_cache_dir, &previous);
-            reporter
-                .send(
-                    previous_key.as_deref(),
-                    "ready",
-                    Some(100),
-                    Some(load_ms),
-                    None,
-                )
-                .await;
-        }
+    fn download_progress(&self, progress: &model_manager::DownloadProgress) {
+        // Legacy event, kept for compatibility.
+        self.app_handle
+            .emit("model-download-progress", progress.clone())
+            .ok();
     }
 }
-
-/// Log lines for inference traffic carry metadata only - counts and lengths,
-/// never the text. The message log is shown in the node's UI, and a node
-/// serves other people's prompts.
-fn describe_chat_request(turns: &[model_manager::ChatTurn]) -> String {
-    format!(
-        "Generating response to {} message(s), last: {} chars",
-        turns.len(),
-        turns.last().map(|t| t.content.chars().count()).unwrap_or(0),
-    )
-}
-
-fn describe_token_update(request_id: &str, update: &model_manager::TokenUpdate) -> String {
-    format!(
-        "Sending token to backend - chars: {}, choice: {}, is_last: {}, is_final: {}, request_id: {}",
-        update.text.chars().count(),
-        update.choice_index,
-        update.is_last,
-        update.is_final,
-        request_id,
-    )
-}
-
 async fn log_message(
     message_log: &Arc<Mutex<Vec<MessageLogEntry>>>,
     app_handle: &tauri::AppHandle,
@@ -1534,33 +852,6 @@ async fn log_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn describe_chat_request_carries_counts_not_content() {
-        let turns = vec![
-            model_manager::ChatTurn::user("first secret"),
-            model_manager::ChatTurn::user("second secret!"),
-        ];
-        let line = describe_chat_request(&turns);
-        assert!(!line.contains("secret"));
-        assert!(line.contains("2 message(s)"));
-        assert!(line.contains("14 chars"));
-    }
-
-    #[test]
-    fn describe_token_update_carries_metadata_not_text() {
-        let update = model_manager::TokenUpdate {
-            text: "private reply".to_string(),
-            choice_index: 1,
-            is_last: true,
-            is_final: true,
-            ..Default::default()
-        };
-        let line = describe_token_update("req-1", &update);
-        assert!(!line.contains("private"));
-        assert!(line.contains("chars: 13"));
-        assert!(line.contains("request_id: req-1"));
-    }
 
     #[test]
     fn resource_exhausted_status_is_a_device_limit_error() {

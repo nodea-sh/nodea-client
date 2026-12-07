@@ -117,6 +117,25 @@ async fn refresh_tray(state: &AppState, app_handle: &tauri::AppHandle) {
     let _ = items.toggle_sharing.set_checked(label == "Serving");
 }
 
+/// What a click on the tray's Sharing item does.
+#[derive(Debug, PartialEq)]
+enum TrayToggle {
+    Resume,
+    /// Not a pool member: disconnect right away, as before.
+    Pause,
+    /// A pool member: ask the app to confirm (US-066) instead of cutting the
+    /// requests in progress.
+    AskToPause,
+}
+
+fn tray_toggle_action(currently_serving: bool, in_pool: bool) -> TrayToggle {
+    match (currently_serving, in_pool) {
+        (false, _) => TrayToggle::Resume,
+        (true, false) => TrayToggle::Pause,
+        (true, true) => TrayToggle::AskToPause,
+    }
+}
+
 fn handle_menu_event(app_handle: &tauri::AppHandle, event: MenuEvent) {
     match event.id().as_ref() {
         "open" => {
@@ -128,18 +147,36 @@ fn handle_menu_event(app_handle: &tauri::AppHandle, event: MenuEvent) {
         TRAY_TOGGLE_SHARING_ID => {
             let app_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                let currently_serving = {
+                let (currently_serving, in_pool) = {
                     let state = app_handle.state::<AppState>();
                     let connection = state.connection_status.lock().await.clone();
                     let model = state.model_status.lock().await.clone();
-                    tray_status_label(&connection, &model) == "Serving"
+                    let in_pool = state.pool_part.lock().await.is_some();
+                    (tray_status_label(&connection, &model) == "Serving", in_pool)
                 };
 
-                if currently_serving {
-                    let _ =
-                        disconnect_grpc(app_handle.state::<AppState>(), app_handle.clone()).await;
-                } else {
-                    let _ = connect_grpc(app_handle.state::<AppState>(), app_handle.clone()).await;
+                match tray_toggle_action(currently_serving, in_pool) {
+                    TrayToggle::AskToPause => {
+                        // US-066: a pool member's pause needs the app's
+                        // confirmation dialog, whose confirm drains first
+                        // (drain_and_disconnect_grpc). Nothing changes until
+                        // then, so put back the checkmark the click flipped.
+                        refresh_tray(&app_handle.state::<AppState>(), &app_handle).await;
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                        let _ = app_handle.emit("pause-requested", ());
+                        return;
+                    }
+                    TrayToggle::Pause => {
+                        let _ = disconnect_grpc(app_handle.state::<AppState>(), app_handle.clone())
+                            .await;
+                    }
+                    TrayToggle::Resume => {
+                        let _ =
+                            connect_grpc(app_handle.state::<AppState>(), app_handle.clone()).await;
+                    }
                 }
 
                 // The frontend's own Sharing toggle (src/hooks/useNodePhase.ts)
@@ -198,6 +235,8 @@ struct AppState {
     // In-flight generations: per-request cancellation, and the gate a model
     // switch closes to drain them (see generations.rs).
     generations: Arc<ai4all_tauri::generations::Generations>,
+    // Open pool stage sessions, by request id (see stage.rs).
+    stage_sessions: Arc<ai4all_tauri::stage::StageSessions>,
     // Also inside model_manager, but a download has to reach it without
     // taking that lock (see reload.rs).
     model_cache_dir: Arc<PathBuf>,
@@ -205,6 +244,10 @@ struct AppState {
     // the download outside the model_manager lock nothing else would stop two
     // switches downloading the same file at once.
     model_switch: Arc<Mutex<()>>,
+    // The pool part this device holds, while it holds one (see
+    // ai4all_tauri::node::PoolPart): the Node page's pool_placement, and what a
+    // pause reports as draining.
+    pool_part: Arc<Mutex<Option<ai4all_tauri::node::PoolPart>>>,
     // Created on first use: picking GPU or CPU probes the accelerator.
     usage_sampler: Arc<std::sync::Mutex<Option<nodea_usage::UsageSampler>>>,
 }
@@ -396,8 +439,31 @@ async fn get_all_status(
 ) -> Result<status::StatusSnapshot, String> {
     let connection = state.connection_status.lock().await.clone();
     let model = state.model_status.lock().await.clone();
+    let pool_placement = state
+        .pool_part
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| p.view.clone());
 
-    Ok(status::StatusSnapshot { connection, model })
+    Ok(status::StatusSnapshot {
+        connection,
+        model,
+        pool_placement,
+    })
+}
+
+/// Set (or clear) the pool part this device holds, and tell the Node page.
+pub(crate) async fn set_pool_part(
+    state: &AppState,
+    app_handle: &tauri::AppHandle,
+    part: Option<ai4all_tauri::node::PoolPart>,
+) {
+    let view = part.as_ref().map(|p| p.view.clone());
+    *state.pool_part.lock().await = part;
+    if let Err(e) = app_handle.emit("pool-placement-changed", &view) {
+        eprintln!("Failed to emit pool placement event: {}", e);
+    }
 }
 
 #[tauri::command]
@@ -480,6 +546,36 @@ async fn connect_grpc(
     });
 
     Ok(())
+}
+
+/// Pause a pool member (spec §12.8, US-066): report `draining` so the
+/// backend routes nothing new to the pool, let the requests in progress
+/// finish (up to POOL_DRAIN_TIMEOUT), then leave. Not a pool member: a plain
+/// disconnect. The Node page asks for confirmation before calling this.
+#[tauri::command]
+async fn drain_and_disconnect_grpc(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    let part = state.pool_part.lock().await.clone();
+    if let Some(part) = part {
+        let outcome = ai4all_tauri::node::drain_pool_part(
+            &part,
+            &state.generations,
+            ai4all_tauri::node::POOL_DRAIN_TIMEOUT,
+        )
+        .await;
+        println!(
+            "Pool part drained before pausing ({} cancelled at the timeout)",
+            outcome.cancelled
+        );
+    }
+    let result = disconnect_grpc(state.clone(), app_handle.clone()).await;
+    // The gate closed for the drain; a resume must accept work again. The
+    // device has left the pool, so the Node page stops showing its part.
+    state.generations.resume().await;
+    set_pool_part(&state, &app_handle, None).await;
+    result
 }
 
 #[tauri::command]
@@ -1274,8 +1370,10 @@ fn main() {
                 model_status: Arc::new(Mutex::new(status::ModelStatus::NoModel)),
                 active_connection_cancel: Arc::new(Mutex::new(None)),
                 generations: Arc::new(ai4all_tauri::generations::Generations::new()),
+                stage_sessions: Arc::new(ai4all_tauri::stage::StageSessions::new()),
                 model_cache_dir: Arc::new(model_cache_dir),
                 model_switch: Arc::new(Mutex::new(())),
+                pool_part: Arc::new(Mutex::new(None)),
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),
             });
 
@@ -1334,6 +1432,7 @@ fn main() {
             check_stored_auth,
             connect_grpc,
             disconnect_grpc,
+            drain_and_disconnect_grpc,
             get_message_log,
             log_rest_api_call,
             log_frontend_event,
@@ -1384,4 +1483,25 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_pause_of_a_pool_member_asks_instead_of_disconnecting() {
+        assert_eq!(tray_toggle_action(true, true), TrayToggle::AskToPause);
+    }
+
+    #[test]
+    fn tray_pause_outside_a_pool_disconnects_right_away() {
+        assert_eq!(tray_toggle_action(true, false), TrayToggle::Pause);
+    }
+
+    #[test]
+    fn tray_resume_connects_in_or_out_of_a_pool() {
+        assert_eq!(tray_toggle_action(false, false), TrayToggle::Resume);
+        assert_eq!(tray_toggle_action(false, true), TrayToggle::Resume);
+    }
 }

@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react'
 import { useOutletContext } from 'react-router-dom'
-import { CircleNotch, DownloadSimple, CheckCircle, CircleDashed, Broadcast, WifiSlash, Prohibit, Cube } from '@phosphor-icons/react'
+import { CircleNotch, DownloadSimple, CheckCircle, CircleDashed, Broadcast, WifiSlash, Prohibit, Cube, UsersThree, LinkBreak } from '@phosphor-icons/react'
 import { useAuth } from '@/contexts/AuthContext'
 import { apiClient, type TokenStatsResponse } from '@/lib/api'
 import { ThroughputChart, type ChartRange } from '@/components/ThroughputChart'
-import { announceModelsChanged, type NodeState } from '@/hooks/useNodePhase'
+import { announceModelsChanged, isReadyPhase, type NodeState, type PoolInfo } from '@/hooks/useNodePhase'
 import { AddModelsDialog } from '@/components/AddModelsDialog'
 import { SetupChecklist } from '@/components/SetupChecklist'
 import { PrimaryButton } from '@/components/nocturne'
-import { downloadSummary, formatDuration } from '@/lib/utils'
+import { downloadSummary, formatBytes, formatDuration, joinNames } from '@/lib/utils'
+import { thisDeviceNoun } from '@/lib/platform'
 import { useNodeaUsage } from '@/hooks/useNodeaUsage'
 import { usageRing, USAGE_TOOLTIP } from '@/lib/usageRing'
 
@@ -22,7 +23,7 @@ export function NodePage() {
   const [range, setRange] = useState<ChartRange>('1d')
   const [chartStats, setChartStats] = useState<TokenStatsResponse[]>([])
   const [dayStats, setDayStats] = useState<TokenStatsResponse[]>([])
-  const ready = node.phase === 'serving' || node.phase === 'paused'
+  const ready = isReadyPhase(node.phase)
   const usage = useNodeaUsage(ready)
 
   useEffect(() => {
@@ -52,9 +53,21 @@ export function NodePage() {
   }, [range])
 
   const gettingReady =
-    node.phase === 'downloading' || node.phase === 'loading' || node.phase === 'connecting' || node.phase === 'stalled'
+    node.phase === 'downloading' || node.phase === 'loading' || node.phase === 'connecting' || node.phase === 'stalled' ||
+    node.phase === 'pool-waiting' || node.phase === 'pool-degraded'
 
-  const hero = {
+  const pool = node.pool
+  const hero: {
+    kicker: string | null
+    KickerIcon: typeof Broadcast
+    spin: boolean
+    title: React.ReactNode
+    body: string
+    ringPct: number
+    ringLabel: string
+    ringCaption: string
+    ringColor: string
+  } = {
     downloading: {
       kicker: 'Stage 1 of 2 · Downloading',
       KickerIcon: DownloadSimple,
@@ -170,7 +183,27 @@ export function NodePage() {
       ...usageRing(usage),
       ringColor: 'var(--n-mute-2)',
     },
+    // Only reached by a pool member (derivePhase); poolHero() gives the copy.
+    'pool-waiting': {
+      kicker: 'Waiting for the pool',
+      KickerIcon: UsersThree,
+      spin: false,
+      title: '',
+      body: '',
+      ...usageRing(usage),
+      ringColor: 'var(--n-mute-2)',
+    },
+    'pool-degraded': {
+      kicker: 'Pool degraded',
+      KickerIcon: LinkBreak,
+      spin: false,
+      title: '',
+      body: '',
+      ...usageRing(usage),
+      ringColor: 'var(--n-mute-2)',
+    },
   }[node.phase]
+  if (pool) Object.assign(hero, poolHero(node, pool))
 
   return (
     <div className="px-[30px] pt-[30px]">
@@ -201,7 +234,7 @@ export function NodePage() {
       <SetupChecklist node={node} onVisibleChange={setSettingUp} />
 
       {/* Connecting means nothing is assigned yet: no model, so no checklist for one. */}
-      {node.phase === 'no-models' ? null : gettingReady ? (settingUp || node.phase === 'connecting' ? null : <ReadyChecklist node={node} />) : (
+      {node.phase === 'no-models' ? null : gettingReady ? (settingUp || node.phase === 'connecting' ? null : node.pool ? <PoolChecklist node={node} pool={node.pool} /> : <ReadyChecklist node={node} />) : (
         <>
           <StatStrip stats={dayStats} />
           <ThroughputChart stats={chartStats} range={range} onRangeChange={setRange} />
@@ -215,6 +248,95 @@ export function NodePage() {
                        }} />
     </div>
   )
+}
+
+/* The hero for a pool member (spec §17.1): which part of which model, its
+ * layers and share size, and who it waits for. Phases without pool copy keep
+ * the whole-model hero. */
+function poolHero(node: NodeState, pool: PoolInfo): { title: React.ReactNode; body: string } | null {
+  const partOf = `part ${pool.part} of ${pool.of}`
+  const layers = `layers ${pool.firstLayer}–${pool.lastLayer}`
+  const noun = thisDeviceNoun()
+  switch (node.phase) {
+    case 'downloading':
+      return {
+        title: `Downloading ${partOf} of ${pool.modelName} — ${layers}${node.totalBytes > 0 ? ` · ${formatBytes(node.totalBytes)}` : ''}`,
+        body: "Only this device's share of the model downloads. It stays cached.",
+      }
+    case 'loading':
+      return {
+        title: `Loading ${layers} into memory`,
+        body: `This ${noun}'s ${partOf} of ${pool.modelName} is on disk. It loads once per launch.`,
+      }
+    case 'pool-waiting':
+      return {
+        title: pool.waitingFor.length > 0
+          ? `Waiting for ${joinNames(pool.waitingFor)} to be ready`
+          : 'Waiting for the other devices in the pool',
+        body: `This ${noun} holds ${partOf} of ${pool.modelName} (${layers}). Requests start once every part is loaded.`,
+      }
+    case 'pool-degraded':
+      return {
+        title: `${pool.waitingFor[0] ?? 'A device in the pool'} disconnected — waiting for the pool to be repaired`,
+        body: `${pool.modelName} is stopped until the pool is repaired. This ${noun} keeps its part loaded.`,
+      }
+    case 'serving':
+      return {
+        title: (
+          <>
+            This {noun} is serving <strong>{partOf}</strong> of {pool.modelName}
+            {pool.others.length > 0 && `, with ${joinNames(pool.others)}`}
+          </>
+        ),
+        body: node.loadMs !== undefined
+          ? `Layers ${pool.firstLayer}–${pool.lastLayer}, loaded in ${formatDuration(node.loadMs)}.`
+          : `Layers ${pool.firstLayer}–${pool.lastLayer} are loaded.`,
+      }
+    default:
+      return null
+  }
+}
+
+/* The checklist for a pool member: this part's download and load, then the
+ * other members, then requests (US-065). */
+function PoolChecklist({ node, pool }: { node: NodeState; pool: PoolInfo }) {
+  const dl = node.phase === 'downloading' || node.phase === 'stalled'
+  const ld = node.phase === 'loading'
+  const waiting = node.phase === 'pool-waiting' || node.phase === 'pool-degraded'
+  const layers = `Layers ${pool.firstLayer}–${pool.lastLayer}`
+  const others = pool.others.length > 0 ? joinNames(pool.others) : 'The other devices'
+
+  const rows: ChecklistRow[] = [
+    {
+      title: 'Fetching this part',
+      sub: dl
+        ? `${layers} · ${downloadSummary(node.downloadedBytes, node.totalBytes, node.bytesPerSec, ' at ') ?? 'Starting download…'}`
+        : `${layers} on disk`,
+      value: dl ? 'In progress' : 'Done',
+      state: dl ? 'busy' : 'done',
+    },
+    {
+      title: 'Loading this part',
+      sub: dl ? 'Waiting for the download' : node.backend ? `On ${node.backend}` : 'Into memory',
+      value: ld && node.loadElapsedS !== undefined ? `${node.loadElapsedS}s` : '—',
+      state: ld ? 'busy' : dl ? 'idle' : 'done',
+    },
+    {
+      title: 'Waiting for the other devices in the pool',
+      sub: waiting
+        ? pool.waitingFor.length > 0 ? `Waiting for ${joinNames(pool.waitingFor)}` : 'Waiting for the pool to be ready'
+        : dl || ld ? `${others} load their parts too` : `${others} ready`,
+      value: '—',
+      state: waiting ? 'busy' : dl || ld ? 'idle' : 'done',
+    },
+    {
+      title: 'Accepting requests',
+      sub: 'Starts on its own once every part is loaded',
+      value: '—',
+      state: 'idle',
+    },
+  ]
+  return <Checklist rows={rows} label="Pool checklist" />
 }
 
 function CapacityRing({ pct, label, caption, color, tooltip }: {
@@ -285,8 +407,14 @@ function ReadyChecklist({ node }: { node: NodeState }) {
     },
   ] as const
 
+  return <Checklist rows={rows} />
+}
+
+type ChecklistRow = { title: string; sub: string; value: string; state: 'done' | 'busy' | 'idle' | 'live' }
+
+function Checklist({ rows, label }: { rows: readonly ChecklistRow[]; label?: string }) {
   return (
-    <div className="mt-[30px] overflow-hidden rounded-[12px] border border-[var(--n-line)]">
+    <div aria-label={label} className="mt-[30px] overflow-hidden rounded-[12px] border border-[var(--n-line)]">
       {rows.map((r, i) => (
         <div key={r.title}
              className={`flex items-center gap-3 bg-[var(--n-sidebar)] px-[18px] py-3.5 ${i ? 'border-t border-[var(--n-line)]' : ''}`}>

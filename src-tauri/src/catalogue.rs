@@ -35,6 +35,8 @@ fn manifest_path(cache_dir: &Path) -> PathBuf {
 // shape a real registry entry has. The file-name check lives beside the
 // download code in nodea-inference.
 use nodea_inference::download::is_safe_segment;
+
+use crate::proto::{LayerRange, ModelHolding};
 pub use nodea_inference::download::validate_model_file_name;
 
 /// Ok for a Hugging Face `owner/repo` id.
@@ -110,6 +112,62 @@ pub fn cached_model_refs(cache_dir: &Path) -> Vec<String> {
         .filter(|(filename, _)| cache_dir.join(filename).exists())
         .map(|(_, key)| key)
         .collect()
+}
+
+/// Build the `holdings` for the DeviceIdentity: one `ModelHolding` per cached
+/// file (whole or partial), as the backend stores them (spec §10.1).
+///
+/// A file maps to a `ModelHolding` only when the catalogue knows its registry
+/// key - the same rule `cached_model_refs` uses, so a file the node cannot name
+/// is simply not reported. A partial carries its half-open layer range and the
+/// `nodea.source.revision` recorded when it was cut; a whole file has neither,
+/// so its revision is left empty.
+pub fn scan_holdings(cache_dir: &std::path::Path) -> Vec<ModelHolding> {
+    use nodea_inference::partial::{self, Holding as CacheHolding};
+
+    let scan = match partial::scan(cache_dir) {
+        Ok(scan) => scan,
+        Err(e) => {
+            eprintln!("[holdings] cache scan failed: {e}");
+            return Vec::new();
+        }
+    };
+
+    let mut out = Vec::new();
+    for holding in scan.holdings {
+        let (file_name, layers) = match &holding {
+            CacheHolding::Whole { file_name, .. } => (file_name.clone(), None),
+            CacheHolding::Partial {
+                file_name,
+                start,
+                end,
+                ..
+            } => (
+                file_name.clone(),
+                Some(LayerRange {
+                    start: *start,
+                    end: *end,
+                }),
+            ),
+        };
+        let Some(model_ref) = registry_key(cache_dir, &file_name) else {
+            continue; // not in the manifest: the node cannot name it, as for cached_model_refs.
+        };
+        let path = cache_dir.join(&file_name);
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        // The source revision lives in a partial's header; a whole file has none.
+        let revision = partial::read_header(&path)
+            .ok()
+            .and_then(|h| partial::gguf::nodea_source(&h).remove("nodea.source.revision"))
+            .unwrap_or_default();
+        out.push(ModelHolding {
+            model_ref,
+            revision,
+            layers,
+            size_bytes,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -259,6 +317,34 @@ mod tests {
 
         assert!(known_keys(&dir).is_empty());
         assert_eq!(cached_model_refs(&dir), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The smallest file `partial::scan` reads as a whole GGUF: magic,
+    /// version 3, no tensors, no metadata.
+    fn minimal_gguf() -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn holdings_report_the_whole_files_the_catalogue_can_name() {
+        let dir = temp_dir("holdings");
+        let gguf = minimal_gguf();
+        std::fs::write(dir.join("Known-Q4_K_M.gguf"), &gguf).unwrap();
+        std::fs::write(dir.join("Unknown-Q4_K_M.gguf"), &gguf).unwrap();
+        remember(&dir, "Known-Q4_K_M.gguf", "known-model");
+
+        let holdings = scan_holdings(&dir);
+
+        assert_eq!(holdings.len(), 1);
+        assert_eq!(holdings[0].model_ref, "known-model");
+        assert_eq!(holdings[0].layers, None);
+        assert_eq!(holdings[0].revision, "");
+        assert_eq!(holdings[0].size_bytes, gguf.len() as u64);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

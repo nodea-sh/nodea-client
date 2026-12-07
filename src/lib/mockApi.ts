@@ -17,6 +17,7 @@ import type {
   SignupResponse,
   ConfirmEmailResponse,
 } from './api'
+import { demoPool } from './mockTauri'
 
 // Mock data
 const mockApiKeys: ApiKeyResponse[] = [
@@ -426,7 +427,32 @@ export class MockApiClient {
   // Models
   async getOrgModels(): Promise<OrgModel[]> {
     await delay(200)
-    return this.models.map((m) => ({ ...m }))
+    const models = this.models.map((m) => ({ ...m }))
+    // ?phase=part-*|pool-*: this device is part of a pooled model (mockTauri.ts).
+    const pooled = demoPool()
+    if (pooled) {
+      models.push({
+        ...mockOrgModel(pooled.model_ref, 48_000),
+        device_count: 2,
+        pooling: { state: 'pooled', min_devices: 2, max_pool_size: 4, missing_memory_mb: null, pools: [pooled.pool] },
+      })
+    }
+    // ?pooling=<state>|off: a 70B model no single device holds, in that
+    // pooling state; `off` is the platform kill switch (no pooling object).
+    const state = demoParam('pooling')
+    if (state) {
+      models.push({
+        ...mockOrgModel('bartowski/Qwen2.5-72B-Instruct-GGUF:Q4_K_M', 47_000),
+        pooling: state === 'off' ? null : {
+          state,
+          min_devices: state === 'over_cap' ? 6 : 2,
+          max_pool_size: 4,
+          missing_memory_mb: state === 'insufficient_memory' ? 12_400 : null,
+          pools: [],
+        },
+      })
+    }
+    return models
   }
 
   async getModelCatalog(): Promise<ModelCatalog> {
@@ -760,6 +786,30 @@ export class MockApiClient {
   }
 }
 
+/* The fleet roster. With ?phase=part-*|pool-* the pool members' rows carry
+ * their part (/v1/fleet/stream's `pool`), from the same demo pool as
+ * getOrgModels. */
+function fleetDevices(): DeviceResponse[] {
+  const pooled = demoPool()
+  if (!pooled) return mockDevices
+  const { pool } = pooled
+  return mockDevices.map((d) => {
+    const member = pool.members.find((m) => m.device_id === d.id)
+    if (!member) return d
+    return {
+      ...d,
+      pool: {
+        id: pool.id,
+        model_ref: pooled.model_ref,
+        part: member.position + 1,
+        of: pool.members.length,
+        layers: member.layers,
+        status: pool.status,
+      },
+    }
+  })
+}
+
 // Mock EventSource for SSE streams
 class MockEventSource {
   onmessage: ((event: any) => void) | null = null
@@ -772,9 +822,17 @@ class MockEventSource {
       if (this.closed) return
 
       switch (type) {
-        case 'models':
-          this.sendMessage(JSON.stringify(mockServedModels))
+        case 'models': {
+          // Match /v1/available-models-stream: registry keys in an
+          // { type: 'available_models', ... } envelope, resent every second.
+          const send = () =>
+            this.sendMessage(
+              JSON.stringify({ type: 'available_models', value: mockServedModels.map((m) => m.id) }),
+            )
+          send()
+          this.interval = window.setInterval(send, 1000)
           break
+        }
 
         case 'devices':
         case 'fleet': {
@@ -783,12 +841,13 @@ class MockEventSource {
           // { type: 'fleet', ... }. Same payload here - the mock has a single
           // organization, so a user's devices and its fleet coincide.
           const envelope = type === 'fleet' ? 'fleet' : 'user_devices'
-          this.sendMessage(JSON.stringify({ type: envelope, value: mockDevices }))
+          const devices = type === 'fleet' ? fleetDevices() : mockDevices
+          this.sendMessage(JSON.stringify({ type: envelope, value: devices }))
           // Send updates every 5 seconds
           this.interval = window.setInterval(() => {
             if (!this.closed && this.onmessage) {
               // Randomly toggle connection status
-              const updatedDevices = mockDevices.map(d => ({
+              const updatedDevices = devices.map(d => ({
                 ...d,
                 connected: Math.random() > 0.3,
               }))
