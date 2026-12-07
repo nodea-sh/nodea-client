@@ -682,6 +682,48 @@ mod tests {
         assert_eq!(role_of(2, 6, 8), StageRole::Middle);
     }
 
+    /// A GGUF whose header names an arch outside the allowlist is refused with
+    /// `NotSplittable` naming it, from the header alone, before llama.cpp loads
+    /// anything (§8.1). The file holds a header and one dummy tensor only.
+    #[tokio::test]
+    async fn a_non_splittable_arch_is_refused_at_load() {
+        use crate::partial::gguf::{build_header_image, pack_offsets, TensorInfo, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-splittable.gguf");
+        let kv = vec![
+            (
+                "general.architecture".to_string(),
+                Value::String("gpt2".into()),
+            ),
+            ("gpt2.block_count".to_string(), Value::U32(8)),
+        ];
+        let tensor = TensorInfo {
+            name: "token_embd.weight".to_string(),
+            dims: vec![32],
+            ggml_type: 0,
+            offset: 0,
+            n_bytes: 32,
+        };
+        let (kept, data_len) = pack_offsets(&[tensor], 32);
+        let mut image = build_header_image(&kv, &kept, 32);
+        image.resize(image.len() + data_len as usize, 0);
+        std::fs::write(&path, image).unwrap();
+
+        let result = ModelSlice::load(
+            &path,
+            LayerRange { start: 0, end: 4 },
+            LoadOptions::default(),
+        )
+        .await;
+
+        match result {
+            Err(SliceError::NotSplittable(arch)) => assert_eq!(arch, "gpt2"),
+            Err(other) => panic!("expected NotSplittable, got {other}"),
+            Ok(_) => panic!("a non-splittable arch was loaded"),
+        }
+    }
+
     #[test]
     fn the_splittable_list_holds_the_suite_archs() {
         for arch in ["llama", "qwen3", "gemma3", "lfm2"] {
