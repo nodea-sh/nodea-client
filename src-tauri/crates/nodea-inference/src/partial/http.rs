@@ -7,12 +7,19 @@
 use std::time::Duration;
 
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, CONTENT_RANGE, RANGE};
+use reqwest::header::{HeaderMap, CONTENT_RANGE, LOCATION, RANGE};
+use reqwest::redirect::Policy;
+use reqwest::Url;
 
 use super::download::{RangeResponse, RangeSource};
 
 /// Hugging Face's `X-Linked-Etag` header: the whole file's sha256 (§9.4).
+/// HF sends it on the 302 from `resolve/`, not on the CDN response the
+/// redirect leads to, so redirects are followed here rather than by reqwest.
 const LINKED_ETAG: &str = "x-linked-etag";
+
+/// Redirects followed before giving up (HF uses one, to its CDN).
+const MAX_REDIRECTS: usize = 5;
 
 /// A range source for `https://huggingface.co/{repo}/resolve/{revision}/{file}`.
 pub struct HttpRangeSource {
@@ -24,12 +31,18 @@ impl HttpRangeSource {
     /// Build a source pinned to a commit SHA. `revision` must be a commit, not
     /// a branch name, so the file cannot change under us (§9.4 step 1).
     pub fn new(repo: &str, revision: &str, file: &str) -> Result<Self, String> {
+        Self::from_url(format!(
+            "https://huggingface.co/{repo}/resolve/{revision}/{file}"
+        ))
+    }
+
+    fn from_url(url: String) -> Result<Self, String> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(300))
+            .redirect(Policy::none())
             .build()
             .map_err(|e| format!("http client: {e}"))?;
-        let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{file}");
         Ok(Self { client, url })
     }
 }
@@ -64,12 +77,37 @@ impl RangeSource for HttpRangeSource {
         // HTTP Range is inclusive on both ends; our `[start, end)` becomes
         // `start-(end-1)`.
         let range = format!("bytes={}-{}", start, end.saturating_sub(1));
-        let resp = self
-            .client
-            .get(&self.url)
-            .header(RANGE, range)
-            .send()
-            .map_err(|e| format!("GET {}: {e}", self.url))?;
+        let mut url = Url::parse(&self.url).map_err(|e| format!("{}: {e}", self.url))?;
+        // The first X-Linked-Etag on the way, which is on HF's redirect.
+        let mut linked_etag = None;
+        let mut redirects = 0;
+        let resp = loop {
+            let resp = self
+                .client
+                .get(url.clone())
+                .header(RANGE, &range)
+                .send()
+                .map_err(|e| format!("GET {url}: {e}"))?;
+            linked_etag = linked_etag.or_else(|| parse_linked_etag(resp.headers()));
+            if !resp.status().is_redirection() {
+                break resp;
+            }
+            redirects += 1;
+            if redirects > MAX_REDIRECTS {
+                return Err(format!(
+                    "more than {MAX_REDIRECTS} redirects for {}",
+                    self.url
+                ));
+            }
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("HTTP {} without a Location for {url}", resp.status()))?;
+            url = url
+                .join(location)
+                .map_err(|e| format!("bad Location {location:?}: {e}"))?;
+        };
 
         if !resp.status().is_success() {
             return Err(format!("HTTP {} for {}", resp.status(), self.url));
@@ -77,7 +115,6 @@ impl RangeSource for HttpRangeSource {
         let headers = resp.headers().clone();
         let content_range = parse_content_range(&headers);
         let total_size = parse_total_size(&headers);
-        let linked_etag = parse_linked_etag(&headers);
         let bytes = resp.bytes().map_err(|e| format!("body: {e}"))?.to_vec();
         Ok(RangeResponse {
             bytes,
@@ -122,5 +159,60 @@ mod tests {
         let mut h2 = HeaderMap::new();
         h2.insert(LINKED_ETAG, "W/\"cafe\"".parse().unwrap());
         assert_eq!(parse_linked_etag(&h2), Some("cafe".to_string()));
+    }
+
+    /// A one-shot HTTP server shaped like Hugging Face: `/resolve` answers 302
+    /// with `X-Linked-Etag` and sends the client on to `/cdn`, which serves the
+    /// range with only its own ETag. Returns the base URL.
+    fn hf_like_server(body: &'static [u8]) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut request_line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut request_line).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let response = if request_line.contains("/resolve") {
+                    "HTTP/1.1 302 Found\r\nLocation: /cdn\r\n\
+                     X-Linked-Etag: \"cafef00d\"\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: \"xet-hash\"\r\n\
+                         Content-Range: bytes 0-{}/4096\r\nContent-Length: {}\r\n\r\n",
+                        body.len() - 1,
+                        body.len()
+                    )
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                if !request_line.contains("/resolve") {
+                    stream.write_all(body).unwrap();
+                }
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn the_linked_etag_survives_the_redirect_to_the_cdn() {
+        let base = hf_like_server(b"GGUF");
+        let source = HttpRangeSource::from_url(format!("{base}/resolve/abc/m.gguf")).unwrap();
+
+        let resp = source.fetch(0, 4).unwrap();
+
+        assert_eq!(resp.bytes, b"GGUF");
+        assert_eq!(resp.content_range, Some((0, 3)));
+        assert_eq!(resp.linked_etag.as_deref(), Some("cafef00d"));
     }
 }
