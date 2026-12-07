@@ -223,6 +223,10 @@ jobs:
     runs-on: windows-latest
     env:
       VULKAN_VERSION: 1.4.309.0
+      # The windows-2025-vs2026 image's STL (MSVC 14.52) refuses Clang < 22
+      # (STL1000), but its LLVM - the libclang bindgen loads - is 20. bindgen
+      # only parses the headers, so skip the version check for it alone.
+      BINDGEN_EXTRA_CLANG_ARGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
     steps:
       - uses: actions/checkout@v4
 
