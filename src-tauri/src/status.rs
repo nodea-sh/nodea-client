@@ -79,10 +79,30 @@ pub fn inference_backend(has_accelerator: bool) -> &'static str {
     }
 }
 
+/// This device's part of a pool (spec §17.1), for the Node page: set while
+/// the loaded (or loading) model is a pool part, None for a whole model.
+/// The other members and the pool's status come from the backend (`/v1/models`
+/// `pooling.pools`, matched by `pool_id`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolPlacementView {
+    pub pool_id: String,
+    /// Registry key of the pooled model.
+    pub model_ref: String,
+    /// 1-based position in the pipeline, of `of` parts.
+    pub part: u32,
+    pub of: u32,
+    /// Inclusive, as people read it: layers 0–39.
+    pub first_layer: u32,
+    pub last_layer: u32,
+    pub n_layer: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub connection: ConnectionStatus,
     pub model: ModelStatus,
+    #[serde(default)]
+    pub pool_placement: Option<PoolPlacementView>,
 }
 
 #[cfg(test)]
@@ -142,6 +162,32 @@ mod tests {
         assert_eq!(
             ready,
             serde_json::json!({"type": "Ready", "model_name": "m.gguf", "load_ms": 12400})
+        );
+    }
+
+    #[test]
+    fn a_pool_placement_reaches_the_ui_with_its_part_and_inclusive_range() {
+        // useNodePhase.ts reads these names.
+        let json = serde_json::to_value(StatusSnapshot {
+            connection: ConnectionStatus::Connected,
+            model: ModelStatus::NoModel,
+            pool_placement: Some(PoolPlacementView {
+                pool_id: "pool-1".to_string(),
+                model_ref: "owner/repo:Q4_K_M".to_string(),
+                part: 1,
+                of: 2,
+                first_layer: 0,
+                last_layer: 39,
+                n_layer: 80,
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            json["pool_placement"],
+            serde_json::json!({
+                "pool_id": "pool-1", "model_ref": "owner/repo:Q4_K_M", "part": 1, "of": 2,
+                "first_layer": 0, "last_layer": 39, "n_layer": 80
+            })
         );
     }
 

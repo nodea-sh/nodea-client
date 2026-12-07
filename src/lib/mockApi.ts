@@ -17,6 +17,7 @@ import type {
   SignupResponse,
   ConfirmEmailResponse,
 } from './api'
+import { demoPool } from './mockTauri'
 
 // Mock data
 const mockApiKeys: ApiKeyResponse[] = [
@@ -426,7 +427,17 @@ export class MockApiClient {
   // Models
   async getOrgModels(): Promise<OrgModel[]> {
     await delay(200)
-    return this.models.map((m) => ({ ...m }))
+    const models = this.models.map((m) => ({ ...m }))
+    // ?phase=part-*|pool-*: this device is part of a pooled model (mockTauri.ts).
+    const pooled = demoPool()
+    if (pooled) {
+      models.push({
+        ...mockOrgModel(pooled.model_ref, 48_000),
+        device_count: 2,
+        pooling: { state: 'pooled', pools: [pooled.pool] },
+      })
+    }
+    return models
   }
 
   async getModelCatalog(): Promise<ModelCatalog> {

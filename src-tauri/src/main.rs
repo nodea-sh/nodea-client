@@ -207,6 +207,10 @@ struct AppState {
     // the download outside the model_manager lock nothing else would stop two
     // switches downloading the same file at once.
     model_switch: Arc<Mutex<()>>,
+    // The pool part this device holds, while it holds one (see
+    // grpc_client::PoolPart): the Node page's pool_placement, and what a
+    // pause reports as draining.
+    pool_part: Arc<Mutex<Option<grpc_client::PoolPart>>>,
     // Created on first use: picking GPU or CPU probes the accelerator.
     usage_sampler: Arc<std::sync::Mutex<Option<nodea_usage::UsageSampler>>>,
 }
@@ -398,8 +402,31 @@ async fn get_all_status(
 ) -> Result<status::StatusSnapshot, String> {
     let connection = state.connection_status.lock().await.clone();
     let model = state.model_status.lock().await.clone();
+    let pool_placement = state
+        .pool_part
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| p.view.clone());
 
-    Ok(status::StatusSnapshot { connection, model })
+    Ok(status::StatusSnapshot {
+        connection,
+        model,
+        pool_placement,
+    })
+}
+
+/// Set (or clear) the pool part this device holds, and tell the Node page.
+pub(crate) async fn set_pool_part(
+    state: &AppState,
+    app_handle: &tauri::AppHandle,
+    part: Option<grpc_client::PoolPart>,
+) {
+    let view = part.as_ref().map(|p| p.view.clone());
+    *state.pool_part.lock().await = part;
+    if let Err(e) = app_handle.emit("pool-placement-changed", &view) {
+        eprintln!("Failed to emit pool placement event: {}", e);
+    }
 }
 
 #[tauri::command]
@@ -482,6 +509,36 @@ async fn connect_grpc(
     });
 
     Ok(())
+}
+
+/// Pause a pool member (spec §12.8, US-066): report `draining` so the
+/// backend routes nothing new to the pool, let the requests in progress
+/// finish (up to POOL_DRAIN_TIMEOUT), then leave. Not a pool member: a plain
+/// disconnect. The Node page asks for confirmation before calling this.
+#[tauri::command]
+async fn drain_and_disconnect_grpc(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    let part = state.pool_part.lock().await.clone();
+    if let Some(part) = part {
+        let outcome = grpc_client::drain_pool_part(
+            &part,
+            &state.generations,
+            grpc_client::POOL_DRAIN_TIMEOUT,
+        )
+        .await;
+        println!(
+            "Pool part drained before pausing ({} cancelled at the timeout)",
+            outcome.cancelled
+        );
+    }
+    let result = disconnect_grpc(state.clone(), app_handle.clone()).await;
+    // The gate closed for the drain; a resume must accept work again. The
+    // device has left the pool, so the Node page stops showing its part.
+    state.generations.resume().await;
+    set_pool_part(&state, &app_handle, None).await;
+    result
 }
 
 #[tauri::command]
@@ -1279,6 +1336,7 @@ fn main() {
                 stage_sessions: Arc::new(ai4all_tauri::stage::StageSessions::new()),
                 model_cache_dir: Arc::new(model_cache_dir),
                 model_switch: Arc::new(Mutex::new(())),
+                pool_part: Arc::new(Mutex::new(None)),
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),
             });
 
@@ -1337,6 +1395,7 @@ fn main() {
             check_stored_auth,
             connect_grpc,
             disconnect_grpc,
+            drain_and_disconnect_grpc,
             get_message_log,
             log_rest_api_call,
             log_frontend_event,

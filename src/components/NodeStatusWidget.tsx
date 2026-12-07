@@ -1,6 +1,16 @@
+import { useState } from 'react'
 import { CircleNotch, DownloadSimple, WarningCircle, Cube } from '@phosphor-icons/react'
-import type { NodeState } from '@/hooks/useNodePhase'
-import { downloadSummary } from '@/lib/utils'
+import { isReadyPhase, type NodeState } from '@/hooks/useNodePhase'
+import { downloadSummary, joinNames } from '@/lib/utils'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { GhostButton, PrimaryButton } from '@/components/nocturne'
 
 /* Sidebar status widget — the single source of truth for "what is the node doing".
  * One card, two-segment progress track: 1 · Download, 2 · Load.
@@ -8,8 +18,11 @@ import { downloadSummary } from '@/lib/utils'
  */
 export function NodeStatusWidget({ node }: { node: NodeState }) {
   const { phase, modelName, downloadProgress, sharing, setSharing, retry } = node
-  const { downloadedBytes, totalBytes, bytesPerSec, loadElapsedS, backend } = node
-  const ready = phase === 'serving' || phase === 'paused'
+  const { downloadedBytes, totalBytes, bytesPerSec, loadElapsedS, backend, pool } = node
+  const ready = isReadyPhase(phase)
+  // Pausing a pool member stops its model for everyone: confirm first (US-066).
+  const [confirmingPause, setConfirmingPause] = useState(false)
+  const toggle = () => (sharing && pool ? setConfirmingPause(true) : setSharing(!sharing))
 
   const header = {
     downloading: { icon: <DownloadSimple size={14} color="var(--n-accent-400)" />, title: 'Downloading', value: `${downloadProgress}%`, valueColor: 'var(--n-accent-300)' },
@@ -22,6 +35,8 @@ export function NodeStatusWidget({ node }: { node: NodeState }) {
     // used to be a hardcoded 100% (#317). The Node page shows real usage.
     serving: { icon: <Dot on />, title: 'Sharing', value: null, valueColor: 'var(--n-accent-300)' },
     paused: { icon: <Dot />, title: 'Paused', value: null, valueColor: 'var(--n-text-3)' },
+    'pool-waiting': { icon: <CircleNotch size={14} color="var(--n-accent-400)" className="n-spin" />, title: 'Waiting for the pool', value: null, valueColor: 'var(--n-text-3)' },
+    'pool-degraded': { icon: <WarningCircle size={14} color="var(--n-text-2)" />, title: 'Pool degraded', value: null, valueColor: 'var(--n-text-3)' },
     'no-models': { icon: <Dot />, title: 'Waiting for a model', value: '—', valueColor: 'var(--n-text-3)' },
   }[phase]
 
@@ -34,6 +49,8 @@ export function NodeStatusWidget({ node }: { node: NodeState }) {
     refused: 'The server refused this account. See the Node page.',
     serving: null,
     paused: 'Not taking new work. The model stays loaded, so resuming is instant.',
+    'pool-waiting': pool?.waitingFor.length ? `Waiting for ${joinNames(pool.waitingFor)}.` : 'Waiting for the other devices.',
+    'pool-degraded': 'A device left the pool. Waiting for it to be repaired.',
     'no-models': 'Your organization has no models yet.',
   }[phase]
 
@@ -57,10 +74,12 @@ export function NodeStatusWidget({ node }: { node: NodeState }) {
         )}
       </div>
 
-      {modelName && (
+      {(pool || modelName) && (
         <div className="mt-2 flex items-center gap-1.5">
           <Cube size={13} color="var(--n-text-4)" />
-          <span className="truncate text-[13px] leading-[1.3] text-[var(--n-text-2)]">{modelName}</span>
+          <span className="truncate text-[13px] leading-[1.3] text-[var(--n-text-2)]">
+            {pool ? `${pool.modelName} · Part ${pool.part} of ${pool.of}` : modelName}
+          </span>
         </div>
       )}
 
@@ -113,14 +132,53 @@ export function NodeStatusWidget({ node }: { node: NodeState }) {
   const shell = 'mx-3 mb-3 rounded-[10px] bg-[var(--n-raised)] p-3 text-left'
 
   return ready ? (
-    <button className={`${shell} block w-[calc(100%-24px)] border transition-colors`}
-            style={{ borderColor: sharing ? 'var(--n-accent-800)' : 'var(--n-border)' }}
-            onClick={() => setSharing(!sharing)}
-            aria-pressed={sharing}>
-      {body}
-    </button>
+    <>
+      <button className={`${shell} block w-[calc(100%-24px)] border transition-colors`}
+              style={{ borderColor: sharing ? 'var(--n-accent-800)' : 'var(--n-border)' }}
+              onClick={toggle}
+              aria-pressed={sharing}>
+        {body}
+      </button>
+      {/* Outside the button: clicks in the dialog must not reach the toggle. */}
+      {pool && (
+        <PausePoolDialog open={confirmingPause} modelName={pool.modelName}
+                         onCancel={() => setConfirmingPause(false)}
+                         onConfirm={() => {
+                           setConfirmingPause(false)
+                           setSharing(false)
+                         }} />
+      )}
+    </>
   ) : (
     <div className={`${shell} border border-[var(--n-border)]`}>{body}</div>
+  )
+}
+
+/* US-066: pausing a pool member stops the pooled model until the pool is
+ * repaired. Confirming drains (requests in progress finish), then leaves;
+ * cancelling changes nothing. */
+function PausePoolDialog({ open, modelName, onCancel, onConfirm }: {
+  open: boolean
+  modelName: string
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  return (
+    <Dialog open={open} onOpenChange={(next) => !next && onCancel()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Pause this device?</DialogTitle>
+          <DialogDescription>
+            This device serves part of {modelName}. Pausing stops {modelName} for your organization until
+            the pool is repaired. Requests in progress finish first, then this device leaves the pool.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <GhostButton onClick={onCancel}>Keep sharing</GhostButton>
+          <PrimaryButton onClick={onConfirm}>Pause and stop {modelName}</PrimaryButton>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

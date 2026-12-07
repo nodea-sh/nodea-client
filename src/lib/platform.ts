@@ -24,3 +24,11 @@ export const getPlatformInfo = () => {
     name: tauri ? 'Tauri Desktop' : 'Web Browser',
   }
 }
+
+/** What to call this computer in copy: "This Mac is serving…" (spec §17.1). */
+export const thisDeviceNoun = (): string => {
+  const ua = navigator.userAgent
+  if (/Macintosh|Mac OS X/.test(ua)) return 'Mac'
+  if (/Windows/.test(ua)) return 'PC'
+  return 'device'
+}

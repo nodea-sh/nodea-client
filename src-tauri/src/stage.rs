@@ -496,6 +496,22 @@ pub fn plan_shard(shard: &LoadShard) -> Result<ShardPlan, String> {
     })
 }
 
+impl ShardPlan {
+    /// What the Node page shows of this part (spec §17.1): part k of N and
+    /// its inclusive layer range. `model_ref` is the shard's registry key.
+    pub fn view(&self, model_ref: &str) -> crate::status::PoolPlacementView {
+        crate::status::PoolPlacementView {
+            pool_id: self.placement.pool_id.clone(),
+            model_ref: model_ref.to_string(),
+            part: self.placement.position + 1,
+            of: self.placement.pool_size,
+            first_layer: self.range.start,
+            last_layer: self.range.end - 1,
+            n_layer: self.placement.n_layer,
+        }
+    }
+}
+
 /// Routes the stage half of the backend's messages (spec §8.4). What
 /// `grpc_client::handle_server_message` hands over before its own handling.
 pub struct StageRouter {
@@ -1174,6 +1190,23 @@ mod tests {
         assert_eq!(plan.file_name, "Qwen3-8B-Q4_K_M.layers-14-27-of-28.gguf");
         assert_eq!(plan.range, slice::LayerRange { start: 14, end: 28 });
         assert_eq!(plan.placement.pool_id, "pool-1");
+    }
+
+    #[test]
+    fn a_shard_plan_shows_as_part_k_of_n_with_an_inclusive_range() {
+        let view = plan_shard(&shard()).unwrap().view("qwen3-8b");
+        assert_eq!(
+            view,
+            crate::status::PoolPlacementView {
+                pool_id: "pool-1".into(),
+                model_ref: "qwen3-8b".into(),
+                part: 2,
+                of: 2,
+                first_layer: 14,
+                last_layer: 27,
+                n_layer: 28,
+            }
+        );
     }
 
     #[test]

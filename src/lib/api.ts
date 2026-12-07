@@ -28,6 +28,29 @@ interface OrgModel {
   device_count: number
   tokens_total: number
   pending_device_count: number
+  /** Model pools (spec §15.2); null or absent while the feature is off. Only the
+   * fields the desktop reads are typed. */
+  pooling?: { state: string; pools: PoolView[] } | null
+}
+
+// One device's part of a pool; `layers` is inclusive.
+interface PoolMemberView {
+  device_id: string
+  owner_id: string
+  name: string | null
+  position: number
+  role: string
+  layers: { first: number; last: number }
+  /** assigned | downloading | loading | ready | failed | draining */
+  status: string
+}
+
+interface PoolView {
+  id: string
+  /** forming | ready | degraded | draining | dissolved */
+  status: string
+  tokens_per_second: number | null
+  members: PoolMemberView[]
 }
 
 // A model the organization can add (GET /v1/model-catalog).
@@ -657,6 +680,8 @@ export type {
   Me,
   ApiKeyResponse,
   OrgModel,
+  PoolView,
+  PoolMemberView,
   CatalogModel,
   ModelCatalog,
   OnboardingStatus,

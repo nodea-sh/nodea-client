@@ -166,6 +166,7 @@ mod tests {
                 model_name: "llama-3.2.gguf".to_string(),
                 load_ms: None,
             },
+            pool_placement: None,
         };
 
         let json = serde_json::to_string(&snapshot).unwrap();

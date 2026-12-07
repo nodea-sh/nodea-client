@@ -18,7 +18,8 @@ pub mod writer;
 
 pub use cache::{scan, Holding, ScanResult};
 pub use download::{
-    download_partial, fetch_header, plan_slice, DownloadError, RangeSource, Source,
+    download_partial, download_partial_with_progress, fetch_header, plan_slice, DownloadError,
+    RangeSource, Source,
 };
 pub use gguf::{read_header, Header, NodeaKeys};
 pub use naming::{parse_partial_file_name, partial_file_name, NameRange};

@@ -10,7 +10,7 @@ use crate::reconnect::{
     retry_delay_secs, ConnectError, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS,
 };
 use crate::status;
-use crate::{set_connection_status, set_model_status, AppState, MessageLogEntry};
+use crate::{set_connection_status, set_model_status, set_pool_part, AppState, MessageLogEntry};
 use ai4all_tauri::catalogue;
 use ai4all_tauri::reload::{self, LoadTarget, ReloadEvent, ReloadTimeouts};
 use ai4all_tauri::stage::{self, SliceEngine, StageRouter};
@@ -1175,6 +1175,33 @@ async fn handle_chat_completion(
     Ok(())
 }
 
+/// The longest a paused pool member waits for its requests in progress
+/// (spec §12.8, `POOL_DRAIN_TIMEOUT_SECONDS` default).
+pub(crate) const POOL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The pool part this device holds: what the Node page shows, and how a
+/// pause reports it draining on the connection that loaded it.
+#[derive(Clone)]
+pub(crate) struct PoolPart {
+    pub view: status::PoolPlacementView,
+    reporter: LoadStatusReporter,
+    registry_key: Option<String>,
+}
+
+/// Pause a pool member (spec §12.8): `draining` first, so the pool takes no
+/// new requests, then wait for the ones in progress - cancelling what is
+/// still running at `timeout`. The gate stays closed until resume().
+pub(crate) async fn drain_pool_part(
+    part: &PoolPart,
+    generations: &ai4all_tauri::generations::Generations,
+    timeout: std::time::Duration,
+) -> ai4all_tauri::generations::DrainOutcome {
+    part.reporter
+        .send(part.registry_key.as_deref(), "draining", None, None, None)
+        .await;
+    generations.drain(timeout).await
+}
+
 /// Sends ModelLoadStatus for one connection.
 #[derive(Clone)]
 struct LoadStatusReporter {
@@ -1269,6 +1296,7 @@ async fn handle_unload_model(state: &AppState, app_handle: &tauri::AppHandle) {
     )
     .await;
     set_model_status(state, app_handle, status::ModelStatus::NoModel).await;
+    set_pool_part(state, app_handle, None).await;
     log_message(
         &state.message_log,
         app_handle,
@@ -1291,6 +1319,8 @@ async fn handle_load_model(
     model_key: &str,
 ) -> Result<(), String> {
     let _switch = state.model_switch.lock().await;
+    // A whole model: whatever pool part this device held is going away.
+    set_pool_part(state, app_handle, None).await;
 
     // What every ModelLoadStatus names: the registry key, never the filename.
     // Stated by the backend, never derived - and remembered, so this file can
@@ -1533,6 +1563,16 @@ async fn handle_load_shard(
         // So the partial is named in holdings after a restart.
         catalogue::remember(&state.model_cache_dir, &plan.file_name, key);
     }
+    set_pool_part(
+        state,
+        app_handle,
+        Some(PoolPart {
+            view: plan.view(&shard.model_key),
+            reporter: reporter.clone(),
+            registry_key: registry_key.clone(),
+        }),
+    )
+    .await;
 
     if state
         .model_manager
@@ -1590,8 +1630,46 @@ async fn handle_load_shard(
         // the whole file, and any partial of it.
         let local = local_sources(&cache_dir, &shard.model_name);
         let (dest_for_task, shard_for_task) = (dest.clone(), shard.clone());
+        // Progress in this part's own bytes (§17.1: the share, not the model).
+        let runtime = tokio::runtime::Handle::current();
+        let (progress_state, progress_app) = (state.clone(), app_handle.clone());
+        let (progress_name, progress_key) = (plan.file_name.clone(), registry_key.clone());
+        let progress_reporter = reporter.clone();
+        let mut rate = ai4all_tauri::download_rate::RateMeter::default();
+        let mut last_pct: Option<u8> = None;
+        let mut on_progress = move |done: u64, total: u64| {
+            let pct = (done * 100).checked_div(total).unwrap_or(0) as u8;
+            let bytes_per_sec = rate.record(Instant::now(), done);
+            // At 100% the switch moves on to draining/loading, which report themselves.
+            if pct >= 100 || last_pct == Some(pct) {
+                return;
+            }
+            last_pct = Some(pct);
+            progress_reporter.try_send_progress(progress_key.as_deref(), pct as u32);
+            let (state, app, model_name) = (
+                progress_state.clone(),
+                progress_app.clone(),
+                progress_name.clone(),
+            );
+            runtime.spawn(async move {
+                set_model_status(
+                    &state,
+                    &app,
+                    status::ModelStatus::Downloading {
+                        model_name,
+                        progress: pct,
+                        downloaded_bytes: done,
+                        total_bytes: total,
+                        bytes_per_sec,
+                    },
+                )
+                .await;
+            });
+        };
         tokio::task::spawn_blocking(move || {
-            use nodea_inference::partial::{download_partial, http::HttpRangeSource, Source};
+            use nodea_inference::partial::{
+                download_partial_with_progress, http::HttpRangeSource, Source,
+            };
             let net = HttpRangeSource::new(
                 &shard_for_task.model_ref,
                 &shard_for_task.revision,
@@ -1604,8 +1682,15 @@ async fn handle_load_shard(
                 filename: shard_for_task.model_name.clone(),
                 expected_file_sha256: shard_for_task.file_sha256.clone(),
             };
-            download_partial(&source, range.start, range.end, &dest_for_task, &local)
-                .map_err(|e| e.to_string())
+            download_partial_with_progress(
+                &source,
+                range.start,
+                range.end,
+                &dest_for_task,
+                &local,
+                &mut on_progress,
+            )
+            .map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| format!("The part download panicked: {e}"))??;
@@ -1746,6 +1831,10 @@ async fn report_reload_event(
                 },
             )
             .await;
+            // A part that never loaded is not this device's to show.
+            if reporter.placement.is_some() {
+                set_pool_part(state, app_handle, None).await;
+            }
             reporter
                 .send(registry_key, "failed", None, None, Some(error))
                 .await;
@@ -1769,6 +1858,9 @@ async fn report_reload_event(
             )
             .await;
             let previous_key = catalogue::registry_key(&state.model_cache_dir, &previous);
+            if reporter.placement.is_some() {
+                set_pool_part(state, app_handle, None).await;
+            }
             // The placement is the failed shard's, not the restored model's.
             let reporter = LoadStatusReporter {
                 placement: None,
@@ -1876,6 +1968,62 @@ mod tests {
                 }
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn pausing_a_pool_member_reports_draining_then_lets_requests_finish() {
+        let placement = PoolPlacement {
+            pool_id: "pool-1".to_string(),
+            role: crate::proto::PoolRole::Head as i32,
+            layers: Some(LayerRange { start: 0, end: 14 }),
+            position: 0,
+            pool_size: 2,
+            n_layer: 28,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let part = PoolPart {
+            view: status::PoolPlacementView {
+                pool_id: "pool-1".to_string(),
+                model_ref: "qwen3-8b".to_string(),
+                part: 1,
+                of: 2,
+                first_layer: 0,
+                last_layer: 13,
+                n_layer: 28,
+            },
+            reporter: LoadStatusReporter {
+                tx,
+                device_id: "device-1".to_string(),
+                placement: Some(placement.clone()),
+            },
+            registry_key: Some("qwen3-8b".to_string()),
+        };
+        let generations = Arc::new(ai4all_tauri::generations::Generations::new());
+        generations.begin("in-flight").await.unwrap();
+        let finishing = generations.clone();
+        let finished = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            finishing.finish("in-flight").await;
+        });
+
+        let outcome = drain_pool_part(&part, &generations, std::time::Duration::from_secs(5)).await;
+
+        // The request in progress finished on its own; nothing was cut off.
+        assert_eq!(outcome.cancelled, 0);
+        assert_eq!(generations.in_flight().await, 0);
+        assert!(finished.is_finished());
+        // No new work until the device resumes.
+        assert!(generations.is_draining().await);
+        assert!(generations.begin("new").await.is_none());
+        // The backend heard `draining` for this pool part first.
+        match rx.try_recv().unwrap().msg {
+            Some(stream_events_request::Msg::ModelLoadStatus(status)) => {
+                assert_eq!(status.status, "draining");
+                assert_eq!(status.model_ref, "qwen3-8b");
+                assert_eq!(status.placement, Some(placement));
+            }
+            other => panic!("expected a ModelLoadStatus, got {other:?}"),
+        }
     }
 
     #[test]

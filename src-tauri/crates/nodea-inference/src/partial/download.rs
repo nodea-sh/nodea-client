@@ -300,6 +300,21 @@ pub fn download_partial(
     dest_path: &Path,
     local: &[PathBuf],
 ) -> Result<(), DownloadError> {
+    download_partial_with_progress(source, start, end, dest_path, local, &mut |_, _| {})
+}
+
+/// [`download_partial`], reporting `(done_bytes, total_bytes)` of this part's
+/// tensor data as it is written - the size of this device's share, not of
+/// the whole model. Called once the plan is known (resumed bytes count as
+/// done) and after every tensor.
+pub fn download_partial_with_progress(
+    source: &Source,
+    start: u32,
+    end: u32,
+    dest_path: &Path,
+    local: &[PathBuf],
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), DownloadError> {
     // 1. Header.
     let (header, header_bytes, etag) = fetch_header(source.net, 1 << 20, 64 << 20)?;
 
@@ -331,7 +346,7 @@ pub fn download_partial(
     let reuse = plan_reuse(&header, &layout.plan, start, end, local)?;
 
     // 3. Write the header image and fill the data section (from reuse + net).
-    write_part(source, &header, &layout, &part, &reuse)?;
+    write_part(source, &header, &layout, &part, &reuse, on_progress)?;
 
     // 4. Verify the written header hash matches what we fetched (§9.4 step 4).
     let written = read_header(&part).map_err(|e| DownloadError::Io(e.to_string()))?;
@@ -395,6 +410,7 @@ fn write_part(
     layout: &PartLayout,
     part: &Path,
     reuse: &Reuse,
+    on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), DownloadError> {
     let mut sidecar = load_sidecar(part);
 
@@ -410,6 +426,16 @@ fn write_part(
     }
 
     let mut file = open_part(part, fresh, layout)?;
+
+    let total: u64 = layout.plan.kept.iter().map(|k| k.info.n_bytes).sum();
+    let mut done: u64 = layout
+        .plan
+        .kept
+        .iter()
+        .filter(|k| !fresh && sidecar.done.contains(&(layout.data_start + k.new_offset)))
+        .map(|k| k.info.n_bytes)
+        .sum();
+    on_progress(done, total);
 
     for (i, k) in layout.plan.kept.iter().enumerate() {
         let dest = layout.data_start + k.new_offset;
@@ -442,6 +468,8 @@ fn write_part(
         // Persist resume progress after each range.
         file.flush().map_err(|e| DownloadError::Io(e.to_string()))?;
         save_sidecar(part, &sidecar)?;
+        done += k.info.n_bytes;
+        on_progress(done, total);
     }
     file.flush().map_err(|e| DownloadError::Io(e.to_string()))?;
     Ok(())
@@ -795,6 +823,25 @@ mod tests {
             .filter(|(s, _)| *s >= header.data_offset)
             .count();
         assert_eq!(tensor_fetches, 0, "a local whole file should need no net");
+    }
+
+    #[test]
+    fn progress_counts_this_parts_tensor_bytes_up_to_its_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = MemSource::new(whole_image("llama", 8));
+        let dest = dir.path().join("M.layers-0-3-of-8.gguf");
+        let mut seen = Vec::new();
+        download_partial_with_progress(&src(&net, None), 0, 4, &dest, &[], &mut |d, t| {
+            seen.push((d, t))
+        })
+        .unwrap();
+
+        // Head part [0, 4): token_embd (64) + 4 layers (96 each); the tail's
+        // output_norm and the other 4 layers are not this device's share.
+        let share = 64 + 4 * 96;
+        assert_eq!(seen.first(), Some(&(0, share)));
+        assert_eq!(seen.last(), Some(&(share, share)));
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 == share));
     }
 
     #[test]

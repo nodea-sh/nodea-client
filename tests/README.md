@@ -39,6 +39,7 @@ Playwright starts the dev server itself (`webServer` in
 | Spec | Covers |
 |---|---|
 | `node.spec.ts` | Node page and sidebar status widget across every lifecycle phase, and the sharing toggle |
+| `node-pool.spec.ts` | A pool member's Node page (part download, load, waiting for members, serving a part, degraded pool) and the pause confirmation dialog (`?phase=part-*\|pool-*`) |
 | `fleet.spec.ts` | Fleet page listing and device detail |
 | `login.spec.ts` | Login form rendering, the failure path, a successful sign-in redirect, the signup link and the Google button |
 | `settings.spec.ts` | Settings rows, the absence of controls with no backend support, app version and sign out |
