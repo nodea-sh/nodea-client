@@ -124,6 +124,13 @@ export interface NodeState {
   message?: string
   sharing: boolean
   setSharing: (on: boolean) => void
+  /** Pause from any entry point (widget, Settings, tray): a pool member asks
+   * for confirmation first (US-066), anything else pauses right away. */
+  requestPause: () => void
+  /** The pool pause confirmation is open */
+  confirmingPause: boolean
+  /** Close the confirmation: confirm drains then leaves, cancel changes nothing */
+  resolvePause: (confirmed: boolean) => void
   retry: () => void
   /** Null while unknown; see derivePhase. */
   orgHasModels: boolean | null
@@ -179,6 +186,9 @@ export function useNodePhase(): NodeState {
   const orgHasModels = orgModels === null ? null : enabledModel !== null
   const [snapshot, setSnapshot] = useState<StatusSnapshot | null>(null)
   const [backend, setBackend] = useState<string>()
+  const [confirmingPause, setConfirmingPause] = useState(false)
+  // Bumped by the tray's Sharing item when a pool member asks to pause.
+  const [pauseRequests, setPauseRequests] = useState(0)
   const [now, setNow] = useState(() => Date.now())
   const [sharing, setSharingState] = useState(() => {
     if (demo) {
@@ -229,6 +239,9 @@ export function useNodePhase(): NodeState {
         setSharingState(e.payload)
         localStorage.setItem(SHARING_KEY, String(e.payload))
       }),
+      // The tray's Sharing item on a pool member: it leaves the pause to the
+      // app's confirmation (US-066) instead of disconnecting.
+      lis<null>('pause-requested', () => setPauseRequests((n) => n + 1)),
     ]
 
     return () => {
@@ -272,6 +285,19 @@ export function useNodePhase(): NodeState {
     inv(on ? 'connect_grpc' : pool ? 'drain_and_disconnect_grpc' : 'disconnect_grpc').catch(console.error)
   }
 
+  const requestPause = () => (pool ? setConfirmingPause(true) : setSharing(false))
+
+  const resolvePause = (confirmed: boolean) => {
+    setConfirmingPause(false)
+    if (confirmed) setSharing(false)
+  }
+
+  // A tray request is handled here, where the pool is known.
+  useEffect(() => {
+    if (pauseRequests > 0) requestPause()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pauseRequests])
+
   const retry = () => {
     if (organizationKey) sessionOrganization = organizationKey
     const inv = demo ? mockInvoke : invoke
@@ -308,6 +334,9 @@ export function useNodePhase(): NodeState {
     message: phase === 'stalled' ? model?.message : connection?.message ?? model?.message,
     sharing,
     setSharing,
+    requestPause,
+    confirmingPause,
+    resolvePause,
     retry,
     orgHasModels,
     orgModelRef: enabledModel?.ref ?? null,

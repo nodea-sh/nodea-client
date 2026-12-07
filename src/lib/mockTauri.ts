@@ -59,6 +59,18 @@ const emitEvent = (eventName: string, payload: any) => {
   }
 }
 
+/** A click on the tray's Sharing item while sharing, as main.rs handles it
+ * (tray_toggle_action): a pool member asks the app to confirm (US-066), any
+ * other device disconnects right away. For e2e (tests/tray-settings-pause.spec.ts). */
+;(window as unknown as { __mockTrayPause: () => void }).__mockTrayPause = () => {
+  if (currentPoolPlacement) {
+    emitEvent('pause-requested', null)
+  } else {
+    invoked.push('disconnect_grpc')
+    emitEvent('sharing-changed', false)
+  }
+}
+
 // Simulate connection lifecycle
 const simulateConnectionLifecycle = () => {
   // Start disconnected

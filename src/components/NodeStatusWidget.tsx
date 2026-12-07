@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import { CircleNotch, DownloadSimple, WarningCircle, Cube } from '@phosphor-icons/react'
 import { isReadyPhase, type NodeState } from '@/hooks/useNodePhase'
 import { downloadSummary, joinNames } from '@/lib/utils'
@@ -21,8 +20,7 @@ export function NodeStatusWidget({ node }: { node: NodeState }) {
   const { downloadedBytes, totalBytes, bytesPerSec, loadElapsedS, backend, pool } = node
   const ready = isReadyPhase(phase)
   // Pausing a pool member stops its model for everyone: confirm first (US-066).
-  const [confirmingPause, setConfirmingPause] = useState(false)
-  const toggle = () => (sharing && pool ? setConfirmingPause(true) : setSharing(!sharing))
+  const toggle = () => (sharing ? node.requestPause() : setSharing(true))
 
   const header = {
     downloading: { icon: <DownloadSimple size={14} color="var(--n-accent-400)" />, title: 'Downloading', value: `${downloadProgress}%`, valueColor: 'var(--n-accent-300)' },
@@ -131,26 +129,26 @@ export function NodeStatusWidget({ node }: { node: NodeState }) {
 
   const shell = 'mx-3 mb-3 rounded-[10px] bg-[var(--n-raised)] p-3 text-left'
 
-  return ready ? (
+  return (
     <>
-      <button className={`${shell} block w-[calc(100%-24px)] border transition-colors`}
-              style={{ borderColor: sharing ? 'var(--n-accent-800)' : 'var(--n-border)' }}
-              onClick={toggle}
-              aria-pressed={sharing}>
-        {body}
-      </button>
-      {/* Outside the button: clicks in the dialog must not reach the toggle. */}
+      {ready ? (
+        <button className={`${shell} block w-[calc(100%-24px)] border transition-colors`}
+                style={{ borderColor: sharing ? 'var(--n-accent-800)' : 'var(--n-border)' }}
+                onClick={toggle}
+                aria-pressed={sharing}>
+          {body}
+        </button>
+      ) : (
+        <div className={`${shell} border border-[var(--n-border)]`}>{body}</div>
+      )}
+      {/* The one pool pause confirmation for every entry point (widget,
+          Settings, tray); outside the button so its clicks don't toggle. */}
       {pool && (
-        <PausePoolDialog open={confirmingPause} modelName={pool.modelName}
-                         onCancel={() => setConfirmingPause(false)}
-                         onConfirm={() => {
-                           setConfirmingPause(false)
-                           setSharing(false)
-                         }} />
+        <PausePoolDialog open={node.confirmingPause} modelName={pool.modelName}
+                         onCancel={() => node.resolvePause(false)}
+                         onConfirm={() => node.resolvePause(true)} />
       )}
     </>
-  ) : (
-    <div className={`${shell} border border-[var(--n-border)]`}>{body}</div>
   )
 }
 
