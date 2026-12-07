@@ -434,7 +434,22 @@ export class MockApiClient {
       models.push({
         ...mockOrgModel(pooled.model_ref, 48_000),
         device_count: 2,
-        pooling: { state: 'pooled', pools: [pooled.pool] },
+        pooling: { state: 'pooled', min_devices: 2, max_pool_size: 4, missing_memory_mb: null, pools: [pooled.pool] },
+      })
+    }
+    // ?pooling=<state>|off: a 70B model no single device holds, in that
+    // pooling state; `off` is the platform kill switch (no pooling object).
+    const state = demoParam('pooling')
+    if (state) {
+      models.push({
+        ...mockOrgModel('bartowski/Qwen2.5-72B-Instruct-GGUF:Q4_K_M', 47_000),
+        pooling: state === 'off' ? null : {
+          state,
+          min_devices: state === 'over_cap' ? 6 : 2,
+          max_pool_size: 4,
+          missing_memory_mb: state === 'insufficient_memory' ? 12_400 : null,
+          pools: [],
+        },
       })
     }
     return models
@@ -771,6 +786,30 @@ export class MockApiClient {
   }
 }
 
+/* The fleet roster. With ?phase=part-*|pool-* the pool members' rows carry
+ * their part (/v1/fleet/stream's `pool`), from the same demo pool as
+ * getOrgModels. */
+function fleetDevices(): DeviceResponse[] {
+  const pooled = demoPool()
+  if (!pooled) return mockDevices
+  const { pool } = pooled
+  return mockDevices.map((d) => {
+    const member = pool.members.find((m) => m.device_id === d.id)
+    if (!member) return d
+    return {
+      ...d,
+      pool: {
+        id: pool.id,
+        model_ref: pooled.model_ref,
+        part: member.position + 1,
+        of: pool.members.length,
+        layers: member.layers,
+        status: pool.status,
+      },
+    }
+  })
+}
+
 // Mock EventSource for SSE streams
 class MockEventSource {
   onmessage: ((event: any) => void) | null = null
@@ -794,12 +833,13 @@ class MockEventSource {
           // { type: 'fleet', ... }. Same payload here - the mock has a single
           // organization, so a user's devices and its fleet coincide.
           const envelope = type === 'fleet' ? 'fleet' : 'user_devices'
-          this.sendMessage(JSON.stringify({ type: envelope, value: mockDevices }))
+          const devices = type === 'fleet' ? fleetDevices() : mockDevices
+          this.sendMessage(JSON.stringify({ type: envelope, value: devices }))
           // Send updates every 5 seconds
           this.interval = window.setInterval(() => {
             if (!this.closed && this.onmessage) {
               // Randomly toggle connection status
-              const updatedDevices = mockDevices.map(d => ({
+              const updatedDevices = devices.map(d => ({
                 ...d,
                 connected: Math.random() > 0.3,
               }))

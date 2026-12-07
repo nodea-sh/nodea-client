@@ -30,7 +30,13 @@ interface OrgModel {
   pending_device_count: number
   /** Model pools (spec §15.2); null or absent while the feature is off. Only the
    * fields the desktop reads are typed. */
-  pooling?: { state: string; pools: PoolView[] } | null
+  pooling?: {
+    state: string
+    min_devices?: number | null
+    max_pool_size?: number
+    missing_memory_mb?: number | null
+    pools: PoolView[]
+  } | null
 }
 
 // One device's part of a pool; `layers` is inclusive.
@@ -92,6 +98,18 @@ interface DeviceResponse {
   type: string
   model: string
   connected: boolean
+  /** The pool this device is a member of (/v1/fleet/stream); null or absent otherwise. */
+  pool?: FleetPool | null
+}
+
+// A fleet row's pool membership; `part` is 1-based, `layers` inclusive.
+interface FleetPool {
+  id: string
+  model_ref: string
+  part: number
+  of: number
+  layers: { first: number; last: number }
+  status: string
 }
 
 interface DeviceDetailResponse extends DeviceResponse {
@@ -682,6 +700,7 @@ export type {
   OrgModel,
   PoolView,
   PoolMemberView,
+  FleetPool,
   CatalogModel,
   ModelCatalog,
   OnboardingStatus,
