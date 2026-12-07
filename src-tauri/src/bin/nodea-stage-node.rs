@@ -9,9 +9,13 @@
 //! download), pooled ChatCompletionRequests, StageForward, EndStage and
 //! CancelGeneration, through the same `stage` module the app uses. Whole-model
 //! work (LoadModel, plain requests) is refused: a stage node only holds a part.
+//! It reports the files in its cache dir as holdings, and reconnects with the
+//! app's backoff when the stream ends (a backend restart); it exits only when
+//! retrying cannot help, such as refused credentials.
 //! Used by the two-node end-to-end test (task 028); the app's own connection
 //! loop in grpc_client.rs is a separate, fuller implementation.
 
+use ai4all_tauri::catalogue;
 use ai4all_tauri::generations::Generations;
 use ai4all_tauri::model_manager::{create_model_manager, SharedModelManager};
 use ai4all_tauri::proto::ai4_all_service_client::Ai4AllServiceClient;
@@ -20,6 +24,7 @@ use ai4all_tauri::proto::{
     StreamEventsRequest,
 };
 use ai4all_tauri::protocol::{self, ServerAction};
+use ai4all_tauri::reconnect;
 use ai4all_tauri::stage::{self, Outbox, SliceEngine, StageRouter, StageSessions};
 use futures::stream::{self, StreamExt};
 use nodea_inference::wire;
@@ -90,9 +95,40 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(error) = run(args).await {
-        eprintln!("nodea-stage-node: {error}");
-        std::process::exit(1);
+    let mut attempt = 0;
+    loop {
+        match run(&args).await {
+            Ended::Fatal(error) => {
+                eprintln!("nodea-stage-node: {error}");
+                std::process::exit(1);
+            }
+            Ended::Retry { error, established } => {
+                attempt = reconnect::attempt_after_failure(attempt + 1, established);
+                let delay = reconnect::retry_delay_secs(attempt);
+                eprintln!("nodea-stage-node: {error}; reconnecting in {delay}s");
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+        }
+    }
+}
+
+/// Why a connection ended.
+enum Ended {
+    /// Worth another attempt. `established`: the stream had been up, so the
+    /// backend was reachable moments ago and the backoff starts again.
+    Retry { error: String, established: bool },
+    /// Retrying cannot help: refused credentials, an unusable cache dir.
+    Fatal(String),
+}
+
+impl Ended {
+    fn from_status(context: &str, status: tonic::Status, established: bool) -> Self {
+        let error = format!("{context}: {status}");
+        if reconnect::is_auth_error(&status) {
+            Ended::Fatal(error)
+        } else {
+            Ended::Retry { error, established }
+        }
     }
 }
 
@@ -122,8 +158,8 @@ fn identity(args: &Args) -> DeviceIdentity {
         available_memory_mb: memory.available_memory_mb.min(total),
         accelerator_memory_mb: accelerator,
         loaded_model_ref: None,
-        cached_model_refs: Vec::new(),
-        holdings: Vec::new(),
+        cached_model_refs: catalogue::cached_model_refs(&args.cache_dir),
+        holdings: catalogue::scan_holdings(&args.cache_dir),
     }
 }
 
@@ -141,35 +177,41 @@ async fn connect(backend: &str) -> Result<Channel, String> {
         .map_err(|e| format!("cannot connect to {backend}: {e}"))
 }
 
-async fn run(args: Args) -> Result<(), String> {
-    std::fs::create_dir_all(&args.cache_dir)
-        .map_err(|e| format!("{}: {e}", args.cache_dir.display()))?;
-    let mut client = Ai4AllServiceClient::new(connect(&args.backend).await?);
+async fn run(args: &Args) -> Ended {
+    if let Err(e) = std::fs::create_dir_all(&args.cache_dir) {
+        return Ended::Fatal(format!("{}: {e}", args.cache_dir.display()));
+    }
+    let mut client = match connect(&args.backend).await {
+        Ok(channel) => Ai4AllServiceClient::new(channel),
+        Err(error) => {
+            return Ended::Retry {
+                error,
+                established: false,
+            }
+        }
+    };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(100);
     let hello = envelope(
         &args.device_id,
-        stream_events_request::Msg::DeviceIdentity(identity(&args)),
+        stream_events_request::Msg::DeviceIdentity(identity(args)),
     );
     let outbound =
         stream::once(async move { hello }).chain(tokio_stream::wrappers::ReceiverStream::new(rx));
     let mut request = Request::new(outbound);
     let metadata = request.metadata_mut();
-    metadata.insert(
-        "authorization",
-        MetadataValue::try_from(format!("Bearer {}", args.token))
-            .map_err(|e| format!("invalid token: {e}"))?,
-    );
-    metadata.insert(
-        "device-id",
-        MetadataValue::try_from(args.device_id.clone())
-            .map_err(|e| format!("invalid device id: {e}"))?,
-    );
-    let mut inbound = client
-        .stream_events(request)
-        .await
-        .map_err(|e| format!("stream_events refused: {e}"))?
-        .into_inner();
+    match MetadataValue::try_from(format!("Bearer {}", args.token)) {
+        Ok(value) => metadata.insert("authorization", value),
+        Err(e) => return Ended::Fatal(format!("invalid token: {e}")),
+    };
+    match MetadataValue::try_from(args.device_id.clone()) {
+        Ok(value) => metadata.insert("device-id", value),
+        Err(e) => return Ended::Fatal(format!("invalid device id: {e}")),
+    };
+    let mut inbound = match client.stream_events(request).await {
+        Ok(response) => response.into_inner(),
+        Err(status) => return Ended::from_status("stream_events refused", status, false),
+    };
     println!("connected to {} as {}", args.backend, args.device_id);
 
     let heartbeat = {
@@ -203,11 +245,16 @@ async fn run(args: Args) -> Result<(), String> {
     // One load at a time, as the app's model_switch lock does.
     let switch = Arc::new(tokio::sync::Mutex::new(()));
 
-    let result = loop {
+    let ended = loop {
         let message = match inbound.message().await {
             Ok(Some(message)) => message,
-            Ok(None) => break Ok(()),
-            Err(status) => break Err(format!("stream ended: {status}")),
+            Ok(None) => {
+                break Ended::Retry {
+                    error: "the backend closed the stream".into(),
+                    established: true,
+                }
+            }
+            Err(status) => break Ended::from_status("stream ended", status, true),
         };
         let Some(action) = router.route(protocol::classify(message)).await else {
             continue;
@@ -268,7 +315,7 @@ async fn run(args: Args) -> Result<(), String> {
         }
     };
     heartbeat.abort();
-    result
+    ended
 }
 
 fn load_status(model_key: &str, status: &str, placement: Option<PoolPlacement>) -> ModelLoadStatus {

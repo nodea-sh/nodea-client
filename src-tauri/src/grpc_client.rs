@@ -1,8 +1,8 @@
 use crate::model_manager;
 use crate::proto::ai4_all_service_client::Ai4AllServiceClient;
 use crate::proto::{
-    stream_events_request, DeviceIdentity, Heartbeat, LayerRange, LoadShard, ModelHolding,
-    ModelLoadStatus, PoolPlacement, StreamEventsRequest,
+    stream_events_request, DeviceIdentity, Heartbeat, LoadShard, ModelLoadStatus, PoolPlacement,
+    StreamEventsRequest,
 };
 use crate::protocol::{self, ServerAction};
 use crate::reconnect::{
@@ -267,62 +267,6 @@ pub async fn connect_and_stream(
     .await
 }
 
-/// Build the `holdings` for the DeviceIdentity: one `ModelHolding` per cached
-/// file (whole or partial), as the backend stores them (spec §10.1).
-///
-/// A file maps to a `ModelHolding` only when the catalogue knows its registry
-/// key - the same rule `cached_model_refs` uses, so a file the node cannot name
-/// is simply not reported. A partial carries its half-open layer range and the
-/// `nodea.source.revision` recorded when it was cut; a whole file has neither,
-/// so its revision is left empty.
-fn scan_holdings(cache_dir: &std::path::Path) -> Vec<ModelHolding> {
-    use nodea_inference::partial::{self, Holding as CacheHolding};
-
-    let scan = match partial::scan(cache_dir) {
-        Ok(scan) => scan,
-        Err(e) => {
-            eprintln!("[holdings] cache scan failed: {e}");
-            return Vec::new();
-        }
-    };
-
-    let mut out = Vec::new();
-    for holding in scan.holdings {
-        let (file_name, layers) = match &holding {
-            CacheHolding::Whole { file_name, .. } => (file_name.clone(), None),
-            CacheHolding::Partial {
-                file_name,
-                start,
-                end,
-                ..
-            } => (
-                file_name.clone(),
-                Some(LayerRange {
-                    start: *start,
-                    end: *end,
-                }),
-            ),
-        };
-        let Some(model_ref) = catalogue::registry_key(cache_dir, &file_name) else {
-            continue; // not in the manifest: the node cannot name it, as for cached_model_refs.
-        };
-        let path = cache_dir.join(&file_name);
-        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        // The source revision lives in a partial's header; a whole file has none.
-        let revision = partial::read_header(&path)
-            .ok()
-            .and_then(|h| partial::gguf::nodea_source(&h).remove("nodea.source.revision"))
-            .unwrap_or_default();
-        out.push(ModelHolding {
-            model_ref,
-            revision,
-            layers,
-            size_bytes,
-        });
-    }
-    out
-}
-
 /// Internal function that accepts optional server URL for testing
 pub async fn connect_and_stream_with_server(
     access_token: String,
@@ -452,7 +396,7 @@ pub async fn connect_and_stream_with_server(
         .and_then(|name| name.to_str())
         .and_then(|name| catalogue::registry_key(&state.model_cache_dir, name));
     let cached_model_refs = catalogue::cached_model_refs(&state.model_cache_dir);
-    let holdings = scan_holdings(&state.model_cache_dir);
+    let holdings = catalogue::scan_holdings(&state.model_cache_dir);
     println!(
         "Reporting loaded model {:?}, cached {:?}, {} holdings",
         loaded_model_ref,
@@ -1928,6 +1872,7 @@ async fn log_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::LayerRange;
 
     #[test]
     fn a_pool_part_status_carries_its_placement_and_range() {
