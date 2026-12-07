@@ -93,6 +93,12 @@ jobs:
     environment:
       name: release
       deployment: false
+    env:
+      # windows-latest is windows-2025-vs2026: MSVC 14.52's STL asserts Clang 22+
+      # (STL1000), but the image's LLVM - the libclang bindgen loads - is 20, so
+      # llama-cpp-sys-4's bindings fail to generate. bindgen only parses the
+      # headers, so the Windows build skips the check for it; empty elsewhere.
+      BINDGEN_EXTRA_CLANG_ARGS: ${{ matrix.bindgen_extra_clang_args }}
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +113,7 @@ jobs:
             # Names must match scripts/updater_manifest.py.
             updater_subpath: appimage/*.AppImage
             updater_filename: Nodea-linux.AppImage
+            bindgen_extra_clang_args: ''
           - platform: mac
             runner: macos-latest
             container: ''
@@ -114,6 +121,7 @@ jobs:
             dest_filename: Nodea-mac.dmg
             updater_subpath: macos/*.app.tar.gz
             updater_filename: Nodea-mac.app.tar.gz
+            bindgen_extra_clang_args: ''
           - platform: windows
             runner: windows-latest
             container: ''
@@ -121,6 +129,7 @@ jobs:
             dest_filename: Nodea-windows.msi
             updater_subpath: msi/*.msi
             updater_filename: Nodea-windows.msi
+            bindgen_extra_clang_args: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
     runs-on: ${{ matrix.runner }}
     # An empty string means "no container", so only the Linux entry gets one.
     container: ${{ matrix.container }}
