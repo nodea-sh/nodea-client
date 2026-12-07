@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  # For the opt-in `pipeline` job below; every other job runs too.
+  workflow_dispatch:
+    inputs:
+      nodea_ref:
+        description: nodea branch the pipeline job runs the backend from
+        default: main
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -421,3 +427,77 @@ jobs:
       - name: cargo clippy
         working-directory: src-tauri
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # The real two-node end-to-end pooled request (task 028, Q14/ADR-011): two
+  # headless `nodea-stage-node` processes (src-tauri/src/bin) join a real
+  # nodea backend's pool of the smoke model, and one /v1/chat/completions
+  # through them must match the whole model token for token. The test lives in
+  # nodea (backend/tests/integration/test_pool_e2e_real_node.py).
+  #
+  # OPT-IN, not a required per-PR gate: runs on a manual dispatch (Actions >
+  # CI > Run workflow, choosing the nodea branch) or on a pull request labelled
+  # `pipeline`. Needs the NODEA_REPO_TOKEN secret (read access to nodea-sh/nodea).
+  # Locally, with nodea checked out next to this repo:
+  #   (cd src-tauri && cargo run -p nodea-inference --bin fetch-test-models -- --only smoke)
+  #   cd ../nodea && . backend/.venv/bin/activate && \
+  #     SUPABASE_JWT_SECRET=super-secret-jwt-token-with-at-least-32-characters-long \
+  #     MODEL_POOLING_ENABLED=true python -m pytest backend/tests/integration/test_pool_e2e_real_node.py -v
+  pipeline:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'pipeline')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev
+
+      - uses: actions/checkout@v4
+        with:
+          path: nodea-client
+
+      - uses: actions/checkout@v4
+        with:
+          repository: nodea-sh/nodea
+          ref: ${{ inputs.nodea_ref || 'main' }}
+          token: ${{ secrets.NODEA_REPO_TOKEN }}
+          path: nodea
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-pipeline-${{ hashFiles('nodea-client/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-pipeline-
+
+      - uses: actions/cache@v4
+        with:
+          path: nodea-client/.cache/test-models
+          key: test-models-smoke-${{ hashFiles('nodea-client/src-tauri/crates/nodea-inference/tests/models.toml') }}
+
+      - name: Provide compile-time env
+        run: cp nodea-client/.env.test nodea-client/.env.local
+
+      - name: Fetch the smoke model
+        working-directory: nodea-client/src-tauri
+        run: cargo run -p nodea-inference --bin fetch-test-models -- --only smoke
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install backend dependencies
+        run: pip install -r nodea/backend/requirements.txt
+
+      # The test builds nodea-stage-node and nodea-infer itself (cargo build),
+      # spawns the two nodes and runs the backend in process (SQLite).
+      - name: Two-node pooled request e2e
+        working-directory: nodea
+        env:
+          NODEA_CLIENT_DIR: ${{ github.workspace }}/nodea-client
+          SUPABASE_JWT_SECRET: super-secret-jwt-token-with-at-least-32-characters-long
+          MODEL_POOLING_ENABLED: 'true'
+        run: python -m pytest backend/tests/integration/test_pool_e2e_real_node.py -v
