@@ -104,6 +104,8 @@ struct Inner {
     disconnected_at: Mutex<Option<Instant>>,
     test_entries: Mutex<HashMap<String, AllowGuard>>,
     test_warm: Mutex<HashMap<String, WarmGuard>>,
+    /// P2P project 1: this member's hops in each pool.
+    pool_links: crate::pool_links::PoolLinkTable,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -134,6 +136,7 @@ impl P2pRuntime {
                 disconnected_at: Mutex::new(None),
                 test_entries: Mutex::new(HashMap::new()),
                 test_warm: Mutex::new(HashMap::new()),
+                pool_links: Default::default(),
             }),
         }
     }
@@ -152,6 +155,11 @@ impl P2pRuntime {
             .await
             .as_ref()
             .map(|r| r.links.clone())
+    }
+
+    /// This member's pool hops (P2P project 1).
+    pub fn pool_links(&self) -> crate::pool_links::PoolLinkTable {
+        self.inner.pool_links.clone()
     }
 
     /// What the Node page shows: whether links run, and whether the OS
@@ -202,6 +210,7 @@ impl P2pRuntime {
                     this.inner.opts.backend_grace
                 );
                 this.inner.test_entries.lock().unwrap().clear();
+                this.inner.pool_links.clear();
                 r.links.suspend();
             }
         });
@@ -235,10 +244,16 @@ impl P2pRuntime {
                         .request_bandwidth(&probe.peer_device_id, probe.bytes as u64);
                 }
             }
-            P2pMessage::PoolLinks(links) => {
-                // No pool link manager in this build yet; the backend sends
-                // PoolLinks only to members advertising pool_direct_v1.
-                eprintln!("[p2p] ignoring PoolLinks for pool {}", links.pool_id);
+            P2pMessage::PoolLinks(msg) => {
+                let Some(links) = self.links().await else {
+                    return;
+                };
+                let (pool_id, hops) = (msg.pool_id.clone(), msg.hops.len());
+                println!("[pool-links] pool {pool_id}: {hops} hop(s)");
+                if let Some(status) = self.inner.pool_links.apply(&links, msg) {
+                    self.send(stream_events_request::Msg::PoolLinkStatus(status))
+                        .await;
+                }
             }
             P2pMessage::TestCommand(command) => {
                 if !self.inner.opts.test_mode {
@@ -270,6 +285,7 @@ impl P2pRuntime {
                     m.set_key(None);
                 }
                 self.inner.test_entries.lock().unwrap().clear();
+                self.inner.pool_links.clear();
                 r.links.suspend();
             }
             return;
@@ -330,6 +346,7 @@ impl P2pRuntime {
             if mdns.is_some() { "on" } else { "off" }
         );
         tokio::spawn(report_loop(self.clone(), prober.clone()));
+        tokio::spawn(pool_status_loop(self.clone(), links.clone()));
         tokio::spawn(interface_loop(self.clone(), links.clone(), prober.clone()));
         Ok(Running {
             links,
@@ -554,6 +571,32 @@ async fn report_loop(rt: P2pRuntime, prober: Prober) {
         }
         rt.send_report(&prober).await;
         last = Instant::now();
+    }
+}
+
+/// Report each pool hop's link changes (P2P project 1 §4.2).
+async fn pool_status_loop(rt: P2pRuntime, links: PeerLinks) {
+    let mut events = links.subscribe();
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                for status in rt.inner.pool_links.on_link_state(&event.peer, &event.state) {
+                    rt.send(stream_events_request::Msg::PoolLinkStatus(status))
+                        .await;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                // Missed events: re-read every outgoing peer's state.
+                for (peer, _) in links.candidate_peers() {
+                    let state = links.link_state(&peer);
+                    for status in rt.inner.pool_links.on_link_state(&peer, &state) {
+                        rt.send(stream_events_request::Msg::PoolLinkStatus(status))
+                            .await;
+                    }
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
     }
 }
 

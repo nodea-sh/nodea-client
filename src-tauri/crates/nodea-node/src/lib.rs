@@ -9,6 +9,7 @@ pub mod generations;
 pub mod model_manager;
 pub mod node;
 pub mod p2p;
+pub mod pool_links;
 pub mod protocol;
 pub mod reconnect;
 pub mod reload;
