@@ -599,10 +599,15 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+        # Notes start at the last published release, not the previous tag: a
+        # run whose build failed leaves a tag with no release, and starting
+        # there would drop everything it contained from the changelog.
         run: |
+          PREVIOUS=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || true)
           gh release create "v$VERSION" bundles/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --latest \
             --title "Nodea $VERSION" \
-            --generate-notes
+            --generate-notes \
+            ${PREVIOUS:+--notes-start-tag "$PREVIOUS"}
