@@ -6,9 +6,6 @@ authors = ["GAYOSO LLC"]
 license = "Apache-2.0"
 repository = "https://github.com/ai4all-io/nodea-client"
 edition = "2021"
-# src/bin/nodea-node.rs is a second binary, the headless node; `cargo run` and
-# the Tauri CLI still mean the app.
-default-run = "ai4all-tauri"
 
 [lib]
 name = "ai4all_tauri"
@@ -33,6 +30,7 @@ dotenv = "0.15"
 [dependencies]
 nodea-proto = { path = "crates/nodea-proto" }
 nodea-inference = { path = "crates/nodea-inference" }
+nodea-node = { path = "crates/nodea-node" }
 nodea-usage = { path = "crates/nodea-usage" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-deep-link = "2"
@@ -47,9 +45,7 @@ tauri-plugin-updater = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
-# `net` is for TcpListenerStream, used by the gRPC round-trip tests to serve
-# a mock backend on an ephemeral port.
-tokio-stream = { version = "0.1", features = ["sync", "net"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 tonic = { version = "0.11", features = ["tls", "tls-webpki-roots"] }
 prost = "0.12"
 uuid = { version = "1.6", features = ["v4", "serde"] }
@@ -78,7 +74,7 @@ tokio-test = "0.4"
 default = []
 custom-protocol = ["tauri/custom-protocol"]
 # llama.cpp's Vulkan backend: NVIDIA, AMD and Intel GPUs on Windows and Linux.
-vulkan = ["nodea-inference/vulkan"]
+vulkan = ["nodea-inference/vulkan", "nodea-node/vulkan"]
 
 # Our fork of llama-cpp-4 / llama-cpp-sys-4 (nodea-sh/llama-cpp-rs, branched
 # from the v0.12.0 tag). Its vendored llama.cpp submodule is repointed to

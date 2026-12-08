@@ -440,7 +440,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   # The real two-node end-to-end pooled request (task 028, Q14/ADR-011): two
-  # headless `nodea-node` processes (src-tauri/src/bin) join a real
+  # headless `nodea-node` processes (crates/nodea-node) join a real
   # nodea backend's pool of the smoke model, and one /v1/chat/completions
   # through them must match the whole model token for token. The test lives in
   # nodea (backend/tests/integration/test_pool_e2e_real_node.py).
@@ -457,11 +457,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'pipeline')
     runs-on: ubuntu-22.04
     steps:
-      - name: Install Tauri system dependencies
+      # Only nodea-node and nodea-infer are built, neither of which links Tauri,
+      # so llama.cpp's toolchain is all this job needs: no GTK or WebKit.
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev \
-            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev
+          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev
 
       - uses: actions/checkout@v4
         with:

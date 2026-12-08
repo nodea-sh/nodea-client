@@ -1,4 +1,4 @@
-use ai4all_tauri::status::{ConnectionStatus, ModelStatus, StatusSnapshot};
+use nodea_node::status::{ConnectionStatus, ModelStatus, StatusSnapshot};
 
 #[cfg(test)]
 mod tests {

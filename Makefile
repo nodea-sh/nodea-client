@@ -50,13 +50,13 @@ infer: ## Run one request through the engine: make infer MODEL=tools REQ=crates/
 
 test-unit: ## Run only Rust unit tests
 	@echo "🧪 Running unit tests..."
-	cd src-tauri && cargo test --lib
+	cd src-tauri && cargo test -p ai4all-tauri -p nodea-node --lib
 	@echo "✅ Unit tests passed"
 
 test-integration: ## Run only integration tests
 	@echo "🧪 Running integration tests..."
-	cd src-tauri && cargo test --test integration_test
-	cd src-tauri && cargo test --test model_manager_tests
+	cd src-tauri && cargo test -p nodea-node --test integration_test
+	cd src-tauri && cargo test -p nodea-node --test model_manager_tests
 	@echo "✅ Integration tests passed"
 
 test-with-model: ## Run tests with real GGUF model (set GGUF_MODEL_PATH env var)
@@ -66,12 +66,12 @@ test-with-model: ## Run tests with real GGUF model (set GGUF_MODEL_PATH env var)
 		echo "Usage: GGUF_MODEL_PATH=/path/to/model.gguf make test-with-model"; \
 		exit 1; \
 	fi
-	cd src-tauri && GGUF_MODEL_PATH=$(GGUF_MODEL_PATH) cargo test -- --ignored
+	cd src-tauri && GGUF_MODEL_PATH=$(GGUF_MODEL_PATH) cargo test -p nodea-node -- --ignored
 	@echo "✅ Model tests passed"
 
 test-verbose: ## Run tests with verbose output
 	@echo "🧪 Running tests with verbose output..."
-	cd src-tauri && cargo test --all-targets -- --nocapture
+	cd src-tauri && cargo test -p ai4all-tauri -p nodea-node --all-targets -- --nocapture
 	@echo "✅ Tests completed"
 
 test-all: test-rust ## Run all available tests
@@ -199,7 +199,7 @@ pre-commit: format check-rust test-unit ## Run pre-commit checks
 
 quick-test: ## Quick test (unit tests only, no integration)
 	@echo "⚡ Running quick tests..."
-	cd src-tauri && cargo test --lib
+	cd src-tauri && cargo test -p ai4all-tauri -p nodea-node --lib
 	@echo "✅ Quick tests passed"
 
 rebuild: clean-rust build-rust ## Clean and rebuild Rust backend

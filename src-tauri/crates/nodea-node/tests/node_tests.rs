@@ -5,13 +5,13 @@
 //! The happy path needs the pinned smoke model; without it the test prints
 //! SKIP and passes, unless NODEA_REQUIRE_TEST_MODELS=1.
 
-use ai4all_tauri::model_manager::DownloadProgress;
-use ai4all_tauri::node::{self, NodeCore, NodeEvents, PoolPart};
-use ai4all_tauri::proto::{
+use nodea_node::model_manager::DownloadProgress;
+use nodea_node::node::{self, NodeCore, NodeEvents, PoolPart};
+use nodea_node::proto::{
     stream_events_request, stream_events_response, ChatCompletionRequest, ChatMessage,
     GeneratedText, LoadModel, ModelLoadStatus, StreamEventsRequest, StreamEventsResponse,
 };
-use ai4all_tauri::status::ModelStatus;
+use nodea_node::status::ModelStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;

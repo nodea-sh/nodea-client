@@ -14,7 +14,7 @@
 // backend/tests/integration/test_connection_liveness.py against a real
 // stream. The reconnect decisions a missed heartbeat leads to are below.
 
-use ai4all_tauri::reconnect::{
+use nodea_node::reconnect::{
     attempt_after_failure, graceful_close_outcome, is_auth_error, is_device_limit_error,
     retry_delay_secs, ConnectError,
 };

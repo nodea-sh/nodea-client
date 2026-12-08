@@ -1,4 +1,4 @@
-use ai4all_tauri::model_manager::{DownloadProgress, ModelManager};
+use nodea_node::model_manager::{DownloadProgress, ModelManager};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
