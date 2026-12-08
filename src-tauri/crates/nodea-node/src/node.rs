@@ -43,6 +43,8 @@ pub struct NodeCore {
     /// the download outside the model_manager lock nothing else would stop two
     /// switches downloading the same file at once.
     pub model_switch: Arc<Mutex<()>>,
+    /// The P2P shared base on this node; disabled until set with `with_p2p`.
+    pub p2p: crate::p2p::P2pRuntime,
 }
 
 impl NodeCore {
@@ -53,7 +55,13 @@ impl NodeCore {
             stage_sessions: Arc::new(StageSessions::new()),
             model_cache_dir: Arc::new(cache_dir),
             model_switch: Arc::new(Mutex::new(())),
+            p2p: crate::p2p::P2pRuntime::disabled(),
         }
+    }
+
+    pub fn with_p2p(mut self, p2p: crate::p2p::P2pRuntime) -> Self {
+        self.p2p = p2p;
+        self
     }
 }
 
@@ -245,6 +253,7 @@ pub async fn handle_message<E: NodeEvents>(
         ServerAction::Stage { .. }
         | ServerAction::StageForward(_)
         | ServerAction::EndStage { .. } => {}
+        ServerAction::P2p(message) => core.p2p.handle(message).await,
         ServerAction::Malformed { request_id } => {
             // Log empty/malformed message but don't crash the connection
             let warning_msg = format!(

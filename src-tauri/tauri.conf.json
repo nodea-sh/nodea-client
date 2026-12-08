@@ -27,7 +27,9 @@
     },
     "windows": {
       "wix": {
-        "upgradeCode": "c00cab28-27d5-5e3e-8e36-e12baad322b3"
+        "upgradeCode": "c00cab28-27d5-5e3e-8e36-e12baad322b3",
+        "fragmentPaths": ["./windows/fragments/p2p-firewall.wxs"],
+        "componentRefs": ["NodeaP2PFirewall"]
       }
     }
   },

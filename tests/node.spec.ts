@@ -242,3 +242,16 @@ test.describe('Node throughput chart (demo mode)', () => {
     await expect(tooltip.filter({ visible: true })).toContainText(/[\d,.]+ tok\/min/)
   })
 })
+
+test.describe('Direct links hint (demo mode)', () => {
+  test('shows how to allow local network access when macOS blocks it', async ({ page }) => {
+    await page.goto('/node?demo=true&phase=serving&p2p=os_denied')
+    await expect(page.getByTestId('local-network-notice')).toContainText('Privacy & Security › Local Network')
+  })
+
+  test('stays hidden while links work', async ({ page }) => {
+    await page.goto('/node?demo=true&phase=serving&p2p=on')
+    await expect(page.locator('h1')).toBeVisible()
+    await expect(page.getByTestId('local-network-notice')).toHaveCount(0)
+  })
+})

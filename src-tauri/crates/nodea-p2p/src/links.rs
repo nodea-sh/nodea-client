@@ -1,0 +1,1533 @@
+//! `PeerLinks` (§5.4): one QUIC endpoint per device, a connection cache keyed
+//! by peer device id, the duplicate rule, stream headers and accepts, allow
+//! entries, the purposes registry and the limits of §5.5.
+
+use crate::allow::{AllowEntry, AllowTable};
+use crate::codes;
+use crate::frame::{self, FrameError, HEADER_MAX};
+use crate::keystore::{hex, DeviceKey};
+use crate::netinfo::{self, Medium};
+use crate::proof;
+use crate::seal::{hour_now, DiscoveryKey};
+use crate::tls;
+use nodea_proto::{StreamAccept, StreamHeader};
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch};
+
+pub type DeviceId = String;
+pub type BoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// The base's own purpose: authorised by the org proof, not by entries (§6.5).
+pub const PROBE: &str = "probe/1";
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub device_id: DeviceId,
+    /// UDP address to bind; port 0 lets the OS choose (BQ1: a fixed port).
+    pub bind: SocketAddr,
+    pub max_connections: usize,
+    pub max_streams_per_connection: u32,
+    pub handshakes_per_second: u32,
+    /// Total receive memory reserved by accepted streams (§5.5).
+    pub receive_memory_cap: usize,
+    pub stream_receive_window: u64,
+    pub connection_receive_window: u64,
+    /// How long an opener waits for StreamAccept, and an acceptor for the header.
+    pub accept_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub keep_alive: Duration,
+    pub dial_timeout: Duration,
+    /// Delay between parallel dial attempts (§5.4).
+    pub dial_stagger: Duration,
+}
+
+impl Config {
+    pub fn new(device_id: impl Into<String>) -> Self {
+        Self {
+            device_id: device_id.into(),
+            bind: (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+            max_connections: 16,
+            max_streams_per_connection: 64,
+            handshakes_per_second: 10,
+            receive_memory_cap: 256 * 1024 * 1024,
+            stream_receive_window: 32 * 1024 * 1024,
+            connection_receive_window: 64 * 1024 * 1024,
+            accept_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(30),
+            keep_alive: Duration::from_secs(10),
+            dial_timeout: Duration::from_secs(10),
+            dial_stagger: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Where a candidate address and its pin came from. Pins from mDNS are used
+/// only for `probe/1` (§6.6 rule 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CandidateSource {
+    /// `PeerCandidates`: the peer's live session (§6.2).
+    Backend,
+    /// A project message such as project 1's `PoolLinks`.
+    Project,
+    /// A sealed mDNS announcement (§6.4).
+    Mdns,
+}
+
+impl CandidateSource {
+    fn pins_purpose_streams(self) -> bool {
+        !matches!(self, CandidateSource::Mdns)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DownReason {
+    Unreachable,
+    PinMismatch,
+    NotAllowed,
+    Withdrawn,
+    Timeout,
+    OsDenied,
+    NoCandidates,
+}
+
+impl DownReason {
+    /// `PeerLink.down_reason` (§9).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DownReason::Unreachable => "unreachable",
+            DownReason::PinMismatch => "pin_mismatch",
+            DownReason::NotAllowed => "not_allowed",
+            DownReason::Withdrawn => "withdrawn",
+            DownReason::Timeout => "timeout",
+            DownReason::OsDenied => "os_denied",
+            DownReason::NoCandidates => "no_candidates",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkState {
+    Unknown,
+    Connecting,
+    Up { rtt: Duration, medium: Medium },
+    Down { reason: DownReason },
+}
+
+#[derive(Clone, Debug)]
+pub struct LinkEvent {
+    pub peer: DeviceId,
+    pub state: LinkState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkError {
+    NoCandidates,
+    Unreachable(String),
+    OsDenied,
+    PinMismatch,
+    /// The peer answered StreamAccept{ok=false} with this §5.2 code.
+    Refused {
+        code: u32,
+        message: String,
+    },
+    Withdrawn,
+    NoLocalKey,
+    TimedOut,
+    ShuttingDown,
+}
+
+impl LinkError {
+    pub fn down_reason(&self) -> DownReason {
+        match self {
+            LinkError::NoCandidates => DownReason::NoCandidates,
+            LinkError::Unreachable(_) | LinkError::NoLocalKey | LinkError::ShuttingDown => {
+                DownReason::Unreachable
+            }
+            LinkError::OsDenied => DownReason::OsDenied,
+            LinkError::PinMismatch => DownReason::PinMismatch,
+            LinkError::Refused { .. } => DownReason::NotAllowed,
+            LinkError::Withdrawn => DownReason::Withdrawn,
+            LinkError::TimedOut => DownReason::Timeout,
+        }
+    }
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LinkError::Refused { code, message } => {
+                write!(f, "refused: {} ({message})", codes::name(*code))
+            }
+            LinkError::Unreachable(why) => write!(f, "unreachable: {why}"),
+            other => write!(f, "{}", other.down_reason().as_str()),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PurposeLimits {
+    pub max_frame: usize,
+}
+
+impl Default for PurposeLimits {
+    fn default() -> Self {
+        Self {
+            max_frame: frame::DEFAULT_PURPOSE_MAX,
+        }
+    }
+}
+
+/// A purpose's handler for incoming streams (§5.6).
+pub trait StreamHandler: Send + Sync + 'static {
+    /// Accept or refuse before any purpose frame is read. `entry` is the
+    /// matching allow entry (None for `probe/1`, authorised by the org
+    /// proof); check `context_match` against live state here. Return the
+    /// §5.2 code to refuse with, usually `scope_refused`.
+    fn check(&self, entry: Option<&AllowEntry>, header: &StreamHeader) -> Result<(), u32>;
+
+    /// Serve an accepted stream. If the entry is withdrawn meanwhile, this
+    /// future is dropped and the stream reset with `withdrawn`.
+    fn serve<'a>(&'a self, stream: &'a mut PeerStream) -> BoxFuture<'a>;
+}
+
+/// An accepted incoming stream, after its StreamAccept{ok}.
+pub struct PeerStream {
+    pub peer_device_id: DeviceId,
+    pub peer_spki_sha256: [u8; 32],
+    pub purpose: String,
+    pub context: Vec<u8>,
+    pub entry: Option<AllowEntry>,
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub max_frame: usize,
+    pub connection_id: usize,
+    pub remote: SocketAddr,
+}
+
+impl PeerStream {
+    /// Read a purpose frame, resetting the stream with `frame_too_large`
+    /// above the limit (§5.2).
+    pub async fn read_frame(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
+        let result = frame::read_link_frame(&mut self.recv, self.max_frame).await;
+        if let Err(FrameError::TooLarge(_)) = result {
+            self.reset(codes::FRAME_TOO_LARGE);
+        }
+        result
+    }
+
+    pub async fn write_frame(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        frame::write_frame(&mut self.send, payload).await
+    }
+
+    /// End the stream early with a §5.2 or purpose code.
+    pub fn reset(&mut self, code: u32) {
+        let _ = self.send.reset(codes::varint(code));
+        let _ = self.recv.stop(codes::varint(code));
+    }
+}
+
+/// A stream this device opened. Holds the connection open while it lives.
+pub struct OpenedStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub connection_id: usize,
+    pub max_frame: usize,
+    _hold: StreamHold,
+}
+
+impl OpenedStream {
+    pub async fn read_frame(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
+        let result = frame::read_link_frame(&mut self.recv, self.max_frame).await;
+        if let Err(FrameError::TooLarge(_)) = result {
+            let _ = self.send.reset(codes::varint(codes::FRAME_TOO_LARGE));
+        }
+        result
+    }
+
+    pub async fn write_frame(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        frame::write_frame(&mut self.send, payload).await
+    }
+}
+
+struct StreamHold(Arc<Conn>);
+
+impl Drop for StreamHold {
+    fn drop(&mut self) {
+        self.0.outgoing.fetch_sub(1, Ordering::SeqCst);
+        self.0.touch();
+    }
+}
+
+/// Withdraws its entry when dropped (§5.3).
+pub struct AllowGuard {
+    inner: Weak<Inner>,
+    id: u64,
+}
+
+impl AllowGuard {
+    /// Withdraw now (same as dropping).
+    pub fn withdraw(self) {}
+}
+
+impl Drop for AllowGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.withdraw(self.id);
+        }
+    }
+}
+
+/// Keeps a connection to a peer open while it lives (§5.4).
+pub struct WarmGuard {
+    inner: Weak<Inner>,
+    peer: DeviceId,
+    id: u64,
+}
+
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.unwarm(&self.peer, self.id);
+        }
+    }
+}
+
+struct Conn {
+    conn: quinn::Connection,
+    id: usize,
+    peer_spki: [u8; 32],
+    dialed_by_us: bool,
+    device: Mutex<Option<DeviceId>>,
+    /// Accepted streams open on it.
+    incoming: AtomicUsize,
+    /// Streams we opened on it, still held.
+    outgoing: AtomicUsize,
+    last_activity: Mutex<Instant>,
+    retiring: AtomicBool,
+}
+
+impl Conn {
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    fn device(&self) -> Option<DeviceId> {
+        self.device.lock().unwrap().clone()
+    }
+
+    fn busy(&self) -> bool {
+        self.incoming.load(Ordering::SeqCst) + self.outgoing.load(Ordering::SeqCst) > 0
+    }
+}
+
+enum Auth {
+    Entries,
+    OrgProof,
+}
+
+struct Registered {
+    limits: PurposeLimits,
+    handler: Arc<dyn StreamHandler>,
+    auth: Auth,
+}
+
+struct Accepted {
+    entry_id: Option<u64>,
+    reset: watch::Sender<Option<u32>>,
+}
+
+/// Per source: addresses and the key to pin.
+type Candidates = HashMap<CandidateSource, (Vec<SocketAddr>, [u8; 32])>;
+
+/// What authorising a stream found: the handler, its limits, the entry.
+type Authorised = (
+    Arc<dyn StreamHandler>,
+    PurposeLimits,
+    Option<(u64, AllowEntry)>,
+);
+
+#[derive(Default)]
+struct State {
+    conns: HashMap<usize, Arc<Conn>>,
+    by_device: HashMap<DeviceId, usize>,
+    candidates: HashMap<DeviceId, Candidates>,
+    warm: HashMap<DeviceId, HashMap<u64, String>>,
+    links: HashMap<DeviceId, LinkState>,
+    allow: AllowTable,
+    accepted: HashMap<u64, Accepted>,
+    purposes: HashMap<String, Registered>,
+    dial_locks: HashMap<DeviceId, Arc<tokio::sync::Mutex<()>>>,
+    handshakes: HashMap<IpAddr, (Instant, u32)>,
+    org_key: Option<DiscoveryKey>,
+    suspended: bool,
+    shutting_down: bool,
+}
+
+struct Inner {
+    cfg: Config,
+    key: Arc<DeviceKey>,
+    endpoint: quinn::Endpoint,
+    transport: Arc<quinn::TransportConfig>,
+    state: Mutex<State>,
+    events: broadcast::Sender<LinkEvent>,
+    memory: AtomicUsize,
+    next_id: AtomicU64,
+}
+
+/// The node's links to other devices of its organization (§5.4).
+#[derive(Clone)]
+pub struct PeerLinks {
+    inner: Arc<Inner>,
+}
+
+impl PeerLinks {
+    /// Bind the endpoint and start accepting. Must run inside a tokio runtime.
+    pub fn start(cfg: Config, key: Arc<DeviceKey>) -> std::io::Result<Self> {
+        let transport = Arc::new(transport_config(&cfg));
+        let server_crypto = tls::server_config(&key)
+            .map_err(|e| std::io::Error::other(format!("TLS config: {e}")))?;
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+        server.transport_config(transport.clone());
+        let endpoint = quinn::Endpoint::server(server, cfg.bind)?;
+        let (events, _) = broadcast::channel(256);
+        let inner = Arc::new(Inner {
+            cfg,
+            key,
+            endpoint,
+            transport,
+            state: Mutex::new(State::default()),
+            events,
+            memory: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+        });
+        tokio::spawn(accept_loop(Arc::downgrade(&inner), inner.endpoint.clone()));
+        tokio::spawn(reaper(Arc::downgrade(&inner)));
+        Ok(Self { inner })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.inner.cfg.device_id
+    }
+
+    pub fn spki_sha256(&self) -> [u8; 32] {
+        self.inner.key.spki_sha256()
+    }
+
+    /// The bound UDP address; its port goes into `PeerAdvert`.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.endpoint.local_addr()
+    }
+
+    /// Open a stream to `peer` for `purpose`, dialing or reusing a
+    /// connection. Returns after the peer's StreamAccept{ok}.
+    pub async fn open_stream(
+        &self,
+        peer: &str,
+        purpose: &str,
+        context: Vec<u8>,
+    ) -> Result<OpenedStream, LinkError> {
+        let inner = &self.inner;
+        let probe = purpose == PROBE;
+        let conn = inner.connection(peer, probe).await?;
+        let org_proof = if probe {
+            let key = inner.state.lock().unwrap().org_key.clone();
+            let key = key.ok_or(LinkError::Withdrawn)?;
+            let exporter = proof::exporter(&conn.conn).ok_or(LinkError::Withdrawn)?;
+            proof::make(&key, hour_now(), &exporter, &inner.cfg.device_id)
+        } else {
+            Vec::new()
+        };
+        let max_frame = inner
+            .state
+            .lock()
+            .unwrap()
+            .purposes
+            .get(purpose)
+            .map(|r| r.limits.max_frame)
+            .unwrap_or(frame::DEFAULT_PURPOSE_MAX);
+        conn.outgoing.fetch_add(1, Ordering::SeqCst);
+        conn.touch();
+        let hold = StreamHold(conn.clone());
+        let (mut send, mut recv) = conn
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+        let header = StreamHeader {
+            purpose: purpose.to_string(),
+            context,
+            from_device_id: inner.cfg.device_id.clone(),
+            org_proof,
+            grant: Vec::new(),
+        };
+        frame::write_msg(&mut send, &header)
+            .await
+            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+        let accept: StreamAccept = match tokio::time::timeout(
+            inner.cfg.accept_timeout,
+            frame::read_msg(&mut recv, HEADER_MAX),
+        )
+        .await
+        {
+            Err(_) => {
+                let _ = send.reset(codes::varint(codes::TIMEOUT));
+                return Err(LinkError::TimedOut);
+            }
+            Ok(Err(e)) => {
+                return Err(match stream_reset_code(&e) {
+                    Some(codes::WITHDRAWN) => LinkError::Withdrawn,
+                    Some(code) => LinkError::Refused {
+                        code,
+                        message: String::new(),
+                    },
+                    None => LinkError::Unreachable(e.to_string()),
+                })
+            }
+            Ok(Ok(accept)) => accept,
+        };
+        if !accept.ok {
+            return Err(LinkError::Refused {
+                code: accept.error,
+                message: accept.message,
+            });
+        }
+        Ok(OpenedStream {
+            send,
+            recv,
+            connection_id: conn.id,
+            max_frame,
+            _hold: hold,
+        })
+    }
+
+    /// Register the handler for incoming streams of `purpose` (§5.6).
+    pub fn on_stream(&self, purpose: &str, limits: PurposeLimits, handler: impl StreamHandler) {
+        self.inner
+            .register(purpose, limits, Arc::new(handler), Auth::Entries);
+    }
+
+    /// Register `probe/1`'s handler: authorised by the org proof (§6.5).
+    pub(crate) fn on_probe(&self, limits: PurposeLimits, handler: impl StreamHandler) {
+        self.inner
+            .register(PROBE, limits, Arc::new(handler), Auth::OrgProof);
+    }
+
+    /// Allow `entry.peer` to open streams of `entry.purpose` (§5.3). Dropping
+    /// the guard withdraws the entry.
+    pub fn allow_peer(&self, entry: AllowEntry) -> AllowGuard {
+        let id = self.inner.state.lock().unwrap().allow.insert(entry);
+        AllowGuard {
+            inner: Arc::downgrade(&self.inner),
+            id,
+        }
+    }
+
+    /// Add addresses for `peer` with the key to pin (§5.4). Replaces what
+    /// `source` said before; an empty list forgets the source.
+    pub fn add_candidates(
+        &self,
+        peer: &str,
+        source: CandidateSource,
+        candidates: Vec<SocketAddr>,
+        spki_sha256: [u8; 32],
+    ) {
+        let mut st = self.inner.state.lock().unwrap();
+        let by_source = st.candidates.entry(peer.to_string()).or_default();
+        if candidates.is_empty() {
+            by_source.remove(&source);
+        } else {
+            by_source.insert(source, (candidates, spki_sha256));
+        }
+        if by_source.is_empty() {
+            st.candidates.remove(peer);
+        }
+    }
+
+    /// Forget every candidate from `source` except for the peers in `keep`.
+    pub fn retain_candidates(&self, source: CandidateSource, keep: &[DeviceId]) {
+        let mut st = self.inner.state.lock().unwrap();
+        for (peer, by_source) in st.candidates.iter_mut() {
+            if !keep.contains(peer) {
+                by_source.remove(&source);
+            }
+        }
+        st.candidates.retain(|_, s| !s.is_empty());
+    }
+
+    /// Peers with candidates, and whether any of them came from the backend.
+    pub fn candidate_peers(&self) -> Vec<(DeviceId, Vec<CandidateSource>)> {
+        let st = self.inner.state.lock().unwrap();
+        st.candidates
+            .iter()
+            .map(|(p, s)| (p.clone(), s.keys().copied().collect()))
+            .collect()
+    }
+
+    /// Keep a connection to `peer` open, dialing if needed, until the guard
+    /// is dropped. `holder` names the user, e.g. "pool:<pool_id>".
+    pub fn keep_warm(&self, peer: &str, holder: &str) -> WarmGuard {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .warm
+            .entry(peer.to_string())
+            .or_default()
+            .insert(id, holder.to_string());
+        tokio::spawn(warm_loop(Arc::downgrade(&self.inner), peer.to_string(), id));
+        WarmGuard {
+            inner: Arc::downgrade(&self.inner),
+            peer: peer.to_string(),
+            id,
+        }
+    }
+
+    pub fn link_state(&self, peer: &str) -> LinkState {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .links
+            .get(peer)
+            .cloned()
+            .unwrap_or(LinkState::Unknown)
+    }
+
+    /// Some peer is unreachable because the OS refused local-network access
+    /// (macOS Local Network privacy), so the user can be told how to allow it.
+    pub fn os_denied(&self) -> bool {
+        self.inner.state.lock().unwrap().links.values().any(|s| {
+            matches!(
+                s,
+                LinkState::Down {
+                    reason: DownReason::OsDenied
+                }
+            )
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<LinkEvent> {
+        self.inner.events.subscribe()
+    }
+
+    /// The org discovery key for probe proofs; None turns probes off.
+    pub fn set_discovery_key(&self, key: Option<DiscoveryKey>) {
+        self.inner.state.lock().unwrap().org_key = key;
+    }
+
+    pub fn discovery_key(&self) -> Option<DiscoveryKey> {
+        self.inner.state.lock().unwrap().org_key.clone()
+    }
+
+    /// The node's backend session has been down too long (§5.1), or P2P was
+    /// turned off: drop every allow entry, close every connection and serve
+    /// nothing until `resume`.
+    pub fn suspend(&self) {
+        let ids = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.suspended = true;
+            st.allow.ids()
+        };
+        for id in ids {
+            self.inner.withdraw(id);
+        }
+        self.inner.close_all(codes::WITHDRAWN);
+    }
+
+    pub fn resume(&self) {
+        self.inner.state.lock().unwrap().suspended = false;
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.inner.state.lock().unwrap().suspended
+    }
+
+    /// Close every connection with `shutting_down` and stop the endpoint.
+    pub async fn shutdown(&self) {
+        self.inner.state.lock().unwrap().shutting_down = true;
+        self.inner.close_all(codes::SHUTTING_DOWN);
+        self.inner
+            .endpoint
+            .close(codes::varint(codes::SHUTTING_DOWN), b"");
+        self.inner.endpoint.wait_idle().await;
+    }
+
+    /// Close the connection to `peer` unless a purpose holds it (§7.1: probe
+    /// connections are closed after measuring).
+    pub fn release_if_unheld(&self, peer: &str) {
+        let conn = {
+            let st = self.inner.state.lock().unwrap();
+            if st.allow.any_for_peer(peer) || st.warm.get(peer).is_some_and(|w| !w.is_empty()) {
+                return;
+            }
+            st.by_device
+                .get(peer)
+                .and_then(|id| st.conns.get(id))
+                .cloned()
+        };
+        if let Some(conn) = conn {
+            if !conn.busy() {
+                conn.conn.close(codes::varint(codes::NONE), b"");
+            }
+        }
+    }
+
+    /// Live connection facts for `peer`, if connected: its key, RTT and medium.
+    pub fn connection_info(&self, peer: &str) -> Option<([u8; 32], Duration, Medium)> {
+        let conn = {
+            let st = self.inner.state.lock().unwrap();
+            st.by_device
+                .get(peer)
+                .and_then(|id| st.conns.get(id))
+                .cloned()
+        }?;
+        let medium =
+            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        Some((conn.peer_spki, conn.conn.rtt(), medium))
+    }
+
+    /// Peers with a live connection.
+    pub fn connected_peers(&self) -> Vec<DeviceId> {
+        let st = self.inner.state.lock().unwrap();
+        st.by_device.keys().cloned().collect()
+    }
+
+    pub fn connections(&self) -> usize {
+        self.inner.state.lock().unwrap().conns.len()
+    }
+
+    pub fn allow_entries(&self) -> usize {
+        self.inner.state.lock().unwrap().allow.len()
+    }
+
+    /// Receive memory reserved by accepted streams now.
+    pub fn reserved_memory(&self) -> usize {
+        self.inner.memory.load(Ordering::SeqCst)
+    }
+
+    /// The connection id `open_stream` to `peer` would reuse, if any.
+    pub fn connection_id(&self, peer: &str) -> Option<usize> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .by_device
+            .get(peer)
+            .copied()
+    }
+}
+
+fn transport_config(cfg: &Config) -> quinn::TransportConfig {
+    let mut t = quinn::TransportConfig::default();
+    t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(cfg.max_streams_per_connection))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(0))
+        .stream_receive_window(
+            quinn::VarInt::from_u64(cfg.stream_receive_window).expect("window fits a varint"),
+        )
+        .receive_window(
+            quinn::VarInt::from_u64(cfg.connection_receive_window).expect("window fits a varint"),
+        )
+        .send_window(cfg.connection_receive_window)
+        .max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(cfg.idle_timeout).expect("idle timeout fits"),
+        ))
+        .keep_alive_interval(Some(cfg.keep_alive));
+    t
+}
+
+/// The reset code in a frame error, if the peer reset the stream.
+fn stream_reset_code(e: &FrameError) -> Option<u32> {
+    let FrameError::Io(io) = e else { return None };
+    let read = io.get_ref()?.downcast_ref::<quinn::ReadError>()?;
+    match read {
+        quinn::ReadError::Reset(code) => u32::try_from(code.into_inner()).ok(),
+        _ => None,
+    }
+}
+
+impl Inner {
+    fn emit(&self, st: &mut State, peer: &str, state: LinkState) {
+        if st.links.get(peer) == Some(&state) {
+            return;
+        }
+        st.links.insert(peer.to_string(), state.clone());
+        let _ = self.events.send(LinkEvent {
+            peer: peer.to_string(),
+            state,
+        });
+    }
+
+    fn register(
+        &self,
+        purpose: &str,
+        limits: PurposeLimits,
+        handler: Arc<dyn StreamHandler>,
+        auth: Auth,
+    ) {
+        self.state.lock().unwrap().purposes.insert(
+            purpose.to_string(),
+            Registered {
+                limits,
+                handler,
+                auth,
+            },
+        );
+    }
+
+    fn withdraw(&self, id: u64) {
+        let (conn, resets) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(entry) = st.allow.remove(id) else {
+                return;
+            };
+            let resets: Vec<watch::Sender<Option<u32>>> = st
+                .accepted
+                .values()
+                .filter(|a| a.entry_id == Some(id))
+                .map(|a| a.reset.clone())
+                .collect();
+            let peer = entry.peer_device_id;
+            let held =
+                st.allow.any_for_peer(&peer) || st.warm.get(&peer).is_some_and(|w| !w.is_empty());
+            let conn = if held {
+                None
+            } else {
+                st.by_device
+                    .get(&peer)
+                    .and_then(|c| st.conns.get(c))
+                    .cloned()
+            };
+            (conn, resets)
+        };
+        for reset in resets {
+            let _ = reset.send(Some(codes::WITHDRAWN));
+        }
+        // The last entry for this peer: close the connection unless we hold
+        // it ourselves with an open stream (§5.3).
+        if let Some(conn) = conn {
+            if conn.outgoing.load(Ordering::SeqCst) == 0 {
+                tokio::spawn(async move {
+                    // Let the resets go out first.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    conn.conn
+                        .close(codes::varint(codes::WITHDRAWN), b"withdrawn");
+                });
+            }
+        }
+    }
+
+    fn unwarm(&self, peer: &str, id: u64) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(w) = st.warm.get_mut(peer) {
+            w.remove(&id);
+            if w.is_empty() {
+                st.warm.remove(peer);
+            }
+        }
+    }
+
+    fn close_all(&self, code: u32) {
+        let conns: Vec<Arc<Conn>> = self.state.lock().unwrap().conns.values().cloned().collect();
+        for c in conns {
+            c.conn
+                .close(codes::varint(code), codes::name(code).as_bytes());
+        }
+    }
+
+    /// Pin and addresses for a dial to `peer`. Purpose streams take pins only
+    /// from the backend or a project; probes take any, preferring those.
+    fn dial_target(&self, peer: &str, probe: bool) -> Option<(Vec<SocketAddr>, [u8; 32])> {
+        let st = self.state.lock().unwrap();
+        let by_source = st.candidates.get(peer)?;
+        let order = [
+            CandidateSource::Backend,
+            CandidateSource::Project,
+            CandidateSource::Mdns,
+        ];
+        let pin_source = order
+            .into_iter()
+            .find(|s| by_source.contains_key(s) && (probe || s.pins_purpose_streams()))?;
+        let pin = by_source[&pin_source].1;
+        // Addresses from every source that agrees on the pin.
+        let mut addrs = Vec::new();
+        for (source, (a, p)) in by_source {
+            if *p == pin && (probe || source.pins_purpose_streams()) {
+                addrs.extend(a.iter().copied());
+            }
+        }
+        Some((addrs, pin))
+    }
+
+    fn usable(&self, peer: &str, pin: &[u8; 32]) -> Option<Arc<Conn>> {
+        let st = self.state.lock().unwrap();
+        let conn = st.by_device.get(peer).and_then(|id| st.conns.get(id))?;
+        (conn.peer_spki == *pin
+            && !conn.retiring.load(Ordering::SeqCst)
+            && conn.conn.close_reason().is_none())
+        .then(|| conn.clone())
+    }
+
+    async fn connection(self: &Arc<Self>, peer: &str, probe: bool) -> Result<Arc<Conn>, LinkError> {
+        {
+            let st = self.state.lock().unwrap();
+            if st.shutting_down {
+                return Err(LinkError::ShuttingDown);
+            }
+            if st.suspended {
+                return Err(LinkError::Withdrawn);
+            }
+        }
+        let Some((addrs, pin)) = self.dial_target(peer, probe) else {
+            // A peer may have dialed us (a probe from a device we did not
+            // hear): probes can use that connection as it is.
+            if probe {
+                let st = self.state.lock().unwrap();
+                if let Some(c) = st.by_device.get(peer).and_then(|id| st.conns.get(id)) {
+                    return Ok(c.clone());
+                }
+            }
+            let mut st = self.state.lock().unwrap();
+            self.emit(
+                &mut st,
+                peer,
+                LinkState::Down {
+                    reason: DownReason::NoCandidates,
+                },
+            );
+            return Err(LinkError::NoCandidates);
+        };
+        if let Some(c) = self.usable(peer, &pin) {
+            return Ok(c);
+        }
+        let lock = self
+            .state
+            .lock()
+            .unwrap()
+            .dial_locks
+            .entry(peer.to_string())
+            .or_default()
+            .clone();
+        let _dialing = lock.lock().await;
+        if let Some(c) = self.usable(peer, &pin) {
+            return Ok(c);
+        }
+        if addrs.is_empty() {
+            return Err(LinkError::NoCandidates);
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.conns.len() >= self.cfg.max_connections {
+                return Err(LinkError::Refused {
+                    code: codes::OVERLOADED,
+                    message: "local connection limit".into(),
+                });
+            }
+            self.emit(&mut st, peer, LinkState::Connecting);
+        }
+        match self.dial(peer, &addrs, pin).await {
+            Ok(conn) => Ok(conn),
+            Err(e) => {
+                let mut st = self.state.lock().unwrap();
+                self.emit(
+                    &mut st,
+                    peer,
+                    LinkState::Down {
+                        reason: e.down_reason(),
+                    },
+                );
+                Err(e)
+            }
+        }
+    }
+
+    async fn dial(
+        self: &Arc<Self>,
+        peer: &str,
+        addrs: &[SocketAddr],
+        pin: [u8; 32],
+    ) -> Result<Arc<Conn>, LinkError> {
+        let ordered = netinfo::order_candidates(addrs, &netinfo::local_interfaces());
+        let (client, mismatch) = tls::client_config(&self.key, pin)
+            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+        let mut client = quinn::ClientConfig::new(Arc::new(client));
+        client.transport_config(self.transport.clone());
+
+        let mut attempts = tokio::task::JoinSet::new();
+        for (i, addr) in ordered.iter().copied().enumerate() {
+            let endpoint = self.endpoint.clone();
+            let client = client.clone();
+            let delay = self.cfg.dial_stagger * i as u32;
+            attempts.spawn(async move {
+                tokio::time::sleep(delay).await;
+                let connecting = endpoint
+                    .connect_with(client, addr, tls::SERVER_NAME)
+                    .map_err(|e| (addr, e.to_string()))?;
+                connecting.await.map_err(|e| (addr, e.to_string()))
+            });
+        }
+        let deadline = tokio::time::sleep(self.cfg.dial_timeout);
+        tokio::pin!(deadline);
+        let mut last_error = String::from("no address answered");
+        let mut failed: Vec<SocketAddr> = Vec::new();
+        let conn = loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    attempts.abort_all();
+                    return Err(if mismatch.load(Ordering::SeqCst) { LinkError::PinMismatch } else { LinkError::Unreachable("dial timed out".into()) });
+                }
+                next = attempts.join_next() => match next {
+                    Some(Ok(Ok(conn))) => break conn,
+                    Some(Ok(Err((addr, e)))) => { failed.push(addr); last_error = e; }
+                    Some(Err(_)) => {}
+                    None => {
+                        if mismatch.load(Ordering::SeqCst) {
+                            return Err(LinkError::PinMismatch);
+                        }
+                        if !failed.is_empty() && failed.iter().all(|a| netinfo::local_network_denied(*a)) {
+                            return Err(LinkError::OsDenied);
+                        }
+                        return Err(LinkError::Unreachable(last_error));
+                    }
+                }
+            }
+        };
+        attempts.abort_all();
+        let conn = self.adopt(conn, true, pin)?;
+        self.install(&conn, peer);
+        let medium =
+            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        let mut st = self.state.lock().unwrap();
+        self.emit(
+            &mut st,
+            peer,
+            LinkState::Up {
+                rtt: conn.conn.rtt(),
+                medium,
+            },
+        );
+        Ok(conn)
+    }
+
+    /// Track a new connection and serve the streams the peer opens on it.
+    fn adopt(
+        self: &Arc<Self>,
+        conn: quinn::Connection,
+        dialed_by_us: bool,
+        pin: [u8; 32],
+    ) -> Result<Arc<Conn>, LinkError> {
+        let peer_spki = tls::peer_spki_sha256(&conn).ok_or(LinkError::PinMismatch)?;
+        if dialed_by_us && peer_spki != pin {
+            conn.close(codes::varint(codes::NOT_ALLOWED), b"");
+            return Err(LinkError::PinMismatch);
+        }
+        let c = Arc::new(Conn {
+            id: conn.stable_id(),
+            conn,
+            peer_spki,
+            dialed_by_us,
+            device: Mutex::new(None),
+            incoming: AtomicUsize::new(0),
+            outgoing: AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
+            retiring: AtomicBool::new(false),
+        });
+        self.state.lock().unwrap().conns.insert(c.id, c.clone());
+        tokio::spawn(serve_connection(Arc::downgrade(self), c.clone()));
+        Ok(c)
+    }
+
+    /// Make `conn` the connection for `peer`, applying the duplicate rule
+    /// (§5.1): when both devices dialed, the connection dialed by the lower
+    /// device id is kept and the other closes with `duplicate` once its
+    /// streams finish.
+    fn install(self: &Arc<Self>, conn: &Arc<Conn>, peer: &str) {
+        *conn.device.lock().unwrap() = Some(peer.to_string());
+        let retire = {
+            let mut st = self.state.lock().unwrap();
+            let existing = st
+                .by_device
+                .get(peer)
+                .and_then(|id| st.conns.get(id))
+                .filter(|c| {
+                    c.id != conn.id
+                        && !c.retiring.load(Ordering::SeqCst)
+                        && c.conn.close_reason().is_none()
+                })
+                .cloned();
+            match existing {
+                None => {
+                    st.by_device.insert(peer.to_string(), conn.id);
+                    None
+                }
+                Some(existing) if existing.peer_spki != conn.peer_spki => {
+                    // Two keys claim one device id: keep the one the backend
+                    // pinned, else the one already there. Not a duplicate.
+                    let backend_pin = st.candidates.get(peer).and_then(|s| {
+                        s.get(&CandidateSource::Backend)
+                            .or_else(|| s.get(&CandidateSource::Project))
+                            .map(|(_, p)| *p)
+                    });
+                    if backend_pin == Some(conn.peer_spki) {
+                        st.by_device.insert(peer.to_string(), conn.id);
+                    }
+                    None
+                }
+                Some(existing) => {
+                    let keep_ours = self.cfg.device_id.as_str() < peer;
+                    let winner_is_new = if conn.dialed_by_us == existing.dialed_by_us {
+                        true
+                    } else {
+                        conn.dialed_by_us == keep_ours
+                    };
+                    let (winner, loser) = if winner_is_new {
+                        (conn.clone(), existing)
+                    } else {
+                        (existing, conn.clone())
+                    };
+                    st.by_device.insert(peer.to_string(), winner.id);
+                    Some(loser)
+                }
+            }
+        };
+        if let Some(loser) = retire {
+            loser.retiring.store(true, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let until = Instant::now() + Duration::from_secs(30);
+                while loser.busy() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                loser
+                    .conn
+                    .close(codes::varint(codes::DUPLICATE), b"duplicate");
+            });
+        }
+    }
+
+    fn allow_handshake(&self, ip: IpAddr) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.shutting_down || st.conns.len() >= self.cfg.max_connections {
+            return false;
+        }
+        let now = Instant::now();
+        st.handshakes
+            .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(1));
+        let (_, count) = st.handshakes.entry(ip).or_insert((now, 0));
+        *count += 1;
+        *count <= self.cfg.handshakes_per_second
+    }
+
+    /// Authorise an incoming stream (§5.3, §6.5). Returns the handler, its
+    /// limits and the matched entry, or the code to refuse with.
+    fn authorise(
+        &self,
+        conn: &Conn,
+        header: &StreamHeader,
+    ) -> Result<Authorised, (u32, &'static str)> {
+        let st = self.state.lock().unwrap();
+        if st.shutting_down {
+            return Err((codes::SHUTTING_DOWN, "shutting down"));
+        }
+        if st.suspended {
+            return Err((codes::NOT_ALLOWED, "not serving"));
+        }
+        let Some(registered) = st.purposes.get(&header.purpose) else {
+            return Err((codes::UNKNOWN_PURPOSE, "unknown purpose"));
+        };
+        if let Some(bound) = conn.device() {
+            if bound != header.from_device_id {
+                return Err((
+                    codes::NOT_ALLOWED,
+                    "device id differs from the connection's",
+                ));
+            }
+        }
+        match registered.auth {
+            Auth::Entries => {
+                let candidates =
+                    st.allow
+                        .matching(&conn.peer_spki, &header.from_device_id, &header.purpose);
+                if candidates.is_empty() {
+                    return Err((codes::NOT_ALLOWED, "no allow entry"));
+                }
+                let mut refusal = codes::SCOPE_REFUSED;
+                for (id, entry) in candidates {
+                    match registered.handler.check(Some(&entry), header) {
+                        Ok(()) => {
+                            return Ok((
+                                registered.handler.clone(),
+                                registered.limits,
+                                Some((id, entry)),
+                            ))
+                        }
+                        Err(code) => refusal = code,
+                    }
+                }
+                Err((refusal, "refused by the purpose"))
+            }
+            Auth::OrgProof => {
+                let Some(key) = st.org_key.as_ref() else {
+                    return Err((codes::NOT_ALLOWED, "no discovery key"));
+                };
+                let Some(exporter) = proof::exporter(&conn.conn) else {
+                    return Err((codes::NOT_ALLOWED, "no exporter"));
+                };
+                if !proof::check(
+                    key,
+                    hour_now(),
+                    &exporter,
+                    &header.from_device_id,
+                    &header.org_proof,
+                ) {
+                    return Err((codes::NOT_ALLOWED, "bad org proof"));
+                }
+                registered
+                    .handler
+                    .check(None, header)
+                    .map(|()| (registered.handler.clone(), registered.limits, None))
+                    .map_err(|code| (code, "refused by the purpose"))
+            }
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> Option<Reservation<'_>> {
+        let mut current = self.memory.load(Ordering::SeqCst);
+        loop {
+            if current + bytes > self.cfg.receive_memory_cap {
+                return None;
+            }
+            match self.memory.compare_exchange(
+                current,
+                current + bytes,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Some(Reservation {
+                        memory: &self.memory,
+                        bytes,
+                    })
+                }
+                Err(now) => current = now,
+            }
+        }
+    }
+}
+
+struct Reservation<'a> {
+    memory: &'a AtomicUsize,
+    bytes: usize,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.memory.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+async fn accept_loop(inner: Weak<Inner>, endpoint: quinn::Endpoint) {
+    while let Some(incoming) = endpoint.accept().await {
+        let Some(inner) = inner.upgrade() else { return };
+        if !inner.allow_handshake(incoming.remote_address().ip()) {
+            incoming.refuse();
+            continue;
+        }
+        tokio::spawn(async move {
+            let Ok(connecting) = incoming.accept() else {
+                return;
+            };
+            let Ok(conn) = connecting.await else { return };
+            let _ = inner.adopt(conn, false, [0; 32]);
+        });
+    }
+}
+
+async fn serve_connection(inner: Weak<Inner>, conn: Arc<Conn>) {
+    loop {
+        let streams = conn.conn.accept_bi().await;
+        let Some(strong) = inner.upgrade() else {
+            return;
+        };
+        match streams {
+            Ok((send, recv)) => {
+                conn.touch();
+                tokio::spawn(serve_stream(strong, conn.clone(), send, recv));
+            }
+            Err(e) => {
+                let mut st = strong.state.lock().unwrap();
+                st.conns.remove(&conn.id);
+                let Some(peer) = conn.device() else { return };
+                if st.by_device.get(&peer) != Some(&conn.id) {
+                    return;
+                }
+                st.by_device.remove(&peer);
+                let next = match &e {
+                    quinn::ConnectionError::ApplicationClosed(c)
+                        if c.error_code == codes::varint(codes::WITHDRAWN) =>
+                    {
+                        LinkState::Down {
+                            reason: DownReason::Withdrawn,
+                        }
+                    }
+                    quinn::ConnectionError::ApplicationClosed(c)
+                        if c.error_code == codes::varint(codes::NOT_ALLOWED) =>
+                    {
+                        LinkState::Down {
+                            reason: DownReason::NotAllowed,
+                        }
+                    }
+                    quinn::ConnectionError::ApplicationClosed(_)
+                    | quinn::ConnectionError::LocallyClosed => LinkState::Unknown,
+                    quinn::ConnectionError::TimedOut => LinkState::Down {
+                        reason: DownReason::Timeout,
+                    },
+                    _ => LinkState::Down {
+                        reason: DownReason::Unreachable,
+                    },
+                };
+                strong.emit(&mut st, &peer, next);
+                return;
+            }
+        }
+    }
+}
+
+async fn serve_stream(
+    inner: Arc<Inner>,
+    conn: Arc<Conn>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) {
+    let header: StreamHeader = match tokio::time::timeout(
+        inner.cfg.accept_timeout,
+        frame::read_msg(&mut recv, HEADER_MAX),
+    )
+    .await
+    {
+        Err(_) => {
+            let _ = send.reset(codes::varint(codes::TIMEOUT));
+            let _ = recv.stop(codes::varint(codes::TIMEOUT));
+            return;
+        }
+        Ok(Err(e)) => {
+            let _ = send.reset(codes::varint(e.code()));
+            let _ = recv.stop(codes::varint(e.code()));
+            return;
+        }
+        Ok(Ok(h)) => h,
+    };
+    let refuse = |mut send: quinn::SendStream,
+                  mut recv: quinn::RecvStream,
+                  code: u32,
+                  why: &'static str| async move {
+        let accept = StreamAccept {
+            ok: false,
+            error: code,
+            message: why.to_string(),
+        };
+        let _ = frame::write_msg(&mut send, &accept).await;
+        let _ = send.finish();
+        let _ = recv.stop(codes::varint(code));
+    };
+    let (handler, limits, entry) = match inner.authorise(&conn, &header) {
+        Ok(found) => found,
+        Err((code, why)) => {
+            eprintln!(
+                "[p2p] refused {} stream from {} (key {}): {}",
+                header.purpose,
+                header.from_device_id,
+                &hex(&conn.peer_spki)[..16],
+                codes::name(code)
+            );
+            refuse(send, recv, code, why).await;
+            return;
+        }
+    };
+    let reservation_bytes = limits
+        .max_frame
+        .min(inner.cfg.stream_receive_window as usize);
+    let Some(_reservation) = inner.reserve(reservation_bytes) else {
+        refuse(send, recv, codes::OVERLOADED, "receive memory cap").await;
+        return;
+    };
+    if conn.device().is_none() {
+        inner.install(&conn, &header.from_device_id);
+        let medium =
+            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        let mut st = inner.state.lock().unwrap();
+        if st.by_device.get(&header.from_device_id) == Some(&conn.id) {
+            inner.emit(
+                &mut st,
+                &header.from_device_id,
+                LinkState::Up {
+                    rtt: conn.conn.rtt(),
+                    medium,
+                },
+            );
+        }
+    }
+    let accept = StreamAccept {
+        ok: true,
+        error: codes::NONE,
+        message: String::new(),
+    };
+    if frame::write_msg(&mut send, &accept).await.is_err() {
+        return;
+    }
+    let stream_id = inner.next_id.fetch_add(1, Ordering::SeqCst);
+    let (reset_tx, mut reset_rx) = watch::channel(None);
+    inner.state.lock().unwrap().accepted.insert(
+        stream_id,
+        Accepted {
+            entry_id: entry.as_ref().map(|(id, _)| *id),
+            reset: reset_tx,
+        },
+    );
+    conn.incoming.fetch_add(1, Ordering::SeqCst);
+    let mut stream = PeerStream {
+        peer_device_id: header.from_device_id.clone(),
+        peer_spki_sha256: conn.peer_spki,
+        purpose: header.purpose.clone(),
+        context: header.context.clone(),
+        entry: entry.map(|(_, e)| e),
+        send,
+        recv,
+        max_frame: limits.max_frame,
+        connection_id: conn.id,
+        remote: conn.conn.remote_address(),
+    };
+    let reset = {
+        let serve = handler.serve(&mut stream);
+        tokio::select! {
+            _ = serve => None,
+            r = reset_rx.wait_for(|r| r.is_some()) => r.ok().and_then(|v| *v),
+        }
+    };
+    match reset {
+        Some(code) => stream.reset(code),
+        None => {
+            let _ = stream.send.finish();
+        }
+    }
+    inner.state.lock().unwrap().accepted.remove(&stream_id);
+    conn.incoming.fetch_sub(1, Ordering::SeqCst);
+    conn.touch();
+}
+
+/// Close connections nothing holds once they have been idle (§5.1, §7.1).
+async fn reaper(inner: Weak<Inner>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let Some(inner) = inner.upgrade() else { return };
+        let idle: Vec<Arc<Conn>> = {
+            let st = inner.state.lock().unwrap();
+            st.conns
+                .values()
+                .filter(|c| {
+                    let held = c.device().is_some_and(|d| {
+                        st.allow.any_for_peer(&d) || st.warm.get(&d).is_some_and(|w| !w.is_empty())
+                    });
+                    !held
+                        && !c.busy()
+                        && c.last_activity.lock().unwrap().elapsed() >= inner.cfg.idle_timeout
+                })
+                .cloned()
+                .collect()
+        };
+        for c in idle {
+            c.conn.close(codes::varint(codes::NONE), b"idle");
+        }
+    }
+}
+
+/// Dial and redial `peer` while the warm guard `id` lives.
+async fn warm_loop(inner: Weak<Inner>, peer: DeviceId, id: u64) {
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        let Some(strong) = inner.upgrade() else {
+            return;
+        };
+        let held = strong
+            .state
+            .lock()
+            .unwrap()
+            .warm
+            .get(&peer)
+            .is_some_and(|w| w.contains_key(&id));
+        if !held {
+            return;
+        }
+        match strong.connection(&peer, false).await {
+            Ok(conn) => {
+                backoff = Duration::from_millis(500);
+                drop(strong);
+                // Wake on close, or every second to notice the guard dropped.
+                loop {
+                    tokio::select! {
+                        _ = conn.conn.closed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    let Some(strong) = inner.upgrade() else {
+                        return;
+                    };
+                    let held = strong
+                        .state
+                        .lock()
+                        .unwrap()
+                        .warm
+                        .get(&peer)
+                        .is_some_and(|w| w.contains_key(&id));
+                    if !held {
+                        return;
+                    }
+                }
+            }
+            Err(_) => {
+                drop(strong);
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn os_denied_follows_the_link_states() {
+        let links =
+            PeerLinks::start(Config::new("dev-a"), Arc::new(DeviceKey::ephemeral())).unwrap();
+        assert!(!links.os_denied());
+        let set = |peer: &str, state: LinkState| {
+            let mut st = links.inner.state.lock().unwrap();
+            links.inner.emit(&mut st, peer, state);
+        };
+        set(
+            "dev-b",
+            LinkState::Down {
+                reason: DownReason::Unreachable,
+            },
+        );
+        assert!(!links.os_denied());
+        set(
+            "dev-c",
+            LinkState::Down {
+                reason: DownReason::OsDenied,
+            },
+        );
+        assert!(links.os_denied());
+        set("dev-c", LinkState::Connecting);
+        assert!(!links.os_denied());
+        links.shutdown().await;
+    }
+}

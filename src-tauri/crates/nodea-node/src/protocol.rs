@@ -13,7 +13,8 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, LoadShard, PoolPlacement, PoolRole, StageForward, StreamEventsResponse,
+    stream_events_response, DiscoveryKey, LoadShard, P2pTestCommand, PeerCandidates, PoolPlacement,
+    PoolRole, ProbeRequest, StageForward, StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -51,6 +52,8 @@ pub enum ServerAction {
     Cancel { request_id: String },
     /// Free the loaded model and stay connected, unassigned.
     Unload,
+    /// A message for the P2P shared base (base §9), for `p2p::P2pRuntime`.
+    P2p(P2pMessage),
     /// A message with no `msg` set. Logged, never fatal: a node that dropped
     /// its connection over an unrecognised message would be trivially
     /// bricked by a backend deploy.
@@ -104,8 +107,30 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
                 end_stage.request_id
             },
         },
+        Some(stream_events_response::Msg::DiscoveryKey(key)) => {
+            ServerAction::P2p(P2pMessage::DiscoveryKey(key))
+        }
+        Some(stream_events_response::Msg::PeerCandidates(candidates)) => {
+            ServerAction::P2p(P2pMessage::PeerCandidates(candidates))
+        }
+        Some(stream_events_response::Msg::ProbeRequest(probe)) => {
+            ServerAction::P2p(P2pMessage::ProbeRequest(probe))
+        }
+        Some(stream_events_response::Msg::P2pTestCommand(command)) => {
+            ServerAction::P2p(P2pMessage::TestCommand(command))
+        }
         None => ServerAction::Malformed { request_id },
     }
+}
+
+/// The backend's P2P messages (base §9), plus the test-only command
+/// (Revision 3.1), which a node ignores unless started with `--p2p-test`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum P2pMessage {
+    DiscoveryKey(DiscoveryKey),
+    PeerCandidates(PeerCandidates),
+    ProbeRequest(ProbeRequest),
+    TestCommand(P2pTestCommand),
 }
 
 /// The pool role a placement gives this node; None for a whole-model request

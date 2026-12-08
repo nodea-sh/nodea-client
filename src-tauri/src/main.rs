@@ -255,6 +255,9 @@ struct AppState {
     // DeviceIdentity. None when its store could not be opened: the node then
     // reports no key and peers never pin it.
     device_key: Option<Arc<nodea_p2p::keystore::DeviceKey>>,
+    /// The P2P shared base. Default options only: the test switches of
+    /// `nodea-node --p2p-test` cannot be set in the app.
+    p2p: ai4all_tauri::p2p::P2pRuntime,
 }
 
 /// Login with email and password
@@ -450,6 +453,15 @@ async fn get_all_status(
         model,
         pool_placement,
     })
+}
+
+/// Direct device links (p2p shared base §11): whether they run, and whether
+/// the OS blocks them, for the Node page's local-network hint.
+#[tauri::command]
+async fn get_p2p_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<ai4all_tauri::p2p::P2pStatus, String> {
+    Ok(state.p2p.status().await)
 }
 
 /// Set (or clear) the pool part this device holds, and tell the Node page.
@@ -1302,6 +1314,12 @@ fn main() {
                 }
             };
 
+            let p2p = ai4all_tauri::p2p::P2pRuntime::new(
+                &device_id,
+                device_key.clone(),
+                ai4all_tauri::p2p::P2pOptions::default(),
+            );
+
             // Store in app state
             app.manage(AppState {
                 access_token: Arc::new(Mutex::new(None)),
@@ -1319,6 +1337,7 @@ fn main() {
                 pool_part: Arc::new(Mutex::new(None)),
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),
                 device_key,
+                p2p,
             });
 
             build_tray(app)?;
@@ -1389,6 +1408,7 @@ fn main() {
             reveal_model_cache,
             load_model_auto,
             get_all_status,
+            get_p2p_status,
             app_updater::get_update_state,
             app_updater::check_for_updates,
             app_updater::restart_to_update

@@ -769,6 +769,7 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
         &[
             "crates/nodea-p2p tests (keystore, link, probe)",
             "crates/nodea-node/tests/p2p_glue_tests.rs",
+            "crates/nodea-node/tests/p2p_runtime_tests.rs",
         ],
     ),
 ];

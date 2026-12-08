@@ -3,7 +3,9 @@
 //!
 //!   cargo run -p nodea-node -- \
 //!     --backend http://localhost:50051 --cache-dir /tmp/node-a [--data-dir /tmp/node-a-data] \
-//!     [--device-id node-a] [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N]
+//!     [--device-id node-a] [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N] \
+//!     [--quic-port N] [--mdns on|off] [--p2p-test [--p2p-test-announce-fake-key]
+//!      [--p2p-test-announce-as <device-id>]]
 //!
 //! Every message from the backend goes to `node::handle_message`, the same
 //! code the app runs: LoadModel (a whole model, downloaded into the cache dir)
@@ -33,13 +35,23 @@ use tonic::Request;
 
 const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [--data-dir <dir>]
                   [--device-id <id>] [--token <jwt>] [--memory-mb N]
+                  [--quic-port N] [--mdns on|off]
+                  [--p2p-test [--p2p-test-announce-fake-key] [--p2p-test-announce-as <id>]]
 
   --backend    the backend's gRPC endpoint, e.g. http://localhost:50051
   --cache-dir  where models and parts are downloaded or cut to (and found again)
   --data-dir   where the device id and device key are kept (default ~/.nodea)
   --device-id  this node's device id; defaults to the one in --data-dir
   --token      the access token; defaults to $NODEA_ACCESS_TOKEN
-  --memory-mb  total memory to report instead of the probed amount";
+  --memory-mb  total memory to report instead of the probed amount
+  --quic-port  UDP port for P2P links (default: chosen by the OS)
+  --mdns       announce and browse over mDNS when P2P is active (default on)
+
+Test only (the network e2e harness; never used by the desktop app):
+  --p2p-test   register the echo/1 test purpose and obey the backend's
+               P2PTestCommand, which it sends only with P2P_TEST_PURPOSES=1
+  --p2p-test-announce-fake-key   announce a key that is not this device's
+  --p2p-test-announce-as <id>    announce another device's id, with a fake key";
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -50,6 +62,7 @@ struct Args {
     data_dir: PathBuf,
     token: String,
     memory_mb: Option<u32>,
+    p2p: nodea_node::p2p::P2pOptions,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -57,6 +70,8 @@ fn parse_args() -> Result<Args, String> {
     let mut data_dir = None;
     let mut token = std::env::var("NODEA_ACCESS_TOKEN").ok();
     let mut memory_mb = None;
+    let mut p2p = nodea_node::p2p::P2pOptions::default();
+    let (mut fake_key, mut announce_as) = (false, None);
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
@@ -69,6 +84,19 @@ fn parse_args() -> Result<Args, String> {
             "--memory-mb" => {
                 memory_mb = Some(value()?.parse().map_err(|e| format!("--memory-mb: {e}"))?)
             }
+            "--quic-port" => {
+                p2p.quic_port = value()?.parse().map_err(|e| format!("--quic-port: {e}"))?
+            }
+            "--mdns" => {
+                p2p.mdns = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--mdns: expected on or off, got {other:?}")),
+                }
+            }
+            "--p2p-test" => p2p.test_mode = true,
+            "--p2p-test-announce-fake-key" => fake_key = true,
+            "--p2p-test-announce-as" => announce_as = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -84,6 +112,13 @@ fn parse_args() -> Result<Args, String> {
         Some(id) => id,
         None => data_dir::device_id(&data_dir).map_err(|e| format!("device id: {e}"))?,
     };
+    if (fake_key || announce_as.is_some()) && !p2p.test_mode {
+        return Err("--p2p-test-announce-* need --p2p-test".into());
+    }
+    if fake_key || announce_as.is_some() {
+        let fake = nodea_p2p::keystore::DeviceKey::ephemeral().spki_sha256();
+        p2p.announce_as = Some((announce_as.unwrap_or_else(|| device_id.clone()), fake));
+    }
     Ok(Args {
         backend: backend.ok_or("--backend is required")?,
         device_id,
@@ -91,6 +126,7 @@ fn parse_args() -> Result<Args, String> {
         data_dir,
         token: token.ok_or("--token or NODEA_ACCESS_TOKEN is required")?,
         memory_mb,
+        p2p,
     })
 }
 
@@ -148,8 +184,17 @@ async fn main() {
         nodea_p2p::keystore::hex(&device_key.spki_sha256()),
         device_key.key_storage()
     );
+    if args.p2p.test_mode {
+        println!("P2P TEST MODE: echo/1 registered; obeying P2PTestCommand");
+    }
+    let device_key = std::sync::Arc::new(device_key);
+    let p2p = nodea_node::p2p::P2pRuntime::new(
+        &args.device_id,
+        Some(device_key.clone()),
+        args.p2p.clone(),
+    );
     // Outlives every connection, so a reconnect finds the model still loaded.
-    let core = NodeCore::new(args.cache_dir.clone());
+    let core = NodeCore::new(args.cache_dir.clone()).with_p2p(p2p);
     let mut attempt = 0;
     loop {
         match run(&args, &core, &device_key).await {
@@ -276,6 +321,7 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
         Err(status) => return Ended::from_status("stream_events refused", status, false),
     };
     println!("connected to {} as {}", args.backend, args.device_id);
+    core.p2p.connected(tx.clone()).await;
 
     let heartbeat = {
         let (tx, device_id) = (tx.clone(), args.device_id.clone());
@@ -309,5 +355,6 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
         }
     };
     heartbeat.abort();
+    core.p2p.disconnected();
     ended
 }

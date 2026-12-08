@@ -492,6 +492,8 @@ pub async fn connect_and_stream_with_server(
 
     // Set connected status
     set_connection_status(&state, &app_handle, status::ConnectionStatus::Connected).await;
+    // P2P follows this session; without it for 60 s, links drop (base §5.1).
+    let _p2p_session = state.p2p.session(tx.clone()).await;
 
     // Fired when the heartbeat task gives up. The receive loop watches it, so
     // a dead heartbeat unwinds the connection into the retry loop instead of
@@ -782,6 +784,7 @@ async fn handle_server_message(
         stage_sessions: state.stage_sessions.clone(),
         model_cache_dir: state.model_cache_dir.clone(),
         model_switch: state.model_switch.clone(),
+        p2p: state.p2p.clone(),
     };
     let events = AppEvents {
         state: state.clone(),
