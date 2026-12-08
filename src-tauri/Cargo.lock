@@ -28,6 +28,7 @@ dependencies = [
  "hostname",
  "nodea-inference",
  "nodea-node",
+ "nodea-p2p",
  "nodea-proto",
  "nodea-usage",
  "open",
@@ -2586,7 +2587,9 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "nodea-inference",
+ "nodea-p2p",
  "nodea-proto",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -2594,6 +2597,17 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+]
+
+[[package]]
+name = "nodea-p2p"
+version = "0.1.0"
+dependencies = [
+ "nodea-proto",
+ "ring",
+ "security-framework 3.5.1",
+ "tempfile",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

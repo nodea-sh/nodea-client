@@ -1396,6 +1396,7 @@ Used by:
 - windows-strings 0.5.1 (https://github.com/microsoft/windows-rs)
 - windows-sys 0.48.0 (https://github.com/microsoft/windows-rs)
 - windows-sys 0.52.0 (https://github.com/microsoft/windows-rs)
+- windows-sys 0.59.0 (https://github.com/microsoft/windows-rs)
 - windows-sys 0.60.2 (https://github.com/microsoft/windows-rs)
 - windows-sys 0.61.2 (https://github.com/microsoft/windows-rs)
 - windows-targets 0.48.5 (https://github.com/microsoft/windows-rs)
@@ -10147,6 +10148,7 @@ Used by:
 - ai4all-tauri 0.1.0 (https://github.com/ai4all-io/nodea-client)
 - nodea-inference 0.1.0
 - nodea-node 0.1.0
+- nodea-p2p 0.1.0
 - nodea-proto 0.1.0
 - nodea-usage 0.1.0
 - anyhow 1.0.100 (https://github.com/dtolnay/anyhow)

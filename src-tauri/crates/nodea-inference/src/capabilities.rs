@@ -40,6 +40,12 @@ pub fn node_capabilities() -> Vec<String> {
         // StageForward/EndStage, and reports holdings (spec §11.3). The
         // backend never sends a LoadShard to a node without it.
         "layer_split_v1".to_string(),
+        // Has the P2P link of the shared base (nodea docs/p2p-shared-base.md):
+        // reports a device key after DeviceIdentity, and once the backend
+        // sends a DiscoveryKey, advertises a QUIC endpoint, announces itself
+        // over sealed mDNS, probes candidates and reports links. The backend
+        // sends nothing P2P to a node without it.
+        "p2p_link_v1".to_string(),
     ]
 }
 
@@ -67,6 +73,7 @@ mod tests {
             "scheduler_v1",
             "llama_cpp_engine",
             "layer_split_v1",
+            "p2p_link_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

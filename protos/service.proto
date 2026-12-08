@@ -218,6 +218,9 @@ message StreamEventsRequest {
     // 6, not 3: 3 and 4 are the top-level user_id/device_id below.
     ModelLoadStatus model_load_status = 6;
     StageResult stage_result = 7;
+    // P2P shared base (docs/p2p-shared-base.md §9). Field numbers across the
+    // base and its projects are allocated in that section's table.
+    DeviceKey device_key = 8;
   }
 
   string user_id = 3;
@@ -377,4 +380,20 @@ message LoadModel {
   // the node silently unroutable, so the backend states it rather than
   // letting each node guess.
   string model_key = 3;
+}
+
+
+// ---------------------------------------------------------------------------
+// P2P shared base (docs/p2p-shared-base.md). Sent only by nodes with the
+// `p2p_link_v1` capability; the backend sends nothing P2P to a node without
+// it, to an organization without `p2p_links_enabled`, or with the platform
+// switch P2P_LINKS_ENABLED off.
+// ---------------------------------------------------------------------------
+
+// Node -> backend, right after DeviceIdentity (§4.2). The backend records the
+// SHA-256 of `spki_der` on the session; peers pin that hash. No proof of
+// possession here: the TLS handshake on the link is the proof.
+message DeviceKey {
+  bytes  spki_der = 1;                 // P-256 SubjectPublicKeyInfo, DER
+  string key_storage = 2;              // keychain | dpapi_file | file
 }

@@ -2,8 +2,8 @@
 //! app's node does - no Tauri, no UI.
 //!
 //!   cargo run -p nodea-node -- \
-//!     --backend http://localhost:50051 --device-id node-a --cache-dir /tmp/node-a \
-//!     [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N]
+//!     --backend http://localhost:50051 --cache-dir /tmp/node-a [--data-dir /tmp/node-a-data] \
+//!     [--device-id node-a] [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N]
 //!
 //! Every message from the backend goes to `node::handle_message`, the same
 //! code the app runs: LoadModel (a whole model, downloaded into the cache dir)
@@ -17,24 +17,27 @@
 
 use futures::stream::{self, StreamExt};
 use nodea_node::catalogue;
+use nodea_node::data_dir;
 use nodea_node::model_manager::DownloadProgress;
 use nodea_node::node::{self, NodeCore, NodeEvents, PoolPart};
 use nodea_node::proto::ai4_all_service_client::Ai4AllServiceClient;
 use nodea_node::proto::{stream_events_request, DeviceIdentity, Heartbeat, StreamEventsRequest};
 use nodea_node::reconnect;
 use nodea_node::status::ModelStatus;
+use nodea_p2p::keystore::DeviceKey;
 use std::path::PathBuf;
 use std::time::Duration;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig};
 use tonic::Request;
 
-const USAGE: &str = "usage: nodea-node --backend <grpc url> --device-id <id> --cache-dir <dir>
-                  [--token <jwt>] [--memory-mb N]
+const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [--data-dir <dir>]
+                  [--device-id <id>] [--token <jwt>] [--memory-mb N]
 
   --backend    the backend's gRPC endpoint, e.g. http://localhost:50051
-  --device-id  this node's device id
   --cache-dir  where models and parts are downloaded or cut to (and found again)
+  --data-dir   where the device id and device key are kept (default ~/.nodea)
+  --device-id  this node's device id; defaults to the one in --data-dir
   --token      the access token; defaults to $NODEA_ACCESS_TOKEN
   --memory-mb  total memory to report instead of the probed amount";
 
@@ -44,12 +47,14 @@ struct Args {
     backend: String,
     device_id: String,
     cache_dir: PathBuf,
+    data_dir: PathBuf,
     token: String,
     memory_mb: Option<u32>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let (mut backend, mut device_id, mut cache_dir) = (None, None, None);
+    let mut data_dir = None;
     let mut token = std::env::var("NODEA_ACCESS_TOKEN").ok();
     let mut memory_mb = None;
     let mut it = std::env::args().skip(1);
@@ -59,6 +64,7 @@ fn parse_args() -> Result<Args, String> {
             "--backend" => backend = Some(value()?),
             "--device-id" => device_id = Some(value()?),
             "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
             "--token" => token = Some(value()?),
             "--memory-mb" => {
                 memory_mb = Some(value()?.parse().map_err(|e| format!("--memory-mb: {e}"))?)
@@ -67,10 +73,22 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
+    let data_dir = match data_dir.or_else(data_dir::default_dir) {
+        Some(dir) => dir,
+        None => return Err("--data-dir is required: no home directory".into()),
+    };
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
+    // An explicit --device-id wins (the e2e harness names its nodes); the
+    // stored one otherwise, so the id is not something to pass around.
+    let device_id = match device_id {
+        Some(id) => id,
+        None => data_dir::device_id(&data_dir).map_err(|e| format!("device id: {e}"))?,
+    };
     Ok(Args {
         backend: backend.ok_or("--backend is required")?,
-        device_id: device_id.ok_or("--device-id is required")?,
+        device_id,
         cache_dir: cache_dir.ok_or("--cache-dir is required")?,
+        data_dir,
         token: token.ok_or("--token or NODEA_ACCESS_TOKEN is required")?,
         memory_mb,
     })
@@ -118,11 +136,23 @@ async fn main() {
         eprintln!("nodea-node: {}: {e}", args.cache_dir.display());
         std::process::exit(1);
     }
+    let device_key = match data_dir::device_key(&args.data_dir) {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("nodea-node: device key in {}: {e}", args.data_dir.display());
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "device key {} ({})",
+        nodea_p2p::keystore::hex(&device_key.spki_sha256()),
+        device_key.key_storage()
+    );
     // Outlives every connection, so a reconnect finds the model still loaded.
     let core = NodeCore::new(args.cache_dir.clone());
     let mut attempt = 0;
     loop {
-        match run(&args, &core).await {
+        match run(&args, &core, &device_key).await {
             Ended::Fatal(error) => {
                 eprintln!("nodea-node: {error}");
                 std::process::exit(1);
@@ -212,7 +242,7 @@ async fn connect(backend: &str) -> Result<Channel, String> {
         .map_err(|e| format!("cannot connect to {backend}: {e}"))
 }
 
-async fn run(args: &Args, core: &NodeCore) -> Ended {
+async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
     let mut client = match connect(&args.backend).await {
         Ok(channel) => Ai4AllServiceClient::new(channel),
         Err(error) => {
@@ -224,12 +254,13 @@ async fn run(args: &Args, core: &NodeCore) -> Ended {
     };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(100);
-    let hello = envelope(
+    // DeviceIdentity, then DeviceKey (p2p shared base §4.2).
+    let hello = nodea_node::p2p::hello(
         &args.device_id,
-        stream_events_request::Msg::DeviceIdentity(identity(args, core).await),
+        identity(args, core).await,
+        Some(device_key),
     );
-    let outbound =
-        stream::once(async move { hello }).chain(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let outbound = stream::iter(hello).chain(tokio_stream::wrappers::ReceiverStream::new(rx));
     let mut request = Request::new(outbound);
     let metadata = request.metadata_mut();
     match MetadataValue::try_from(format!("Bearer {}", args.token)) {

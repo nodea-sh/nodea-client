@@ -31,6 +31,7 @@ dotenv = "0.15"
 nodea-proto = { path = "crates/nodea-proto" }
 nodea-inference = { path = "crates/nodea-inference" }
 nodea-node = { path = "crates/nodea-node" }
+nodea-p2p = { path = "crates/nodea-p2p" }
 nodea-usage = { path = "crates/nodea-usage" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-deep-link = "2"

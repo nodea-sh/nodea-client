@@ -4,9 +4,10 @@
 pub mod device_id;
 pub mod devlog;
 pub mod private_file;
+pub mod token_store;
 pub mod updater;
 
 pub use nodea_node::{
     catalogue, download_rate, generations, memory, model_manager, node, node_capabilities,
-    openai_request, proto, protocol, reconnect, reload, stage, status,
+    openai_request, p2p, proto, protocol, reconnect, reload, stage, status,
 };
