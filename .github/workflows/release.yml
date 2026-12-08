@@ -160,6 +160,13 @@ jobs:
         with:
           node-version: '20'
 
+      # cargo checks out the forked llama.cpp submodule, whose tools/ui/ tree
+      # has paths over Windows' 260-char MAX_PATH (same as ci.yml).
+      - name: Enable long paths (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: git config --system core.longpaths true
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
