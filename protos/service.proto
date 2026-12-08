@@ -191,6 +191,10 @@ message DeviceIdentity {
   // a model). Supersedes cached_model_refs, which stays for old backends; a new
   // backend reads holdings and derives cached_model_refs from the whole files.
   repeated ModelHolding holdings = 13;
+  // The context window, in tokens, of the loaded_model_ref this node is
+  // serving: chosen at load to fit the device, at most the model's trained
+  // context. Unset from a node that predates it, or with nothing loaded.
+  optional uint32 loaded_model_n_ctx = 14;
 }
 
 
@@ -209,6 +213,9 @@ message ModelLoadStatus {
   // Set for a pool part, so the backend knows this load is a shard and which
   // one (spec §11.1). Unset for a whole-model load.
   optional PoolPlacement placement = 6;
+  // Set with status "ready" for a whole-model load: the context window, in
+  // tokens, the node loaded the model with. Unset from a node that predates it.
+  optional uint32 n_ctx = 7;
 }
 
 

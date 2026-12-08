@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use nodea_inference::download::{download_model_to, DownloadProgress, DownloadTimeouts};
 pub use nodea_inference::{
-    describe_prompt, ChatTurn, GenerationError, GenerationOptions, GenerationOutcome,
+    describe_prompt, ChatTurn, ContextSize, GenerationError, GenerationOptions, GenerationOutcome,
     GenerationUsage, LoadOptions, TokenUpdate, DEFAULT_SYSTEM_PROMPT, DEFAULT_TEMPERATURE,
+    MIN_CONTEXT, POOL_CONTEXT,
 };
 
 /// What the slot holds: a whole model, or one pool member's layer range (D11:
@@ -27,6 +28,9 @@ pub struct ModelManager {
     model: Option<Loaded>,
     model_path: Option<PathBuf>,
     cache_dir: PathBuf,
+    /// The memory a whole model's weights, KV cache and compute buffers may
+    /// take, in MB. None: the share the backend plans with, probed at load.
+    budget_mb: Option<u32>,
 }
 
 impl ModelManager {
@@ -38,6 +42,28 @@ impl ModelManager {
             model: None,
             model_path: None,
             cache_dir,
+            budget_mb: None,
+        }
+    }
+
+    /// Size contexts for this much memory instead of the probed budget: for a
+    /// node told to report less memory than the machine has.
+    pub fn set_budget_mb(&mut self, budget_mb: u32) {
+        self.budget_mb = Some(budget_mb);
+    }
+
+    /// How a whole model loads: the largest context that fits, within the
+    /// budget the backend plans this node with (nodea #359).
+    fn whole_model_options(&self) -> LoadOptions {
+        let budget_mb = self
+            .budget_mb
+            .unwrap_or_else(|| crate::memory::budget_mb(&crate::memory::probe()));
+        LoadOptions {
+            n_ctx: ContextSize::Fit {
+                min: MIN_CONTEXT,
+                budget_mb: Some(budget_mb),
+            },
+            ..LoadOptions::default()
         }
     }
 
@@ -50,7 +76,7 @@ impl ModelManager {
         // does not fit on the devices" was.
         self.unload();
 
-        let model = Model::load(path, LoadOptions::default()).await?;
+        let model = Model::load(path, self.whole_model_options()).await?;
 
         self.model = Some(Loaded::Whole(model));
         self.model_path = Some(path.to_path_buf());
@@ -66,7 +92,11 @@ impl ModelManager {
     ) -> Result<(), String> {
         let path = model_path.as_ref();
         self.unload();
-        let slice = ModelSlice::load(path, range, LoadOptions::default())
+        let options = LoadOptions {
+            n_ctx: ContextSize::Fixed(POOL_CONTEXT),
+            ..LoadOptions::default()
+        };
+        let slice = ModelSlice::load(path, range, options)
             .await
             .map_err(|e| e.to_string())?;
         self.model = Some(Loaded::Part(Arc::new(slice)));
@@ -78,6 +108,15 @@ impl ModelManager {
     pub fn loaded_part(&self) -> Option<Arc<ModelSlice>> {
         match &self.model {
             Some(Loaded::Part(slice)) => Some(slice.clone()),
+            _ => None,
+        }
+    }
+
+    /// The context the loaded whole model runs with, in tokens; None for a
+    /// pool part (not reported: pools keep a fixed context) or nothing.
+    pub fn loaded_n_ctx(&self) -> Option<u32> {
+        match &self.model {
+            Some(Loaded::Whole(model)) => model.info().n_ctx,
             _ => None,
         }
     }

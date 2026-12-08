@@ -781,7 +781,7 @@ impl StageEngine for SliceEngine {
                 .await
                 .loaded_part()
                 .ok_or("No pool part is loaded on this node")?;
-            let n_ctx = nodea_inference::LoadOptions::default().n_ctx;
+            let n_ctx = nodea_inference::POOL_CONTEXT;
             match job.role {
                 PoolRole::Head => tokio::task::spawn_blocking(move || {
                     slice::run_head(&slice, &job.turns, &job.options, n_ctx, &mut link)

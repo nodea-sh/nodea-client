@@ -19,7 +19,7 @@ mod support;
 use nodea_inference::slice::{
     run_head, LayerRange, ModelSlice, SliceError, StageEmit, StageInput, StageLink, StageRole,
 };
-use nodea_inference::LoadOptions;
+use nodea_inference::{ContextSize, LoadOptions};
 use support::{
     assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, relayed_run,
     relayed_run_limited, req, rt, run, split_run, FIXTURE_LOAD,
@@ -441,7 +441,7 @@ fn splittable_models_load_as_slices() {
                 &path,
                 LayerRange::all(),
                 LoadOptions {
-                    n_ctx: 2048,
+                    n_ctx: ContextSize::Fixed(2048),
                     n_gpu_layers: 0,
                 },
             ))
