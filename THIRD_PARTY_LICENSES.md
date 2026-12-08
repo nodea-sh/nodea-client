@@ -10146,6 +10146,7 @@ Used by:
 - llama-cpp-sys-4 0.12.0 (https://github.com/eugenehp/llama-cpp-rs)
 - ai4all-tauri 0.1.0 (https://github.com/ai4all-io/nodea-client)
 - nodea-inference 0.1.0
+- nodea-node 0.1.0
 - nodea-proto 0.1.0
 - nodea-usage 0.1.0
 - anyhow 1.0.100 (https://github.com/dtolnay/anyhow)
