@@ -146,6 +146,7 @@ fn fully_populated_request() -> ChatCompletionRequest {
             pool_size: 2,
             n_layer: 16,
         }),
+        stage_transport: Some(nodea_node::proto::StageTransport::Direct as i32),
     }
 }
 
@@ -432,6 +433,54 @@ async fn pool_stage_messages_are_recognised_over_the_wire() {
         ServerAction::EndStage {
             request_id: "req-1".to_string()
         }
+    );
+}
+
+#[tokio::test]
+async fn pool_links_are_recognised_over_the_wire() {
+    use nodea_node::proto::{pool_hop, Candidate, PoolHop, PoolLinks};
+    use nodea_node::protocol::P2pMessage;
+    let links = PoolLinks {
+        pool_id: "pool-1".to_string(),
+        hops: vec![
+            PoolHop {
+                to_position: 1,
+                peer_device_id: "tail".to_string(),
+                candidates: vec![Candidate {
+                    ip: "192.168.1.20".to_string(),
+                    port: 4433,
+                    prefix_len: 24,
+                    kind: 0,
+                }],
+                peer_spki_sha256: vec![7; 32],
+                kind: pool_hop::Kind::Forward as i32,
+                direction: pool_hop::Direction::Outgoing as i32,
+            },
+            PoolHop {
+                to_position: 0,
+                peer_device_id: "tail".to_string(),
+                candidates: vec![],
+                peer_spki_sha256: vec![7; 32],
+                kind: pool_hop::Kind::Token as i32,
+                direction: pool_hop::Direction::Incoming as i32,
+            },
+        ],
+    };
+    let backend = MockBackend::default();
+    backend.to_send.lock().await.push(StreamEventsResponse {
+        request_id: String::new(),
+        msg: Some(stream_events_response::Msg::PoolLinks(links.clone())),
+    });
+    let (mut client, _server) = connect(backend).await;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(1);
+    let mut inbound = client
+        .stream_events(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::P2p(P2pMessage::PoolLinks(links))
     );
 }
 

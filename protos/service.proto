@@ -140,7 +140,9 @@ message StageResult {
     HiddenStates hidden = 5;       // head/middle -> next member
     uint32 token_id = 6;           // tail -> head, after sampling step k
   }
-  optional uint32 prompt_tokens = 7; // head, on step 1 chunk 0
+  // Head, on step 1 chunk 0. On a DIRECT request (P2P project 1 §6) this is
+  // the only StageResult the head sends: no payload, just the count.
+  optional uint32 prompt_tokens = 7;
   optional string error = 8;
   optional string error_code = 9;  // same meaning as GeneratedText.error_code
 }
@@ -223,7 +225,10 @@ message StreamEventsRequest {
     DeviceKey device_key = 8;
     PeerAdvert peer_advert = 9;
     PeerLinkReport peer_link_report = 10;
-    // 11-15: P2P projects 1 and 2. 16: base B3 (DeviceCertRequest).
+    // P2P project 1 (docs/p2p-project-1-pool-links.md §6).
+    PoolLinkStatus pool_link_status = 11;
+    StageLinkStats stage_link_stats = 12;
+    // 13-15: P2P project 2. 16: base B3 (DeviceCertRequest).
     // Test only (Revision 3.1 of the base): sent only by a node started with
     // --p2p-test, accepted only with P2P_TEST_PURPOSES=1.
     P2PTestReport p2p_test_report = 99;
@@ -250,7 +255,9 @@ message StreamEventsResponse {
     DiscoveryKey discovery_key = 9;
     PeerCandidates peer_candidates = 10;
     ProbeRequest probe_request = 12;
-    // 13-17: P2P projects 1 and 2. 11, 18: base B3 (PeerRevocations, DeviceCert).
+    // P2P project 1 (docs/p2p-project-1-pool-links.md §6).
+    PoolLinks pool_links = 13;
+    // 14-17: P2P project 2. 11, 18: base B3 (PeerRevocations, DeviceCert).
     // Test only (Revision 3.1): sent only with P2P_TEST_PURPOSES=1, to a node
     // started with --p2p-test.
     P2PTestCommand p2p_test_command = 99;
@@ -360,6 +367,15 @@ message ChatCompletionRequest {
   // Set when this request is dispatched to a pool member: which part it is and
   // the layers it serves (spec §11.1). Unset for a normal whole-model request.
   optional PoolPlacement placement = 18;
+
+  // Only with placement (P2P project 1 §4.3): how this request's stage traffic
+  // travels. Every member of one request gets the same value. Unset = RELAY.
+  optional StageTransport stage_transport = 19;
+}
+
+enum StageTransport {
+  STAGE_TRANSPORT_RELAY = 0;           // pools v1: every stage message through the backend
+  STAGE_TRANSPORT_DIRECT = 1;          // pool_stage/1 streams between members
 }
 
 message ChatMessage {
@@ -481,6 +497,55 @@ message PeerLink {
   string medium = 7;                   // ethernet | wifi | thunderbolt | other
   int64  measured_at_ms = 8;
   bytes  peer_spki_sha256 = 9;         // checked by the backend (§6.6)
+}
+
+// ---------------------------------------------------------------------------
+// P2P project 1: direct links for model pools (docs/p2p-project-1-pool-links.md).
+// Sent only to and by members with `pool_direct_v1`.
+// ---------------------------------------------------------------------------
+
+// Backend -> node: the whole current hop list for this member and pool (§4.2).
+// Empty `hops`: the pool dissolved or this device left it; withdraw everything.
+message PoolLinks {
+  string pool_id = 1;
+  repeated PoolHop hops = 2;
+}
+
+message PoolHop {
+  enum Kind {
+    FORWARD = 0;                       // hidden states, position i -> i+1
+    TOKEN = 1;                         // sampled token, tail -> head
+  }
+  enum Direction {
+    OUTGOING = 0;                      // this member opens pool_stage/1 to the peer
+    INCOMING = 1;                      // this member accepts pool_stage/1 from the peer
+  }
+  uint32 to_position = 1;              // the receiving member's position
+  string peer_device_id = 2;
+  repeated Candidate candidates = 3;   // empty on incoming hops
+  bytes  peer_spki_sha256 = 4;         // the peer's live session key: pinned or allowed
+  reserved 5;                          // was: grant (B3), not used by project 1
+  Kind kind = 6;
+  Direction direction = 7;
+}
+
+// Node -> backend: the state of one of this member's outgoing hops (§4.2).
+message PoolLinkStatus {
+  string pool_id = 1;
+  uint32 to_position = 2;
+  LinkState state = 3;
+  optional string down_reason = 4;
+  uint32 rtt_p50_us = 5;
+}
+
+// Node -> backend, per outgoing hop, when a direct request ends (§8).
+// Observability only: sizes and counts, never contents.
+message StageLinkStats {
+  string request_id = 1;
+  uint32 to_position = 2;
+  uint64 bytes_sent = 3;
+  uint32 frames_sent = 4;
+  uint32 max_write_wait_ms = 5;
 }
 
 // On the P2P link itself (§5.2), not on StreamEvents: the first frame of

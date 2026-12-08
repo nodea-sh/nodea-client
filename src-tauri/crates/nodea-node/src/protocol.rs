@@ -13,8 +13,8 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, DiscoveryKey, LoadShard, P2pTestCommand, PeerCandidates, PoolPlacement,
-    PoolRole, ProbeRequest, StageForward, StreamEventsResponse,
+    stream_events_response, DiscoveryKey, LoadShard, P2pTestCommand, PeerCandidates, PoolLinks,
+    PoolPlacement, PoolRole, ProbeRequest, StageForward, StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -116,6 +116,9 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::ProbeRequest(probe)) => {
             ServerAction::P2p(P2pMessage::ProbeRequest(probe))
         }
+        Some(stream_events_response::Msg::PoolLinks(links)) => {
+            ServerAction::P2p(P2pMessage::PoolLinks(links))
+        }
         Some(stream_events_response::Msg::P2pTestCommand(command)) => {
             ServerAction::P2p(P2pMessage::TestCommand(command))
         }
@@ -130,6 +133,8 @@ pub enum P2pMessage {
     DiscoveryKey(DiscoveryKey),
     PeerCandidates(PeerCandidates),
     ProbeRequest(ProbeRequest),
+    /// P2P project 1: this member's hops in a pool (its spec §4.2).
+    PoolLinks(PoolLinks),
     TestCommand(P2pTestCommand),
 }
 

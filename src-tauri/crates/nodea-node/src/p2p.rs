@@ -235,6 +235,11 @@ impl P2pRuntime {
                         .request_bandwidth(&probe.peer_device_id, probe.bytes as u64);
                 }
             }
+            P2pMessage::PoolLinks(links) => {
+                // No pool link manager in this build yet; the backend sends
+                // PoolLinks only to members advertising pool_direct_v1.
+                eprintln!("[p2p] ignoring PoolLinks for pool {}", links.pool_id);
+            }
             P2pMessage::TestCommand(command) => {
                 if !self.inner.opts.test_mode {
                     eprintln!("[p2p] ignoring a test command: not started with --p2p-test");
