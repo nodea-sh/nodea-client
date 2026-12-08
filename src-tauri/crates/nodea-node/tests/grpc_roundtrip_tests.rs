@@ -17,14 +17,14 @@
 //! receives. That needs a loaded model, and macOS cannot create a Metal device
 //! from `cargo test` - see `examples/real_repro_tauri.rs`.
 
-use ai4all_tauri::proto::ai4_all_service_client::Ai4AllServiceClient;
-use ai4all_tauri::proto::ai4_all_service_server::{Ai4AllService, Ai4AllServiceServer};
-use ai4all_tauri::proto::{
+use nodea_node::proto::ai4_all_service_client::Ai4AllServiceClient;
+use nodea_node::proto::ai4_all_service_server::{Ai4AllService, Ai4AllServiceServer};
+use nodea_node::proto::{
     stream_events_request, stream_events_response, CancelGeneration, ChatCompletionRequest,
     ChatMessage, DeviceIdentity, GeneratedText, Heartbeat, LayerRange, LoadModel, ModelHolding,
     PoolPlacement, PoolRole, StreamEventsRequest, StreamEventsResponse, UnloadModel, Usage,
 };
-use ai4all_tauri::protocol::{classify, ServerAction};
+use nodea_node::protocol::{classify, ServerAction};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -331,7 +331,7 @@ async fn load_model_unload_and_cancel_are_recognised_over_the_wire() {
 
 #[tokio::test]
 async fn pool_stage_messages_are_recognised_over_the_wire() {
-    use ai4all_tauri::proto::{
+    use nodea_node::proto::{
         stage_forward, EndStage, HiddenDtype, HiddenStates, LoadShard, StageForward,
     };
     let placement = PoolPlacement {
@@ -453,7 +453,7 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
             device_model: "macos Desktop".to_string(),
             free_memory_mb: 16384,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            capabilities: ai4all_tauri::node_capabilities(),
+            capabilities: nodea_node::node_capabilities(),
             total_memory_mb: 16384,
             available_memory_mb: 9000,
             accelerator_memory_mb: Some(10922),
@@ -500,7 +500,7 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
     assert_eq!(identity.total_memory_mb, 16384);
     assert_eq!(identity.available_memory_mb, 9000);
     assert_eq!(identity.accelerator_memory_mb, Some(10922));
-    for capability in ai4all_tauri::node_capabilities() {
+    for capability in nodea_node::node_capabilities() {
         assert!(
             identity.capabilities.contains(&capability),
             "{capability} did not survive the wire",

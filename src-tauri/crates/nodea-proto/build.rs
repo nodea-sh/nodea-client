@@ -9,7 +9,8 @@ fn main() {
 
     tonic_build::configure()
         // The server half is generated so integration tests can stand up a
-        // mock backend and exercise the real wire (tests/grpc_roundtrip_tests.rs).
+        // mock backend and exercise the real wire
+        // (crates/nodea-node/tests/grpc_roundtrip_tests.rs).
         // It is unused by the app itself, which is only ever the client.
         .build_server(true)
         // Serde on every message, so the nodea-infer harness and the inference

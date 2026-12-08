@@ -27,6 +27,7 @@ dependencies = [
  "futures",
  "hostname",
  "nodea-inference",
+ "nodea-node",
  "nodea-proto",
  "nodea-usage",
  "open",
@@ -2577,6 +2578,22 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 0.8.2",
+]
+
+[[package]]
+name = "nodea-node"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "nodea-inference",
+ "nodea-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
 ]
 
 [[package]]

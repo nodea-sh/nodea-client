@@ -1,7 +1,7 @@
 //! A headless node: connects to a backend over gRPC and does everything the
 //! app's node does - no Tauri, no UI.
 //!
-//!   cargo run --bin nodea-node -- \
+//!   cargo run -p nodea-node -- \
 //!     --backend http://localhost:50051 --device-id node-a --cache-dir /tmp/node-a \
 //!     [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N]
 //!
@@ -15,14 +15,14 @@
 //! The connection loop is this file's own; the app's, in grpc_client.rs, is
 //! fuller (token refresh, connection status, the user pausing).
 
-use ai4all_tauri::catalogue;
-use ai4all_tauri::model_manager::DownloadProgress;
-use ai4all_tauri::node::{self, NodeCore, NodeEvents, PoolPart};
-use ai4all_tauri::proto::ai4_all_service_client::Ai4AllServiceClient;
-use ai4all_tauri::proto::{stream_events_request, DeviceIdentity, Heartbeat, StreamEventsRequest};
-use ai4all_tauri::reconnect;
-use ai4all_tauri::status::ModelStatus;
 use futures::stream::{self, StreamExt};
+use nodea_node::catalogue;
+use nodea_node::model_manager::DownloadProgress;
+use nodea_node::node::{self, NodeCore, NodeEvents, PoolPart};
+use nodea_node::proto::ai4_all_service_client::Ai4AllServiceClient;
+use nodea_node::proto::{stream_events_request, DeviceIdentity, Heartbeat, StreamEventsRequest};
+use nodea_node::reconnect;
+use nodea_node::status::ModelStatus;
 use std::path::PathBuf;
 use std::time::Duration;
 use tonic::metadata::MetadataValue;
@@ -166,7 +166,7 @@ fn envelope(device_id: &str, msg: stream_events_request::Msg) -> StreamEventsReq
 }
 
 async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
-    let memory = ai4all_tauri::memory::probe();
+    let memory = nodea_node::memory::probe();
     let (total, accelerator) = match args.memory_mb {
         Some(mb) => (mb, None),
         None => (memory.total_memory_mb, memory.accelerator_memory_mb),
@@ -188,7 +188,7 @@ async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
         device_model: "nodea-node".to_string(),
         free_memory_mb: total,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: ai4all_tauri::node_capabilities(),
+        capabilities: nodea_node::node_capabilities(),
         total_memory_mb: total,
         available_memory_mb: memory.available_memory_mb.min(total),
         accelerator_memory_mb: accelerator,

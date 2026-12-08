@@ -1,7 +1,7 @@
 // Model download tests, run against a local raw-HTTP server so timeouts and
 // failure modes are exercised without touching the network.
 
-use ai4all_tauri::model_manager::{DownloadProgress, DownloadTimeouts, ModelManager};
+use nodea_node::model_manager::{DownloadProgress, DownloadTimeouts, ModelManager};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;

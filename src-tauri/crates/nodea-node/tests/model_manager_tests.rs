@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use ai4all_tauri::model_manager::{ChatTurn, GenerationOptions, ModelManager};
+    use nodea_node::model_manager::{ChatTurn, GenerationOptions, ModelManager};
     use tempfile::TempDir;
 
     #[test]
