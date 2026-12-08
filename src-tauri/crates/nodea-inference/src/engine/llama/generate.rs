@@ -11,7 +11,9 @@ use super::sampling::{self, SamplerConfig};
 use super::stop::StopMatcher;
 use super::utf8::Utf8Assembler;
 use super::Inner;
-use crate::types::{GenerationOptions, GenerationOutcome, GenerationUsage, TokenUpdate};
+use crate::types::{
+    GenerationError, GenerationOptions, GenerationOutcome, GenerationUsage, TokenUpdate,
+};
 use llama_cpp_4::chat::{ChatParams, ToolChoice};
 use llama_cpp_4::model::{AddBos, LlamaModel, Special};
 use llama_cpp_4::sampling::LlamaSampler;
@@ -46,7 +48,7 @@ impl Plan {
         inputs: &ChatInputs,
         applied: ChatParams,
         options: &GenerationOptions,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, GenerationError> {
         let add_bos = if inner.model.add_bos_token() {
             AddBos::Always
         } else {
@@ -69,18 +71,13 @@ impl Plan {
         applied: ChatParams,
         options: &GenerationOptions,
         prompt: Vec<LlamaToken>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, GenerationError> {
         let n_vocab = model.n_vocab() as u32;
-        let sampler = sampling::config(options, n_vocab)?;
+        let sampler =
+            sampling::config(options, n_vocab).map_err(GenerationError::invalid_request)?;
 
+        check_fits(prompt.len(), n_ctx)?;
         let n_ctx = n_ctx as usize;
-        if prompt.len() + 1 > n_ctx {
-            return Err(format!(
-                "The prompt is {} tokens, which does not fit this model's {}-token context",
-                prompt.len(),
-                n_ctx
-            ));
-        }
 
         let strings =
             |json: &str| -> Vec<String> { serde_json::from_str(json).unwrap_or_default() };
@@ -114,6 +111,17 @@ impl Plan {
             applied,
         })
     }
+}
+
+/// A prompt fits when it leaves room for at least one generated token.
+pub(super) fn check_fits(prompt_tokens: usize, n_ctx: u32) -> Result<(), GenerationError> {
+    if prompt_tokens + 1 > n_ctx as usize {
+        return Err(GenerationError::context_length_exceeded(format!(
+            "The prompt is {prompt_tokens} tokens, which does not fit this node's \
+             {n_ctx}-token context"
+        )));
+    }
+    Ok(())
 }
 
 /// Why sending stopped: the async side hung up.
@@ -169,10 +177,10 @@ pub(super) fn run_stages(
     n_ctx: u32,
     cancel: &CancellationToken,
     tx: &Sender<TokenUpdate>,
-) -> Result<GenerationOutcome, String> {
+) -> Result<GenerationOutcome, GenerationError> {
     let plan = Plan::with_prompt(tail_model, n_ctx, inputs, applied, options, prompt)?;
     let mut source = super::logits_source::SplitModel::from_stages(stages)?;
-    run_pooled(tail_model, &mut source, &plan, cancel, tx)
+    Ok(run_pooled(tail_model, &mut source, &plan, cancel, tx)?)
 }
 
 /// Run a pool's one choice (§8.3, Q2) over `source`, the tail end of a stage

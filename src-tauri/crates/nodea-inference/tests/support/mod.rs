@@ -17,7 +17,8 @@ use nodea_inference::slice::{
     StageLink,
 };
 use nodea_inference::{
-    request, test_models, wire, GenerationOutcome, LoadOptions, Model, RenderedPrompt,
+    request, test_models, wire, GenerationError, GenerationOutcome, LoadOptions, Model,
+    RenderedPrompt,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -110,7 +111,7 @@ pub struct Run {
     /// Every `GeneratedText` the backend would have received, in order. A
     /// failure is the terminal error message grpc_client sends.
     pub messages: Vec<GeneratedText>,
-    pub outcome: Result<GenerationOutcome, String>,
+    pub outcome: Result<GenerationOutcome, GenerationError>,
     pub elapsed: Duration,
 }
 
@@ -147,6 +148,11 @@ impl Run {
     /// The error grpc_client would have sent, if the generation failed.
     pub fn error(&self) -> Option<&str> {
         self.messages.iter().find_map(|m| m.error.as_deref())
+    }
+
+    /// The `error_code` on the terminal error message, if any.
+    pub fn error_code(&self) -> Option<&str> {
+        self.messages.iter().find_map(|m| m.error_code.as_deref())
     }
 
     pub fn usage(&self) -> nodea_inference::proto::Usage {
@@ -426,7 +432,7 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
             if position == 0 {
                 run_head(&slice, &turns, &options, FIXTURE_LOAD.n_ctx, &mut link)
             } else {
-                run_middle(&slice, FIXTURE_LOAD.n_ctx, &mut link)
+                run_middle(&slice, FIXTURE_LOAD.n_ctx, &mut link).map_err(GenerationError::from)
             }
         }));
     }
