@@ -53,6 +53,12 @@ must keep is encoded in its contract suite (`tests/contract_*.rs`, checked by
   minor versions. Bump it deliberately, behind the contract suite, together
   with `llama-cpp-sys-4`. Never enable its `prebuilt` (downloads binaries at
   build time) or `native` (bakes the build CPU into the binary) features.
+- **Measure speed against main.** A change that can affect inference speed or
+  memory gets a comparison before its PR: `scripts/bench_compare.py run --model tools`
+  (`make bench-compare`) builds main and the working tree, runs the scripted
+  scenarios of `nodea-bench` on both and reports changes beyond noise, plus
+  any change in greedy output. Follow the `bench-compare` skill
+  (`.claude/skills/bench-compare/SKILL.md`) to run it and read the report.
 - **Templates and tool calls are llama.cpp's** (`llama_cpp_4::chat`). Do not
   parse model-specific markers in our code.
 - **GPU backends:** macOS always builds Metal (shaders embedded in the binary);
