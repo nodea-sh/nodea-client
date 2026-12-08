@@ -192,11 +192,44 @@ pub struct TokenUpdate {
     pub logprobs: Option<String>,
 }
 
+/// The smallest context a node serves a model with (nodea #359, R10): what
+/// every node had before contexts were fitted, and the floor the backend's
+/// memory estimate reserves room for.
+pub const MIN_CONTEXT: u32 = 8192;
+
+/// The context a pool part runs with. Pools are not fitted (nodea #359 leaves
+/// them at the old fixed size); the backend plans pools with the same number.
+pub const POOL_CONTEXT: u32 = 8192;
+
+/// How large a context window to load a model with. Either way it is never
+/// larger than the context the model was trained for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContextSize {
+    /// Exactly this many tokens.
+    Fixed(u32),
+    /// As large as fits, up to the model's trained context: within the
+    /// device's free memory (llama.cpp's estimate, 1 GiB margin) and within
+    /// `budget_mb` for weights + KV cache + compute buffers, when given. Never
+    /// less than `min`, which also stands when the estimate fails.
+    Fit { min: u32, budget_mb: Option<u32> },
+}
+
+impl ContextSize {
+    /// The context when there is nothing to fit against: `Fixed` as is, `Fit`
+    /// at its floor. A pool part loads this way.
+    pub fn floor(self) -> u32 {
+        match self {
+            Self::Fixed(n) => n,
+            Self::Fit { min, .. } => min,
+        }
+    }
+}
+
 /// How to load a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoadOptions {
-    /// Context window, clamped to the model's trained context.
-    pub n_ctx: u32,
+    /// Context window, never more than the model's trained context.
+    pub n_ctx: ContextSize,
     /// Layers to offload to the GPU. `u32::MAX` is all of them; 0 forces CPU.
     pub n_gpu_layers: u32,
 }
@@ -204,7 +237,10 @@ pub struct LoadOptions {
 impl Default for LoadOptions {
     fn default() -> Self {
         Self {
-            n_ctx: 8192,
+            n_ctx: ContextSize::Fit {
+                min: MIN_CONTEXT,
+                budget_mb: None,
+            },
             n_gpu_layers: u32::MAX,
         }
     }

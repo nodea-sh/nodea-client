@@ -381,14 +381,14 @@ pub async fn connect_and_stream_with_server(
 
     // What is already resident and on disk, as registry keys, so the backend
     // adopts a warm node instead of reloading it.
-    let loaded_model_ref = state
-        .model_manager
-        .lock()
-        .await
+    let manager = state.model_manager.lock().await;
+    let loaded_model_n_ctx = manager.loaded_n_ctx();
+    let loaded_model_ref = manager
         .loaded_model_path()
         .and_then(|path| path.file_name())
         .and_then(|name| name.to_str())
         .and_then(|name| catalogue::registry_key(&state.model_cache_dir, name));
+    drop(manager);
     let cached_model_refs = catalogue::cached_model_refs(&state.model_cache_dir);
     let holdings = catalogue::scan_holdings(&state.model_cache_dir);
     println!(
@@ -414,6 +414,7 @@ pub async fn connect_and_stream_with_server(
         loaded_model_ref,
         cached_model_refs,
         holdings,
+        loaded_model_n_ctx,
     };
 
     let identity_request = StreamEventsRequest {

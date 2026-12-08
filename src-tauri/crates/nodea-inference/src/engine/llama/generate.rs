@@ -1,8 +1,9 @@
 //! The decode loop.
 //!
-//! Choices run one after another, each in a fresh context (no KV state is
-//! shared across requests, or across choices). Every step checks for
-//! cancellation first, so a cancel stops within one token.
+//! Choices run one after another. A whole model runs every request on the one
+//! context its decoder allocated at load; each prefill starts that context's
+//! cache afresh. Every step checks for cancellation first, so a cancel stops
+//! within one token.
 
 use super::chat::{self, ChatInputs};
 use super::logits_source::{LogitsSource, WholeModel};
@@ -133,11 +134,22 @@ fn send(tx: &Sender<TokenUpdate>, update: TokenUpdate) -> Result<(), Hangup> {
 
 pub(super) fn run(
     inner: &Inner,
+    whole: &mut WholeModel<'_>,
     plan: &Plan,
     cancel: &CancellationToken,
     tx: &Sender<TokenUpdate>,
 ) -> Result<GenerationOutcome, String> {
-    run_choices(&inner.model, plan, cancel, tx, |_| WholeModel::new(inner))
+    run_choices(plan, |choice, completion_tokens| {
+        run_with_source(
+            &inner.model,
+            whole,
+            plan,
+            choice,
+            cancel,
+            tx,
+            completion_tokens,
+        )
+    })
 }
 
 /// Generate through a chain of slices run in process: the same plan, sampler
@@ -151,8 +163,18 @@ pub(super) fn run_split(
     cancel: &CancellationToken,
     tx: &Sender<TokenUpdate>,
 ) -> Result<GenerationOutcome, String> {
-    run_choices(model, plan, cancel, tx, |_| {
-        super::logits_source::SplitModel::new(slices, n_ctx)
+    run_choices(plan, |choice, completion_tokens| {
+        // Each choice needs its own KV cache.
+        let mut source = super::logits_source::SplitModel::new(slices, n_ctx)?;
+        run_with_source(
+            model,
+            &mut source,
+            plan,
+            choice,
+            cancel,
+            tx,
+            completion_tokens,
+        )
     })
 }
 
@@ -220,39 +242,17 @@ pub(super) fn run_pooled(
     Ok(GenerationOutcome::Completed)
 }
 
-/// The shared choice loop: build a fresh logits source per choice (each needs
-/// its own KV cache), and run the decode loop over it.
-fn run_choices<'a, S, M>(
-    model: &LlamaModel,
-    plan: &Plan,
-    cancel: &CancellationToken,
-    tx: &Sender<TokenUpdate>,
-    mut make_source: M,
-) -> Result<GenerationOutcome, String>
+/// The shared choice loop: `run_choice(choice, &mut completion_tokens)` runs
+/// the decode loop for one choice, each starting from an empty KV cache.
+fn run_choices<F>(plan: &Plan, mut run_choice: F) -> Result<GenerationOutcome, String>
 where
-    S: LogitsSource + 'a,
-    M: FnMut(usize) -> Result<S, String>,
+    F: FnMut(usize, &mut usize) -> Result<Option<()>, String>,
 {
     let start = Instant::now();
     let mut completion_tokens = 0usize;
 
     for choice in 0..plan.n {
-        let mut source = match make_source(choice) {
-            Ok(source) => source,
-            Err(error) => {
-                eprintln!("{error}");
-                return Err(error);
-            }
-        };
-        let outcome = run_with_source(
-            model,
-            &mut source,
-            plan,
-            choice,
-            cancel,
-            tx,
-            &mut completion_tokens,
-        );
+        let outcome = run_choice(choice, &mut completion_tokens);
         match outcome {
             Ok(Some(())) => {}
             Ok(None) => return Ok(GenerationOutcome::Cancelled),

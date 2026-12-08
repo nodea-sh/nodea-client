@@ -42,6 +42,18 @@ pub fn probe() -> MemoryReport {
     }
 }
 
+/// The share of its memory a node gives a model, as the backend plans it
+/// (`backend/memory_budget.py`, MEMORY_BUDGET_FACTOR's default): 0.8 of the
+/// accelerator's ceiling, or of total RAM when there is no accelerator or it
+/// claims more than the machine has.
+pub fn budget_mb(report: &MemoryReport) -> u32 {
+    let source = report
+        .accelerator_memory_mb
+        .unwrap_or(report.total_memory_mb)
+        .min(report.total_memory_mb);
+    (u64::from(source) * 4 / 5) as u32
+}
+
 /// Whole megabytes, saturating rather than wrapping past `u32::MAX` MB.
 pub fn bytes_to_mb(bytes: u64) -> u32 {
     u32::try_from(bytes / 1024 / 1024).unwrap_or(u32::MAX)
@@ -101,6 +113,29 @@ fn accelerator_memory_bytes() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    fn report(total: u32, accelerator: Option<u32>) -> MemoryReport {
+        MemoryReport {
+            total_memory_mb: total,
+            available_memory_mb: total / 2,
+            accelerator_memory_mb: accelerator,
+        }
+    }
+
+    #[test]
+    fn the_budget_is_four_fifths_of_the_accelerator() {
+        assert_eq!(budget_mb(&report(36_864, Some(27_648))), 22_118);
+    }
+
+    #[test]
+    fn without_an_accelerator_the_budget_is_four_fifths_of_ram() {
+        assert_eq!(budget_mb(&report(16_000, None)), 12_800);
+    }
+
+    #[test]
+    fn an_accelerator_larger_than_ram_is_capped_at_ram() {
+        assert_eq!(budget_mb(&report(16_000, Some(24_000))), 12_800);
+    }
+
     use super::*;
 
     const MB: u64 = 1024 * 1024;

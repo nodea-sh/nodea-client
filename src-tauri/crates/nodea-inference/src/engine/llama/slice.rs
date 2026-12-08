@@ -268,12 +268,9 @@ fn load_blocking(
     let model = LlamaModel::load_from_file(backend, path, &params)
         .map_err(|e| load_error(e.to_string()))?;
 
-    let n_ctx_train = model.n_ctx_train();
-    let n_ctx = if n_ctx_train > 0 {
-        opts.n_ctx.min(n_ctx_train)
-    } else {
-        opts.n_ctx
-    };
+    // A slice is not fitted (nodea #359 leaves pools at a fixed context): a
+    // `Fit` loads at its floor.
+    let n_ctx = super::context_fit::clamp_to_trained(opts.n_ctx.floor(), model.n_ctx_train());
 
     let role = role_of(range.start, end, n_layer_all);
     let info = SliceInfo {

@@ -18,6 +18,8 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
         usage: update.usage.map(|usage| Usage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
+            // Set once requests reuse the KV cache (nodea #359, N3).
+            cached_prompt_tokens: None,
         }),
         finish_reason: update.finish_reason.clone(),
         error: None,

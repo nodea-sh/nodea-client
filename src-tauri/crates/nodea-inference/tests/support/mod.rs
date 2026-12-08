@@ -17,8 +17,8 @@ use nodea_inference::slice::{
     StageLink,
 };
 use nodea_inference::{
-    request, test_models, wire, GenerationError, GenerationOutcome, LoadOptions, Model,
-    RenderedPrompt,
+    request, test_models, wire, ContextSize, GenerationError, GenerationOutcome, LoadOptions,
+    Model, RenderedPrompt,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -40,9 +40,12 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
 /// The options every fixture loads with: CPU only, and a context small enough
 /// to be quick but big enough for the tool prompts.
 pub const FIXTURE_LOAD: LoadOptions = LoadOptions {
-    n_ctx: 4096,
+    n_ctx: ContextSize::Fixed(FIXTURE_CTX),
     n_gpu_layers: 0,
 };
+
+/// The context FIXTURE_LOAD loads with, in tokens.
+pub const FIXTURE_CTX: u32 = 4096;
 
 fn require_models() -> bool {
     std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1")
@@ -73,10 +76,10 @@ pub fn model_path(name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+static MODELS: OnceLock<Mutex<HashMap<String, Arc<Model>>>> = OnceLock::new();
+
 /// The shared fixture for `name`, loaded once per test binary.
 pub fn model(name: &str) -> Option<Arc<Model>> {
-    static MODELS: OnceLock<Mutex<HashMap<String, Arc<Model>>>> = OnceLock::new();
-
     let path = model_path(name)?;
     let mut models = MODELS
         .get_or_init(Default::default)
@@ -89,8 +92,30 @@ pub fn model(name: &str) -> Option<Arc<Model>> {
         rt().block_on(Model::load(&path, FIXTURE_LOAD))
             .unwrap_or_else(|e| panic!("could not load test model {name}: {e}")),
     );
+    free_models_at_exit();
     models.insert(name.to_string(), loaded.clone());
     Some(loaded)
+}
+
+/// A loaded model keeps its context's GPU memory, and exiting with it still
+/// held fails llama.cpp's Metal teardown (`GGML_ASSERT([rsets->data count] ==
+/// 0)`); the app unloads first (`release_for_exit`). Statics are never
+/// dropped, so free the shared fixtures in an exit handler. Registered after
+/// the first load, so it runs before ggml's own static destructors.
+fn free_models_at_exit() {
+    extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    extern "C" fn free_models() {
+        if let Some(models) = MODELS.get() {
+            models.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    // SAFETY: registers a plain function that touches only a static.
+    REGISTERED.call_once(|| unsafe {
+        atexit(free_models);
+    });
 }
 
 /// Generations run one at a time, so CPU contention between parallel tests
@@ -295,7 +320,7 @@ pub fn pooled_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> Ru
         slices,
         &turns,
         &options,
-        FIXTURE_LOAD.n_ctx,
+        FIXTURE_CTX,
         &cancel,
         |update| {
             messages.push(wire::generated_text("test", &update));
@@ -430,9 +455,9 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
         let (turns, options) = (turns.clone(), options.clone());
         stages.push(std::thread::spawn(move || {
             if position == 0 {
-                run_head(&slice, &turns, &options, FIXTURE_LOAD.n_ctx, &mut link)
+                run_head(&slice, &turns, &options, FIXTURE_CTX, &mut link)
             } else {
-                run_middle(&slice, FIXTURE_LOAD.n_ctx, &mut link).map_err(GenerationError::from)
+                run_middle(&slice, FIXTURE_CTX, &mut link).map_err(GenerationError::from)
             }
         }));
     }
@@ -444,7 +469,7 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
         slices[n - 1].clone(),
         &turns,
         &options,
-        FIXTURE_LOAD.n_ctx,
+        FIXTURE_CTX,
         &cancel,
         tail_link,
         |update| {

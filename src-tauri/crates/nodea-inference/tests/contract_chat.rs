@@ -3,7 +3,7 @@
 
 mod support;
 
-use nodea_inference::{LoadOptions, Model, DEFAULT_SYSTEM_PROMPT};
+use nodea_inference::{ContextSize, LoadOptions, Model, DEFAULT_SYSTEM_PROMPT};
 use support::{assert_invariants, model, model_path, render, req, rt, run, FIXTURE_LOAD};
 
 #[test]
@@ -120,7 +120,7 @@ fn unset_max_tokens_runs_until_the_context_is_full() {
         .block_on(Model::load(
             &path,
             LoadOptions {
-                n_ctx,
+                n_ctx: ContextSize::Fixed(n_ctx),
                 ..FIXTURE_LOAD
             },
         ))

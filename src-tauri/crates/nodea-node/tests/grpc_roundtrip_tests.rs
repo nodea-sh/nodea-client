@@ -458,6 +458,7 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
             available_memory_mb: 9000,
             accelerator_memory_mb: Some(10922),
             loaded_model_ref: None,
+            loaded_model_n_ctx: Some(32_768),
             cached_model_refs: Vec::new(),
             holdings: vec![
                 ModelHolding {
@@ -500,6 +501,7 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
     assert_eq!(identity.total_memory_mb, 16384);
     assert_eq!(identity.available_memory_mb, 9000);
     assert_eq!(identity.accelerator_memory_mb, Some(10922));
+    assert_eq!(identity.loaded_model_n_ctx, Some(32_768));
     for capability in nodea_node::node_capabilities() {
         assert!(
             identity.capabilities.contains(&capability),
@@ -538,6 +540,7 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
             usage: Some(Usage {
                 prompt_tokens: 11,
                 completion_tokens: 7,
+                cached_prompt_tokens: None,
             }),
             finish_reason: Some("length".to_string()),
             error: None,
@@ -565,7 +568,8 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
         generated.usage,
         Some(Usage {
             prompt_tokens: 11,
-            completion_tokens: 7
+            completion_tokens: 7,
+            cached_prompt_tokens: None
         })
     );
     assert_eq!(generated.finish_reason.as_deref(), Some("length"));
