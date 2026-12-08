@@ -11,8 +11,8 @@ mod stop;
 mod utf8;
 
 use crate::types::{
-    ChatTurn, GenerationOptions, GenerationOutcome, LoadOptions, ModelInfo, RenderedPrompt,
-    TokenUpdate,
+    ChatTurn, GenerationError, GenerationOptions, GenerationOutcome, LoadOptions, ModelInfo,
+    RenderedPrompt, TokenUpdate,
 };
 use chat::ChatInputs;
 use llama_cpp_4::chat::{ChatParams, ChatTemplates};
@@ -152,17 +152,22 @@ impl Model {
         options: &GenerationOptions,
         cancel: &CancellationToken,
         mut callback: F,
-    ) -> Result<GenerationOutcome, String>
+    ) -> Result<GenerationOutcome, GenerationError>
     where
         F: FnMut(TokenUpdate) -> Result<(), String>,
     {
         if turns.is_empty() {
-            return Err("No messages in chat request".to_string());
+            return Err(GenerationError::invalid_request(
+                "No messages in chat request",
+            ));
         }
 
         // Everything that can reject the request does so here, before a
-        // single token is generated.
-        let inputs = ChatInputs::from_request(turns, options)?;
+        // single token is generated. A request the chat layer cannot accept
+        // (tool_choice naming a tool that is not there, an unknown
+        // reasoning_effort) is the request's fault, not the node's.
+        let inputs =
+            ChatInputs::from_request(turns, options).map_err(GenerationError::invalid_request)?;
         let applied = self.inner.apply(&inputs)?;
         let plan = generate::Plan::new(&self.inner, &inputs, applied, options)?;
 
@@ -180,11 +185,12 @@ impl Model {
             if let Err(error) = callback(update) {
                 drop(rx);
                 let _ = task.await;
-                return Err(error);
+                return Err(error.into());
             }
         }
         task.await
             .map_err(|e| format!("Generation panicked: {e}"))?
+            .map_err(GenerationError::from)
     }
 
     /// Generate a response by running `slices` as a stage chain in process,
@@ -202,15 +208,18 @@ impl Model {
         options: &GenerationOptions,
         cancel: &CancellationToken,
         mut callback: F,
-    ) -> Result<GenerationOutcome, String>
+    ) -> Result<GenerationOutcome, GenerationError>
     where
         F: FnMut(TokenUpdate) -> Result<(), String>,
     {
         if turns.is_empty() {
-            return Err("No messages in chat request".to_string());
+            return Err(GenerationError::invalid_request(
+                "No messages in chat request",
+            ));
         }
 
-        let inputs = ChatInputs::from_request(turns, options)?;
+        let inputs =
+            ChatInputs::from_request(turns, options).map_err(GenerationError::invalid_request)?;
         let applied = self.inner.apply(&inputs)?;
         let plan = generate::Plan::new(&self.inner, &inputs, applied, options)?;
         let n_ctx = self.inner.n_ctx;
@@ -226,11 +235,12 @@ impl Model {
             if let Err(error) = callback(update) {
                 drop(rx);
                 let _ = task.await;
-                return Err(error);
+                return Err(error.into());
             }
         }
         task.await
             .map_err(|e| format!("Generation panicked: {e}"))?
+            .map_err(GenerationError::from)
     }
 }
 

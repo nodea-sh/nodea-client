@@ -82,6 +82,8 @@ fn prompt_longer_than_context_fails_cleanly() {
         error.chars().filter(char::is_ascii_digit).count() > 3,
         "{error}"
     );
+    // The request's fault, so the backend answers 400, not 502.
+    assert_eq!(run.error_code(), Some("context_length_exceeded"));
 }
 
 #[test]

@@ -267,5 +267,5 @@ async fn run(args: Args) -> Result<(), String> {
         );
     }
 
-    outcome.map(|_| ())
+    outcome.map(|_| ()).map_err(|e| e.to_string())
 }

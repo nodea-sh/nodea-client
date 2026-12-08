@@ -6,6 +6,7 @@
 
 use futures::future::BoxFuture;
 use nodea_inference::slice::{self, Hidden, StageEmit, StageInput, StageLink};
+use nodea_inference::GenerationError;
 use nodea_node::direct::{POOL_BACKPRESSURE, POOL_LINK_FAILED};
 use nodea_node::generations::Generations;
 use nodea_node::p2p::{P2pOptions, P2pRuntime, SessionGuard};
@@ -252,7 +253,7 @@ impl StageEngine for Script {
         mut link: Box<dyn StageLink + Send>,
         _outbox: Outbox,
         _cancel: CancellationToken,
-    ) -> BoxFuture<'static, Result<(), String>> {
+    ) -> BoxFuture<'static, Result<(), GenerationError>> {
         let script = self.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || match job.role {
@@ -261,6 +262,7 @@ impl StageEngine for Script {
             })
             .await
             .unwrap()
+            .map_err(GenerationError::from)
         })
     }
 }

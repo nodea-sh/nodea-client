@@ -443,7 +443,7 @@ async fn run_request(model: &Model, request: &Value) -> (RequestRecord, Duration
         })
         .await;
     if let Err(error) = outcome {
-        record.error = Some(error);
+        record.error = Some(error.message);
     }
     (record, start.elapsed())
 }

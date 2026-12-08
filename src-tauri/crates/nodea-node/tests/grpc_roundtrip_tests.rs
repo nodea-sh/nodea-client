@@ -669,6 +669,43 @@ async fn a_generation_failure_reaches_the_backend_as_a_terminal_error() {
     }
 }
 
+#[tokio::test]
+async fn a_request_caused_failure_reaches_the_backend_with_its_code() {
+    // The backend answers 400 for these codes instead of 502 (nodea #359).
+    let backend = MockBackend::default();
+    let (mut client, _server) = connect(backend.clone()).await;
+
+    let error = nodea_node::model_manager::GenerationError::context_length_exceeded(
+        "The prompt is 9000 tokens, which does not fit this node's 8192-token context",
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(2);
+    tx.send(StreamEventsRequest {
+        msg: Some(stream_events_request::Msg::GeneratedText(
+            nodea_inference::wire::generation_error("req-7", &error),
+        )),
+        user_id: String::new(),
+        device_id: "device-1".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let _inbound = client.stream_events(ReceiverStream::new(rx)).await.unwrap();
+    wait_for(&backend, 1).await;
+
+    let received = backend.received.lock().await;
+    match &received[0].msg {
+        Some(stream_events_request::Msg::GeneratedText(generated)) => {
+            assert_eq!(
+                generated.error_code.as_deref(),
+                Some("context_length_exceeded")
+            );
+            assert!(generated.error.as_deref().unwrap().contains("9000"));
+            assert!(generated.last, "a failure is terminal");
+        }
+        other => panic!("expected GeneratedText, got {other:?}"),
+    }
+}
+
 /// Wait until the backend has recorded `count` messages.
 async fn wait_for(backend: &MockBackend, count: usize) {
     for _ in 0..100 {

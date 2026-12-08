@@ -117,7 +117,7 @@ pub async fn handle_message<E: NodeEvents>(
                 // whatever replaces it.
                 let error = "Node is switching models; retry on another node";
                 events.log("ChatError", error).await;
-                send_generation_error(tx, device_id, &request_id, error).await;
+                send_generation_error(tx, device_id, &request_id, &error.into()).await;
                 return;
             };
 
@@ -273,7 +273,12 @@ pub async fn handle_message<E: NodeEvents>(
 /// Shaped as a GeneratedText with `last` set and `error` populated - the same
 /// shape the backend's own timeout sentinel already produces - so no new
 /// message type or correlation logic is needed.
-async fn send_generation_error(tx: &Outbox, device_id: &str, request_id: &str, error: &str) {
+async fn send_generation_error(
+    tx: &Outbox,
+    device_id: &str,
+    request_id: &str,
+    error: &model_manager::GenerationError,
+) {
     let request = StreamEventsRequest {
         msg: Some(stream_events_request::Msg::GeneratedText(
             wire::generation_error(request_id, error),
@@ -297,9 +302,11 @@ async fn handle_chat_completion<E: NodeEvents>(
     turns: Vec<model_manager::ChatTurn>,
     options: model_manager::GenerationOptions,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), model_manager::GenerationError> {
     if turns.is_empty() {
-        return Err("No messages in chat request".to_string());
+        return Err(model_manager::GenerationError::invalid_request(
+            "No messages in chat request",
+        ));
     }
 
     events
@@ -311,7 +318,7 @@ async fn handle_chat_completion<E: NodeEvents>(
 
     // Check if model is loaded
     if !model_mgr.is_loaded() {
-        return Err("Model not loaded".to_string());
+        return Err("Model not loaded".into());
     }
 
     // Prepare variables for the callback

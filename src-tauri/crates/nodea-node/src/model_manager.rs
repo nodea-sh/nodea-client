@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use nodea_inference::download::{download_model_to, DownloadProgress, DownloadTimeouts};
 pub use nodea_inference::{
-    describe_prompt, ChatTurn, GenerationOptions, GenerationOutcome, GenerationUsage, LoadOptions,
-    TokenUpdate, DEFAULT_SYSTEM_PROMPT, DEFAULT_TEMPERATURE,
+    describe_prompt, ChatTurn, GenerationError, GenerationOptions, GenerationOutcome,
+    GenerationUsage, LoadOptions, TokenUpdate, DEFAULT_SYSTEM_PROMPT, DEFAULT_TEMPERATURE,
 };
 
 /// What the slot holds: a whole model, or one pool member's layer range (D11:
@@ -101,7 +101,8 @@ impl ModelManager {
                 Ok(())
             },
         )
-        .await?;
+        .await
+        .map_err(|e| e.to_string())?;
 
         println!("Generation complete!");
         Ok(text)
@@ -115,7 +116,7 @@ impl ModelManager {
         options: &GenerationOptions,
         cancel: &CancellationToken,
         callback: F,
-    ) -> Result<GenerationOutcome, String>
+    ) -> Result<GenerationOutcome, GenerationError>
     where
         F: FnMut(TokenUpdate) -> Result<(), String> + Send,
     {
