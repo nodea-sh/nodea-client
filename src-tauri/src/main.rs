@@ -1237,61 +1237,18 @@ async fn clear_tokens_from_store(app_handle: &tauri::AppHandle) -> Result<(), St
     Ok(())
 }
 
-// Helper functions for device ID storage
-fn get_device_id_file_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let app_data_dir = app_handle
+fn get_or_create_device_id(app_handle: &tauri::AppHandle) -> String {
+    // Owner-only on disk (p2p shared base §4.1); see src/device_id.rs.
+    let stored = app_handle
         .path()
         .app_data_dir()
-        .map_err(|e| format!("Failed to get app data directory: {}", e))?;
-
-    // Create directory if it doesn't exist
-    fs::create_dir_all(&app_data_dir)
-        .map_err(|e| format!("Failed to create app data directory: {}", e))?;
-
-    Ok(app_data_dir.join(".device_id"))
-}
-
-fn save_device_id_to_store(app_handle: &tauri::AppHandle, device_id: &str) -> Result<(), String> {
-    let file_path = get_device_id_file_path(app_handle)?;
-
-    fs::write(file_path, device_id).map_err(|e| format!("Failed to write device ID: {}", e))?;
-
-    println!("Device ID saved to persistent storage: {}", device_id);
-    Ok(())
-}
-
-fn load_device_id_from_store(app_handle: &tauri::AppHandle) -> Result<String, String> {
-    let file_path = get_device_id_file_path(app_handle)?;
-
-    if !file_path.exists() {
-        return Err("No stored device ID found".to_string());
-    }
-
-    let device_id =
-        fs::read_to_string(file_path).map_err(|e| format!("Failed to read device ID: {}", e))?;
-
-    println!("Device ID loaded from persistent storage: {}", device_id);
-    Ok(device_id.trim().to_string())
-}
-
-fn get_or_create_device_id(app_handle: &tauri::AppHandle) -> String {
-    // Try to load existing device ID
-    match load_device_id_from_store(app_handle) {
-        Ok(device_id) => {
-            println!("Using existing device ID");
-            device_id
-        }
-        Err(_) => {
-            // Generate new device ID
-            let device_id = uuid::Uuid::new_v4().to_string();
-            println!("Generated new device ID: {}", device_id);
-
-            // Save for future use
-            if let Err(e) = save_device_id_to_store(app_handle, &device_id) {
-                eprintln!("Warning: Failed to save device ID: {}", e);
-            }
-
-            device_id
+        .map_err(|e| format!("Failed to get app data directory: {}", e))
+        .and_then(|dir| ai4all_tauri::device_id::load_or_create(&dir));
+    match stored {
+        Ok(device_id) => device_id,
+        Err(e) => {
+            eprintln!("Warning: {}; using a device ID for this run only", e);
+            uuid::Uuid::new_v4().to_string()
         }
     }
 }

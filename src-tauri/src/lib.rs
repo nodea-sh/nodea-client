@@ -1,6 +1,7 @@
 // The app's library: the Tauri shell's own modules, plus the node's core from
 // crates/nodea-node re-exported under the names the app has always used.
 // `main.rs` is the Tauri shell on top: commands, tray and windows.
+pub mod device_id;
 pub mod devlog;
 pub mod private_file;
 pub mod updater;

@@ -2603,6 +2603,7 @@ dependencies = [
  "prost",
  "protoc-bin-vendored",
  "serde",
+ "sha2",
  "tonic",
  "tonic-build",
 ]
