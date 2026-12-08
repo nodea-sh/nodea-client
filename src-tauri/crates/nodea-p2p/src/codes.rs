@@ -46,10 +46,27 @@ mod tests {
 
     #[test]
     fn names_match_the_spec_table() {
-        assert_eq!(name(1), "not_allowed");
-        assert_eq!(name(6), "frame_too_large");
-        assert_eq!(name(16), "withdrawn");
-        assert_eq!(name(17), "duplicate");
+        let table = [
+            (0, "none"),
+            (1, "not_allowed"),
+            (2, "grant_invalid"),
+            (3, "unknown_purpose"),
+            (4, "scope_refused"),
+            (5, "overloaded"),
+            (6, "frame_too_large"),
+            (7, "cancelled"),
+            (8, "timeout"),
+            (16, "withdrawn"),
+            (17, "duplicate"),
+            (18, "shutting_down"),
+            (19, "revoked"),
+        ];
+        for (code, want) in table {
+            assert_eq!(name(code), want, "code {code}");
+        }
+        for unassigned in [9, 15, 20, 255] {
+            assert_eq!(name(unassigned), "purpose_defined");
+        }
         assert_eq!(name(300), "purpose_defined");
     }
 }

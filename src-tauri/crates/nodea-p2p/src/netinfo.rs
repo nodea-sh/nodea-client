@@ -164,7 +164,6 @@ pub fn local_network_denied(remote: SocketAddr) -> bool {
         if !private {
             return false;
         }
-        const EHOSTUNREACH: i32 = 65;
         let bind: SocketAddr = match remote {
             SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
             SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -175,16 +174,21 @@ pub fn local_network_denied(remote: SocketAddr) -> bool {
         if socket.connect(remote).is_err() {
             return false;
         }
-        matches!(
-            socket.send(&[0]).err().and_then(|e| e.raw_os_error()),
-            Some(EHOSTUNREACH)
-        )
+        denied_by(socket.send(&[0]).err().and_then(|e| e.raw_os_error()))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = remote;
         false
     }
+}
+
+/// What a send to a private address failing with `errno` means on macOS:
+/// EHOSTUNREACH is the Local Network permission's refusal.
+#[cfg(target_os = "macos")]
+fn denied_by(errno: Option<i32>) -> bool {
+    const EHOSTUNREACH: i32 = 65;
+    errno == Some(EHOSTUNREACH)
 }
 
 /// Windows network profile for `PeerAdvert` (§5.7): public | private | domain.
@@ -200,17 +204,22 @@ pub fn network_profile() -> Option<String> {
             ])
             .output()
             .ok()?;
-        let category = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
-        match category.as_str() {
-            "public" => Some("public".into()),
-            "private" => Some("private".into()),
-            "domainauthenticated" => Some("domain".into()),
-            _ => None,
-        }
+        profile_name(&String::from_utf8_lossy(&out.stdout))
     }
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// `Get-NetConnectionProfile`'s `NetworkCategory` as `PeerAdvert` names it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn profile_name(category: &str) -> Option<String> {
+    match category.trim().to_lowercase().as_str() {
+        "public" => Some("public".into()),
+        "private" => Some("private".into()),
+        "domainauthenticated" => Some("domain".into()),
+        _ => None,
     }
 }
 
@@ -300,6 +309,31 @@ fn classify(_name: &str) -> Medium {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_profiles_are_named_for_the_advert() {
+        assert_eq!(profile_name("Private\r\n").as_deref(), Some("private"));
+        assert_eq!(profile_name("Public").as_deref(), Some("public"));
+        assert_eq!(
+            profile_name("DomainAuthenticated").as_deref(),
+            Some("domain")
+        );
+        assert_eq!(profile_name(""), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_ehostunreach_means_the_os_denied_local_network_access() {
+        assert!(denied_by(Some(65)));
+        assert!(!denied_by(Some(61)), "ECONNREFUSED is a peer, not the OS");
+        assert!(!denied_by(None));
+    }
+
+    #[test]
+    fn public_and_loopback_addresses_are_never_os_denied() {
+        assert!(!local_network_denied("8.8.8.8:51000".parse().unwrap()));
+        assert!(!local_network_denied("127.0.0.1:51000".parse().unwrap()));
+    }
 
     fn iface(ip: &str, prefix_len: u8, medium: Medium) -> LocalInterface {
         LocalInterface {

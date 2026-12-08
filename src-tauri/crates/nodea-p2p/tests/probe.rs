@@ -19,12 +19,23 @@ fn fast() -> ProberConfig {
 }
 
 fn node(id: &str, key: &DiscoveryKey) -> (PeerLinks, Prober) {
+    node_with(id, key, |_| {}, fast(), DeviceKey::ephemeral())
+}
+
+fn node_with(
+    id: &str,
+    key: &DiscoveryKey,
+    tune: impl FnOnce(&mut Config),
+    prober: ProberConfig,
+    device_key: DeviceKey,
+) -> (PeerLinks, Prober) {
     let mut cfg = Config::new(id);
     cfg.bind = "127.0.0.1:0".parse().unwrap();
     cfg.dial_timeout = Duration::from_secs(2);
-    let links = PeerLinks::start(cfg, Arc::new(DeviceKey::ephemeral())).unwrap();
+    tune(&mut cfg);
+    let links = PeerLinks::start(cfg, Arc::new(device_key)).unwrap();
     links.set_discovery_key(Some(key.clone()));
-    let prober = Prober::start(links.clone(), fast());
+    let prober = Prober::start(links.clone(), prober);
     (links, prober)
 }
 
@@ -185,16 +196,26 @@ async fn raw(to: &PeerLinks) -> (quinn::Endpoint, quinn::Connection) {
 }
 
 async fn probe_with(conn: &quinn::Connection, from: &str, org_proof: Vec<u8>) -> StreamAccept {
+    open_probe(conn, from, org_proof, b"rtt").await.0
+}
+
+async fn open_probe(
+    conn: &quinn::Connection,
+    from: &str,
+    org_proof: Vec<u8>,
+    context: &[u8],
+) -> (StreamAccept, quinn::SendStream, quinn::RecvStream) {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     let header = StreamHeader {
         purpose: "probe/1".into(),
-        context: b"rtt".to_vec(),
+        context: context.to_vec(),
         from_device_id: from.into(),
         org_proof,
         grant: vec![],
     };
     frame::write_msg(&mut send, &header).await.unwrap();
-    frame::read_msg(&mut recv, frame::HEADER_MAX).await.unwrap()
+    let accept = frame::read_msg(&mut recv, frame::HEADER_MAX).await.unwrap();
+    (accept, send, recv)
 }
 
 #[tokio::test]
@@ -232,4 +253,223 @@ async fn probes_from_one_peer_are_limited_to_one_per_ten_seconds() {
     let again = probe_with(&conn, "dev-x", p).await;
     assert!(!again.ok);
     assert_eq!(again.error, codes::OVERLOADED);
+}
+
+/// Wire bytes of probe/1's bandwidth frames (prober.rs).
+const BW_DATA: u8 = 4;
+const BW_END: u8 = 5;
+const BW_RESULT: u8 = 6;
+
+#[tokio::test]
+async fn bandwidth_probes_from_one_peer_are_limited_to_one_per_ten_minutes() {
+    let key = org_key(1);
+    let (b, _pb) = node("dev-b", &key);
+    let (_e, conn) = raw(&b).await;
+    let p = proof::make(&key, hour_now(), &proof::exporter(&conn).unwrap(), "dev-x");
+    assert!(open_probe(&conn, "dev-x", p.clone(), b"bw").await.0.ok);
+    let again = open_probe(&conn, "dev-x", p.clone(), b"bw").await.0;
+    assert!(!again.ok);
+    assert_eq!(again.error, codes::OVERLOADED);
+    // The RTT allowance is separate.
+    assert!(probe_with(&conn, "dev-x", p).await.ok);
+}
+
+#[tokio::test]
+async fn the_bandwidth_sink_times_only_what_follows_the_first_256_kb() {
+    let key = org_key(1);
+    let (b, _pb) = node("dev-b", &key);
+    let (_e, conn) = raw(&b).await;
+    let p = proof::make(&key, hour_now(), &proof::exporter(&conn).unwrap(), "dev-x");
+    let (accept, mut send, mut recv) = open_probe(&conn, "dev-x", p, b"bw").await;
+    assert!(accept.ok);
+    let mut chunk = vec![0u8; 128 * 1024 + 1];
+    chunk[0] = BW_DATA;
+    for _ in 0..4 {
+        frame::write_frame(&mut send, &chunk).await.unwrap();
+    }
+    frame::write_frame(&mut send, &[BW_END]).await.unwrap();
+    let result = frame::read_link_frame(&mut recv, 64)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.len(), 17);
+    assert_eq!(result[0], BW_RESULT);
+    // 512 KiB sent: the first two chunks (256 KiB) are the warm-up.
+    let counted = u64::from_be_bytes(result[1..9].try_into().unwrap());
+    assert_eq!(counted, 2 * 128 * 1024);
+}
+
+#[tokio::test]
+async fn a_bandwidth_probe_stops_after_about_a_second() {
+    let key = org_key(1);
+    let (a, pa) = node("dev-a", &key);
+    let (b, _pb) = node("dev-b", &key);
+    introduce(&a, &b, CandidateSource::Backend);
+    report_for(&pa, "dev-b", LinkState::Up).await;
+
+    let started = std::time::Instant::now();
+    pa.request_bandwidth("dev-b", 1 << 40);
+    loop {
+        let l = report_for(&pa, "dev-b", LinkState::Up).await;
+        if l.mbps.is_some() {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "no figure yet");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn the_higher_device_id_waits_for_the_lower_one_to_dial() {
+    let key = org_key(1);
+    let slow = ProberConfig {
+        higher_id_wait: Duration::from_millis(1500),
+        ..fast()
+    };
+    // Only the higher id knows the other: it waits before dialing.
+    let (a, _pa) = node_with("dev-a", &key, |_| {}, slow.clone(), DeviceKey::ephemeral());
+    let (b, pb) = node_with("dev-b", &key, |_| {}, slow.clone(), DeviceKey::ephemeral());
+    let started = std::time::Instant::now();
+    introduce(&b, &a, CandidateSource::Backend);
+    report_for(&pb, "dev-a", LinkState::Up).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // Only the lower id knows the other: it dials at once.
+    let (c, pc) = node_with("dev-c", &key, |_| {}, slow.clone(), DeviceKey::ephemeral());
+    let (d, _pd) = node_with("dev-d", &key, |_| {}, slow, DeviceKey::ephemeral());
+    let started = std::time::Instant::now();
+    introduce(&c, &d, CandidateSource::Backend);
+    report_for(&pc, "dev-d", LinkState::Up).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn the_budget_limits_probes_and_backend_candidates_come_first() {
+    let key = org_key(1);
+    let one = ProberConfig {
+        budget: 1,
+        ..fast()
+    };
+    let (a, pa) = node_with("dev-a", &key, |_| {}, one, DeviceKey::ephemeral());
+    let (b, _pb) = node("dev-b", &key);
+    let (c, _pc) = node("dev-c", &key);
+    introduce(&a, &b, CandidateSource::Mdns);
+    introduce(&a, &c, CandidateSource::Backend);
+    report_for(&pa, "dev-c", LinkState::Up).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let peers: Vec<String> = pa.report().into_iter().map(|l| l.peer_device_id).collect();
+    assert_eq!(peers, vec!["dev-c".to_string()]);
+}
+
+#[tokio::test]
+async fn a_failed_probe_backs_off_until_an_interface_changes() {
+    let key = org_key(1);
+    let patient = ProberConfig {
+        backoff: vec![Duration::from_secs(3600)],
+        ..fast()
+    };
+    let (a, pa) = node_with("dev-a", &key, |_| {}, patient, DeviceKey::ephemeral());
+    // b's address and key are known before b runs.
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let b_key = DeviceKey::ephemeral();
+    let b_addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    a.add_candidates(
+        "dev-b",
+        CandidateSource::Backend,
+        vec![b_addr],
+        b_key.spki_sha256(),
+    );
+    report_for(&pa, "dev-b", LinkState::Down).await;
+
+    let (_b, _pb) = node_with("dev-b", &key, |c| c.bind = b_addr, fast(), b_key);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let l = report_for(&pa, "dev-b", LinkState::Down).await;
+    assert_eq!(
+        l.down_reason.as_deref(),
+        Some("unreachable"),
+        "retried before the backoff"
+    );
+
+    pa.interfaces_changed();
+    report_for(&pa, "dev-b", LinkState::Up).await;
+}
+
+async fn connections(links: &PeerLinks, want: usize) {
+    for _ in 0..50 {
+        if links.connected_peers().len() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "{} connections, wanted {want}",
+        links.connected_peers().len()
+    );
+}
+
+#[tokio::test]
+async fn a_probe_connection_is_closed_after_measuring_unless_held() {
+    let key = org_key(1);
+    // b takes one connection at a time: a finished probe must give it back.
+    let (b, _pb) = node_with(
+        "dev-b",
+        &key,
+        |c| c.max_connections = 1,
+        fast(),
+        DeviceKey::ephemeral(),
+    );
+    let (a, pa) = node("dev-a", &key);
+    introduce(&a, &b, CandidateSource::Backend);
+    report_for(&pa, "dev-b", LinkState::Up).await;
+    connections(&a, 0).await;
+    connections(&b, 0).await;
+
+    let (c, pc) = node("dev-c", &key);
+    introduce(&c, &b, CandidateSource::Backend);
+    report_for(&pc, "dev-b", LinkState::Up).await;
+    connections(&c, 0).await;
+
+    // Held by a purpose, the connection outlives the probe.
+    let _warm = c.keep_warm("dev-b", "test");
+    connections(&c, 1).await;
+    pc.interfaces_changed();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    report_for(&pc, "dev-b", LinkState::Up).await;
+    connections(&c, 1).await;
+}
+
+#[tokio::test]
+async fn a_rate_limited_reprobe_keeps_the_link_up() {
+    let key = org_key(1);
+    let (a, pa) = node("dev-a", &key);
+    let (b, _pb) = node("dev-b", &key);
+    introduce(&a, &b, CandidateSource::Backend);
+    report_for(&pa, "dev-b", LinkState::Up).await;
+    // An interface change re-probes at once; b refuses within its 10 s window.
+    pa.interfaces_changed();
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let l = pa
+            .report()
+            .into_iter()
+            .find(|l| l.peer_device_id == "dev-b");
+        assert_eq!(l.map(|l| l.state), Some(LinkState::Up as i32));
+    }
 }

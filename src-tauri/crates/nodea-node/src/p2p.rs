@@ -346,6 +346,20 @@ impl P2pRuntime {
         }
     }
 
+    /// An interface changed: re-advertise and retry probes now (§6.1, §7.1).
+    pub async fn interfaces_changed(&self) {
+        let running = self.inner.running.lock().await;
+        let Some(r) = running.as_ref() else { return };
+        let (links, prober) = (r.links.clone(), r.prober.clone());
+        drop(running);
+        self.on_interfaces_changed(&links, &prober).await;
+    }
+
+    async fn on_interfaces_changed(&self, links: &PeerLinks, prober: &Prober) {
+        self.send_advert(links).await;
+        prober.interfaces_changed();
+    }
+
     async fn send_advert(&self, links: &PeerLinks) {
         let port = links.local_addr().map(|a| a.port()).unwrap_or(0) as u32;
         let candidates = netinfo::advertised(&netinfo::local_interfaces())
@@ -538,7 +552,7 @@ async fn report_loop(rt: P2pRuntime, prober: Prober) {
     }
 }
 
-/// Re-advertise and retry probes on any interface change (§6.1, §7.1).
+/// Watch the interfaces every 5 s and act on any change.
 async fn interface_loop(rt: P2pRuntime, links: PeerLinks, prober: Prober) {
     let mut known = netinfo::advertised(&netinfo::local_interfaces());
     loop {
@@ -546,8 +560,7 @@ async fn interface_loop(rt: P2pRuntime, links: PeerLinks, prober: Prober) {
         let now = netinfo::advertised(&netinfo::local_interfaces());
         if now != known {
             known = now;
-            rt.send_advert(&links).await;
-            prober.interfaces_changed();
+            rt.on_interfaces_changed(&links, &prober).await;
         }
     }
 }

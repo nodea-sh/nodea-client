@@ -254,6 +254,11 @@ impl Prober {
                 });
                 p.next_at = Some(Instant::now() + self.cfg.remeasure);
             }
+            // The peer limits how often it answers probes (§5.5): a refusal
+            // for that says nothing about the link, so keep what we knew.
+            Err(LinkError::Refused { code, .. }) if code == codes::OVERLOADED => {
+                p.next_at = Some(Instant::now() + self.cfg.accept_rtt_every);
+            }
             Err(e) => {
                 p.failures += 1;
                 let i = (p.failures as usize - 1).min(self.cfg.backoff.len() - 1);
@@ -489,6 +494,18 @@ mod tests {
         assert_eq!(percentile(&s, 50), Duration::from_millis(5));
         assert_eq!(percentile(&s, 90), Duration::from_millis(9));
         assert_eq!(percentile(&[], 50), Duration::ZERO);
+    }
+
+    #[test]
+    fn defaults_follow_the_spec() {
+        let c = ProberConfig::default();
+        assert_eq!(c.budget, 32);
+        assert_eq!(c.pings, 10);
+        assert_eq!(c.remeasure, Duration::from_secs(60));
+        assert_eq!(c.accept_rtt_every, Duration::from_secs(10));
+        assert_eq!(c.accept_bandwidth_every, Duration::from_secs(600));
+        assert_eq!(c.higher_id_wait, Duration::from_secs(5));
+        assert_eq!(DEFAULT_BANDWIDTH_BYTES, 64 << 20);
     }
 
     #[test]

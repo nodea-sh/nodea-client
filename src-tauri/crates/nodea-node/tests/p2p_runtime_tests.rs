@@ -289,3 +289,89 @@ async fn a_node_without_a_key_ignores_p2p() {
     rt.handle(org_key()).await;
     assert!(rt.links().await.is_none());
 }
+
+#[tokio::test]
+async fn an_interface_change_re_advertises() {
+    let mut a = node("dev-a", options(false)).await;
+    a.rt.handle(org_key()).await;
+    let advert = |m| match m {
+        Msg::PeerAdvert(adv) => Some(adv),
+        _ => None,
+    };
+    let first = next(&mut a.rx, advert).await;
+    a.rt.interfaces_changed().await;
+    let again = next(&mut a.rx, advert).await;
+    assert_eq!(again, first, "same interfaces, advertised again");
+}
+
+/// When each PeerLinkReport arrived, from `start`, for `count` reports.
+async fn report_times(
+    rx: &mut mpsc::Receiver<StreamEventsRequest>,
+    start: tokio::time::Instant,
+    count: usize,
+) -> Vec<(Duration, usize)> {
+    let mut times = Vec::new();
+    while times.len() < count {
+        let links = next(rx, |m| match m {
+            Msg::PeerLinkReport(r) => Some(r.links.len()),
+            _ => None,
+        })
+        .await;
+        times.push((start.elapsed(), links));
+    }
+    times
+}
+
+#[tokio::test]
+async fn reports_go_on_open_and_then_periodically() {
+    let mut opts = options(false);
+    opts.report_every = Duration::from_millis(500);
+    let mut a = node("dev-a", opts).await;
+    let start = tokio::time::Instant::now();
+    a.rt.handle(org_key()).await;
+    let times = report_times(&mut a.rx, start, 4).await;
+    assert!(times[0].0 < Duration::from_millis(300), "{times:?}");
+    for pair in times.windows(2) {
+        let gap = pair[1].0 - pair[0].0;
+        assert!(
+            gap >= Duration::from_millis(400) && gap < Duration::from_millis(900),
+            "{times:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reports_on_change_are_at_least_the_minimum_gap_apart() {
+    let mut opts = options(false);
+    opts.report_every = Duration::from_secs(60);
+    opts.report_min_gap = Duration::from_secs(1);
+    let mut a = node("dev-a", opts.clone()).await;
+    let b = node("dev-b", options(false)).await;
+    b.rt.handle(org_key()).await;
+    let start = tokio::time::Instant::now();
+    a.rt.handle(org_key()).await;
+    let first = report_times(&mut a.rx, start, 1).await[0];
+    assert_eq!(first.1, 0, "the report on open has no peers yet");
+
+    // b comes up within a few hundred ms; the report waits out the gap.
+    candidates_for(&a, &b, "dev-b").await;
+    let up = report_times(&mut a.rx, start, 1).await[0];
+    assert_eq!(up.1, 1);
+    assert!(up.0 - first.0 >= Duration::from_secs(1), "{first:?} {up:?}");
+
+    // b's candidate goes away at once; so does its entry, a gap later.
+    a.rt.handle(P2pMessage::PeerCandidates(PeerCandidates { peers: vec![] }))
+        .await;
+    let gone = report_times(&mut a.rx, start, 1).await[0];
+    assert_eq!(gone.1, 0);
+    assert!(gone.0 - up.0 >= Duration::from_secs(1), "{up:?} {gone:?}");
+}
+
+#[test]
+fn runtime_defaults_follow_the_spec() {
+    let o = P2pOptions::default();
+    assert_eq!(o.backend_grace, Duration::from_secs(60));
+    assert_eq!(o.report_every, Duration::from_secs(30));
+    assert_eq!(o.report_min_gap, Duration::from_secs(5));
+    assert!(o.mdns && !o.test_mode && o.announce_as.is_none());
+}

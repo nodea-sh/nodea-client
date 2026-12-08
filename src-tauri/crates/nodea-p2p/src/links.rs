@@ -1503,6 +1503,120 @@ async fn warm_loop(inner: Weak<Inner>, peer: DeviceId, id: u64) {
 mod tests {
     use super::*;
 
+    /// Whether `links`' one live connection to `peer` is one it dialed.
+    fn dialed_by_us(links: &PeerLinks, peer: &str) -> Option<bool> {
+        let st = links.inner.state.lock().unwrap();
+        let id = st.by_device.get(peer)?;
+        st.conns.get(id).map(|c| c.dialed_by_us)
+    }
+
+    #[tokio::test]
+    async fn when_both_dial_the_lower_ids_connection_is_kept() {
+        let start = |id: &str| {
+            let mut cfg = Config::new(id);
+            cfg.bind = "127.0.0.1:0".parse().unwrap();
+            PeerLinks::start(cfg, Arc::new(DeviceKey::ephemeral())).unwrap()
+        };
+        let (a, b) = (start("dev-a"), start("dev-b"));
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            to.on_stream(
+                crate::echo::PURPOSE,
+                PurposeLimits::default(),
+                crate::echo::Echo,
+            );
+            from.add_candidates(
+                to.device_id(),
+                CandidateSource::Backend,
+                vec![to.local_addr().unwrap()],
+                to.spki_sha256(),
+            );
+            std::mem::forget(to.allow_peer(AllowEntry {
+                peer_spki_sha256: from.spki_sha256(),
+                peer_device_id: from.device_id().into(),
+                purpose: crate::echo::PURPOSE.into(),
+                context_match: vec![],
+                holder: "test".into(),
+            }));
+        }
+        let (sa, sb) = tokio::join!(
+            a.open_stream("dev-b", crate::echo::PURPOSE, vec![]),
+            b.open_stream("dev-a", crate::echo::PURPOSE, vec![])
+        );
+        drop((sa.unwrap(), sb.unwrap()));
+        for _ in 0..100 {
+            if a.connections() == 1 && b.connections() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!((a.connections(), b.connections()), (1, 1));
+        assert_eq!(
+            dialed_by_us(&a, "dev-b"),
+            Some(true),
+            "dev-a dialed the survivor"
+        );
+        assert_eq!(dialed_by_us(&b, "dev-a"), Some(false));
+    }
+
+    #[test]
+    fn link_errors_name_their_down_reasons() {
+        let cases = [
+            (LinkError::NoCandidates, "no_candidates"),
+            (LinkError::Unreachable("x".into()), "unreachable"),
+            (LinkError::OsDenied, "os_denied"),
+            (LinkError::PinMismatch, "pin_mismatch"),
+            (
+                LinkError::Refused {
+                    code: codes::SCOPE_REFUSED,
+                    message: String::new(),
+                },
+                "not_allowed",
+            ),
+            (LinkError::Withdrawn, "withdrawn"),
+            (LinkError::NoLocalKey, "unreachable"),
+            (LinkError::TimedOut, "timeout"),
+            (LinkError::ShuttingDown, "unreachable"),
+        ];
+        for (err, reason) in cases {
+            assert_eq!(err.down_reason().as_str(), reason, "{err:?}");
+        }
+        assert_eq!(
+            LinkError::Refused {
+                code: codes::OVERLOADED,
+                message: "busy".into()
+            }
+            .to_string(),
+            "refused: overloaded (busy)"
+        );
+    }
+
+    #[test]
+    fn defaults_follow_the_spec_limits() {
+        let cfg = Config::new("dev-a");
+        assert_eq!(cfg.max_connections, 16);
+        assert_eq!(cfg.max_streams_per_connection, 64);
+        assert_eq!(cfg.handshakes_per_second, 10);
+        assert_eq!(cfg.receive_memory_cap, 256 << 20);
+        assert_eq!(cfg.idle_timeout, Duration::from_secs(30));
+        assert_eq!(cfg.keep_alive, Duration::from_secs(10));
+        assert_eq!(cfg.accept_timeout, Duration::from_secs(2));
+        assert_eq!(cfg.dial_stagger, Duration::from_millis(250));
+
+        // quinn has no getters: read what the transport was given.
+        let t = format!("{:?}", transport_config(&cfg));
+        for want in [
+            "max_concurrent_bidi_streams: 64,",
+            "max_concurrent_uni_streams: 0,",
+            "stream_receive_window: 33554432,",
+            "receive_window: 67108864,",
+            "send_window: 67108864,",
+            "max_idle_timeout: Some(30000)",
+            "keep_alive_interval: Some(10s)",
+        ] {
+            assert!(t.contains(want), "{want} not in {t}");
+        }
+    }
+
     #[tokio::test]
     async fn os_denied_follows_the_link_states() {
         let links =

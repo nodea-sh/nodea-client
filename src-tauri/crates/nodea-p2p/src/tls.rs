@@ -169,6 +169,10 @@ impl ClientCertVerifier for RecordVerifier {
 /// The acceptor's rustls config: client certificates required and recorded,
 /// no early data (§5.1).
 pub fn server_config(key: &DeviceKey) -> Result<QuicServerConfig, Box<dyn std::error::Error>> {
+    Ok(QuicServerConfig::try_from(server_tls(key)?)?)
+}
+
+fn server_tls(key: &DeviceKey) -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
     let (cert, private) = certificate(key)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -176,7 +180,7 @@ pub fn server_config(key: &DeviceKey) -> Result<QuicServerConfig, Box<dyn std::e
         .with_single_cert(vec![cert], private)?;
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.max_early_data_size = 0;
-    Ok(QuicServerConfig::try_from(config)?)
+    Ok(config)
 }
 
 /// A dialer's rustls config for one dial: accepts only `pin`, presents our
@@ -185,6 +189,13 @@ pub fn client_config(
     key: &DeviceKey,
     pin: [u8; 32],
 ) -> Result<(QuicClientConfig, Arc<AtomicBool>), Box<dyn std::error::Error>> {
+    let (config, mismatch) = client_tls(key, pin)?;
+    Ok((QuicClientConfig::try_from(config)?, mismatch))
+}
+
+type ClientTls = (rustls::ClientConfig, Arc<AtomicBool>);
+
+fn client_tls(key: &DeviceKey, pin: [u8; 32]) -> Result<ClientTls, Box<dyn std::error::Error>> {
     let (cert, private) = certificate(key)?;
     let (verifier, mismatch) = PinVerifier::new(pin);
     let mut config = rustls::ClientConfig::builder_with_provider(provider())
@@ -194,7 +205,7 @@ pub fn client_config(
         .with_client_auth_cert(vec![cert], private)?;
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.enable_early_data = false;
-    Ok((QuicClientConfig::try_from(config)?, mismatch))
+    Ok((config, mismatch))
 }
 
 /// The peer's key hash on an established connection.
@@ -250,6 +261,81 @@ mod tests {
             )
             .is_err());
         assert!(verifier.client_auth_mandatory());
+    }
+
+    /// A TLS handshake in memory (no QUIC): the negotiated ALPN and version,
+    /// or the first error.
+    fn handshake(
+        client: rustls::ClientConfig,
+        server: rustls::ServerConfig,
+    ) -> Result<(Option<Vec<u8>>, rustls::ProtocolVersion), rustls::Error> {
+        let name = ServerName::try_from(SERVER_NAME).unwrap();
+        let mut c = rustls::ClientConnection::new(Arc::new(client), name)?;
+        let mut s = rustls::ServerConnection::new(Arc::new(server))?;
+        for _ in 0..20 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            s.read_tls(&mut buf.as_slice()).unwrap();
+            let server_result = s.process_new_packets();
+            let mut back = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut back).unwrap();
+            }
+            server_result?;
+            c.read_tls(&mut back.as_slice()).unwrap();
+            c.process_new_packets()?;
+            if !c.is_handshaking() && !s.is_handshaking() {
+                return Ok((
+                    s.alpn_protocol().map(<[u8]>::to_vec),
+                    s.protocol_version().unwrap(),
+                ));
+            }
+        }
+        panic!("handshake did not finish");
+    }
+
+    #[test]
+    fn the_link_negotiates_tls13_and_its_alpn() {
+        let server = DeviceKey::ephemeral();
+        let (client, _) = client_tls(&DeviceKey::ephemeral(), server.spki_sha256()).unwrap();
+        let (alpn, version) = handshake(client, server_tls(&server).unwrap()).unwrap();
+        assert_eq!(alpn.as_deref(), Some(&b"nodea-p2p/1"[..]));
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+    }
+
+    #[test]
+    fn another_alpn_is_refused() {
+        let server = DeviceKey::ephemeral();
+        let (mut client, _) = client_tls(&DeviceKey::ephemeral(), server.spki_sha256()).unwrap();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let err = handshake(client, server_tls(&server).unwrap()).unwrap_err();
+        assert_eq!(err, rustls::Error::NoApplicationProtocol);
+    }
+
+    #[test]
+    fn a_tls12_client_is_refused() {
+        let server = DeviceKey::ephemeral();
+        let (cert, private) = certificate(&DeviceKey::ephemeral()).unwrap();
+        let (verifier, _) = PinVerifier::new(server.spki_sha256());
+        let mut client = rustls::ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![cert], private)
+            .unwrap();
+        client.alpn_protocols = vec![ALPN.to_vec()];
+        let err = handshake(client, server_tls(&server).unwrap()).unwrap_err();
+        assert!(matches!(err, rustls::Error::PeerIncompatible(_)), "{err:?}");
+    }
+
+    #[test]
+    fn neither_side_offers_early_data() {
+        let key = DeviceKey::ephemeral();
+        assert_eq!(server_tls(&key).unwrap().max_early_data_size, 0);
+        assert!(!client_tls(&key, [0; 32]).unwrap().0.enable_early_data);
     }
 
     #[test]

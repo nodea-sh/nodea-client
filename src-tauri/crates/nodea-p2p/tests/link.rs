@@ -548,3 +548,188 @@ async fn a_header_that_never_arrives_times_out() {
         other => panic!("expected a timeout reset, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_candidate_nobody_answers_is_unreachable() {
+    let mut ca = config(A);
+    ca.dial_timeout = Duration::from_millis(800);
+    let a = start(ca);
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    a.add_candidates(
+        B,
+        CandidateSource::Backend,
+        vec![nobody],
+        DeviceKey::ephemeral().spki_sha256(),
+    );
+    let err = a.open_stream(B, ECHO, vec![]).await.err().unwrap();
+    assert!(matches!(err, LinkError::Unreachable(_)), "{err:?}");
+    assert_eq!(
+        a.link_state(B),
+        LinkState::Down {
+            reason: DownReason::Unreachable
+        }
+    );
+}
+
+/// A peer that completes the handshake and reads the header, then never
+/// answers it.
+async fn silent_peer(key: DeviceKey) -> SocketAddr {
+    let server = quinn::ServerConfig::with_crypto(Arc::new(tls::server_config(&key).unwrap()));
+    let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let at = endpoint.local_addr().unwrap();
+    tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        let _header: nodea_proto::StreamHeader =
+            nodea_p2p::frame::read_msg(&mut recv, nodea_p2p::frame::HEADER_MAX)
+                .await
+                .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop((endpoint, conn));
+    });
+    at
+}
+
+#[tokio::test]
+async fn an_accept_that_never_comes_times_out() {
+    let mut ca = config(A);
+    ca.accept_timeout = Duration::from_millis(500);
+    let a = start(ca);
+    let key = DeviceKey::ephemeral();
+    let pin = key.spki_sha256();
+    let at = silent_peer(key).await;
+    a.add_candidates(B, CandidateSource::Backend, vec![at], pin);
+    let started = std::time::Instant::now();
+    let err = a.open_stream(B, ECHO, vec![]).await.err().unwrap();
+    assert_eq!(err, LinkError::TimedOut);
+    assert!(started.elapsed() >= Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn a_connection_carries_at_most_64_streams_at_once() {
+    let a = start(config(A));
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits { max_frame: 1024 }, Echo);
+    introduce(&a, &b);
+    let _allow = b.allow_peer(entry(&a, b""));
+
+    let mut open = Vec::new();
+    for _ in 0..64 {
+        open.push(a.open_stream(B, ECHO, vec![]).await.unwrap());
+    }
+    let mut pending = Box::pin(a.open_stream(B, ECHO, vec![]));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut pending)
+            .await
+            .is_err(),
+        "a 65th stream opened"
+    );
+    // quinn grants new stream credit once more than 1/8 of the window is
+    // free, so finish 9 streams before the 65th can go.
+    open.truncate(64 - 9);
+    let s = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("freed slots were not reused")
+        .unwrap();
+    assert_eq!(s.connection_id, open[0].connection_id);
+}
+
+#[tokio::test]
+async fn dials_are_staggered_and_the_first_to_connect_wins() {
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+
+    // The dead address first: the live one is tried 250 ms later and wins.
+    let a = start(config(A));
+    let _allow = b.allow_peer(entry(&a, b""));
+    a.add_candidates(
+        B,
+        CandidateSource::Backend,
+        vec![nobody, addr(&b)],
+        b.spki_sha256(),
+    );
+    let started = std::time::Instant::now();
+    a.open_stream(B, ECHO, vec![]).await.unwrap();
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(250), "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+
+    // The live address first: no wait for the stagger.
+    let c = start(config("dev-c"));
+    let _allow_c = b.allow_peer(entry(&c, b""));
+    c.add_candidates(
+        B,
+        CandidateSource::Backend,
+        vec![addr(&b), nobody],
+        b.spki_sha256(),
+    );
+    let started = std::time::Instant::now();
+    c.open_stream(B, ECHO, vec![]).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_connection_outlives_many_finished_streams() {
+    let a = start(config(A));
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits { max_frame: 1024 }, Echo);
+    introduce(&a, &b);
+    let _allow = b.allow_peer(entry(&a, b""));
+    let _warm = a.keep_warm(B, "test");
+    for i in 0..100u32 {
+        let mut s = tokio::time::timeout(Duration::from_secs(5), a.open_stream(B, ECHO, vec![]))
+            .await
+            .unwrap_or_else(|_| panic!("stream {i} never opened"))
+            .unwrap();
+        s.write_frame(&i.to_be_bytes()).await.unwrap();
+        assert_eq!(s.read_frame().await.unwrap().unwrap(), i.to_be_bytes());
+    }
+}
+
+#[tokio::test]
+async fn a_second_connection_from_one_device_retires_the_first_with_duplicate() {
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let key = DeviceKey::ephemeral();
+    let _allow = b.allow_peer(AllowEntry {
+        peer_spki_sha256: key.spki_sha256(),
+        peer_device_id: A.into(),
+        purpose: ECHO.into(),
+        context_match: vec![],
+        holder: "test".into(),
+    });
+    let connect = || async {
+        let (endpoint, client) = raw_client(&key, b.spki_sha256());
+        let conn = endpoint
+            .connect_with(client, addr(&b), tls::SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(raw_open(&conn, A, b"").await.ok);
+        (endpoint, conn)
+    };
+    let (_e1, first) = connect().await;
+    let (_e2, second) = connect().await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), first.closed())
+        .await
+        .expect("the first connection stayed open");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code.into_inner(), codes::DUPLICATE as u64)
+        }
+        other => panic!("expected a duplicate close, got {other:?}"),
+    }
+    assert!(second.close_reason().is_none());
+    assert_eq!(b.connections(), 1);
+}
