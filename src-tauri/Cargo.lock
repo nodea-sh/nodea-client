@@ -2739,6 +2739,8 @@ dependencies = [
  "nodea-inference",
  "nodea-p2p",
  "nodea-proto",
+ "prost",
+ "quinn",
  "ring",
  "serde",
  "serde_json",

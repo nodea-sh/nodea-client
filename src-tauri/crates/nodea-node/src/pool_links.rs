@@ -197,6 +197,32 @@ impl PoolLinkTable {
             .unwrap_or_default()
     }
 
+    /// A request on `pool_id`'s outgoing hop failed and the backend marked it
+    /// down: report the link's state again on the next check.
+    pub fn forget_reported(&self, pool_id: &str) {
+        if let Some(o) = self
+            .pools
+            .lock()
+            .unwrap()
+            .get_mut(pool_id)
+            .and_then(|p| p.outgoing.as_mut())
+        {
+            o.reported = None;
+        }
+    }
+
+    /// Every outgoing hop's peer, to re-check their state.
+    pub fn outgoing_peers(&self) -> Vec<String> {
+        let pools = self.pools.lock().unwrap();
+        let mut peers: Vec<String> = pools
+            .values()
+            .filter_map(|p| p.outgoing.as_ref().map(|o| o.peer.clone()))
+            .collect();
+        peers.sort();
+        peers.dedup();
+        peers
+    }
+
     /// Drop every pool (P2P turned off, backend gone too long).
     pub fn clear(&self) {
         self.pools.lock().unwrap().clear();

@@ -23,6 +23,10 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 tonic = { version = "0.11", features = ["tls", "tls-webpki-roots"] }
 futures = "0.3"
+# Already in the tree through nodea-p2p: stage frames on pool_stage/1 are
+# protobuf, and a stream reset needs quinn's VarInt.
+prost = "0.12"
+quinn = { version = "0.11", default-features = false }
 
 # llama.cpp on Apple's GPU, as in the app.
 [target.'cfg(target_os = "macos")'.dependencies]

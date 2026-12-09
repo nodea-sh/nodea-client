@@ -16,6 +16,10 @@
 //!
 //! Sessions register with `Generations`, so a model switch drains them like
 //! any other generation and `CancelGeneration` reaches them the same way.
+//!
+//! A request sent `stage_transport = DIRECT` (P2P project 1 §4.4) runs the same
+//! way over a `crate::direct::DirectLink`: its inputs arrive on `pool_stage/1`
+//! instead of as relayed `StageForward`s, through the same order check.
 
 use crate::generations::Generations;
 use crate::proto::{
@@ -202,14 +206,21 @@ pub fn stage_result(request_id: &str, emit: StageEmit) -> StageResult {
 
 /// A `StageResult` that fails the pooled request (§12.7).
 pub fn stage_error(request_id: &str, error: &str) -> StageResult {
+    stage_error_with(request_id, error, None)
+}
+
+/// The same, with the error code the backend maps (`pool_link_failed`,
+/// `pool_backpressure`); None is a node failure.
+pub fn stage_error_with(request_id: &str, error: &str, code: Option<&str>) -> StageResult {
     StageResult {
         request_id: request_id.to_string(),
         error: Some(error.to_string()),
+        error_code: code.map(str::to_string),
         ..Default::default()
     }
 }
 
-fn envelope(device_id: &str, msg: stream_events_request::Msg) -> StreamEventsRequest {
+pub(crate) fn envelope(device_id: &str, msg: stream_events_request::Msg) -> StreamEventsRequest {
     StreamEventsRequest {
         msg: Some(msg),
         user_id: String::new(),
@@ -269,6 +280,8 @@ pub struct StageJob {
     pub role: PoolRole,
     pub turns: Vec<ChatTurn>,
     pub options: GenerationOptions,
+    /// Set for a DIRECT request: where its inputs come from.
+    pub direct: Option<DirectTarget>,
 }
 
 /// Runs one request's stage to its end. The real one drives the loaded slice;
@@ -277,10 +290,40 @@ pub trait StageEngine: Send + Sync {
     fn run(
         &self,
         job: StageJob,
-        link: ClientLink,
+        link: Box<dyn StageLink + Send>,
         outbox: Outbox,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<(), String>>;
+}
+
+/// A DIRECT session's place in its pool (P2P project 1 §4.4): what the
+/// `pool_stage/1` handler checks an incoming stream against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectTarget {
+    pub pool_id: String,
+    pub position: u32,
+}
+
+/// Why a DIRECT stage failed, set by its link or its incoming stream and
+/// reported when the stage ends: the backend's error code (None: a node
+/// failure) and the message. The first failure wins.
+#[derive(Clone, Default)]
+pub struct LinkFailure(Arc<Mutex<Option<Failure>>>);
+
+/// A failure's error code (None: a node failure) and message.
+pub type Failure = (Option<&'static str>, String);
+
+impl LinkFailure {
+    pub fn set(&self, code: Option<&'static str>, message: impl Into<String>) {
+        let mut slot = self.0.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some((code, message.into()));
+        }
+    }
+
+    pub fn get(&self) -> Option<Failure> {
+        self.0.lock().unwrap().clone()
+    }
 }
 
 /// Why a `StageForward` was not delivered.
@@ -297,6 +340,24 @@ struct Session {
     inbox: mpsc::Sender<StageInput>,
     order: OrderMachine,
     cancel: CancellationToken,
+    direct: Option<DirectTarget>,
+    failure: LinkFailure,
+}
+
+impl Session {
+    /// The order check and decoding both transports share (§4.4): the input
+    /// reaches the stage only if it is the next one expected.
+    fn accept(&mut self, forward: &StageForward) -> Result<(), String> {
+        self.order
+            .accept(forward.step, forward.chunk, forward.last_chunk)
+            .map_err(|e| e.to_string())
+            .and_then(|()| stage_input(forward))
+            .and_then(|input| {
+                self.inbox
+                    .send(input)
+                    .map_err(|_| "the stage already stopped".to_string())
+            })
+    }
 }
 
 /// The node's open stage sessions, by request id.
@@ -315,48 +376,89 @@ impl StageSessions {
         request_id: &str,
         role: PoolRole,
         cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<StageInput>, String> {
+        direct: Option<DirectTarget>,
+    ) -> Result<(mpsc::Receiver<StageInput>, LinkFailure), String> {
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.contains_key(request_id) {
             return Err(format!("a stage session for {request_id} is already open"));
         }
         let (inbox, rx) = mpsc::channel();
+        let failure = LinkFailure::default();
         sessions.insert(
             request_id.to_string(),
             Session {
                 inbox,
                 order: OrderMachine::for_role(role),
                 cancel,
+                direct,
+                failure: failure.clone(),
             },
         );
-        Ok(rx)
+        Ok((rx, failure))
     }
 
-    /// Deliver a `StageForward` to its session's inbox, in order. On a gap, a
-    /// duplicate or a bad payload the session is dropped and cancelled, and the
+    /// Deliver a relayed `StageForward` to its session's inbox, in order. On a
+    /// gap, a duplicate, a bad payload or a DIRECT session (whose inputs never
+    /// come through the backend) the session is dropped and cancelled, and the
     /// error is returned for the caller to report.
     pub fn forward(&self, forward: &StageForward) -> Result<(), ForwardError> {
         let mut sessions = self.sessions.lock().unwrap();
         let Some(session) = sessions.get_mut(&forward.request_id) else {
             return Err(ForwardError::NoSession);
         };
-        let delivered = session
-            .order
-            .accept(forward.step, forward.chunk, forward.last_chunk)
-            .map_err(|e| e.to_string())
-            .and_then(|()| stage_input(forward))
-            .and_then(|input| {
-                session
-                    .inbox
-                    .send(input)
-                    .map_err(|_| "the stage already stopped".to_string())
-            });
+        let delivered = if session.direct.is_some() {
+            Err("a relayed stage input for a direct request".to_string())
+        } else {
+            session.accept(forward)
+        };
         if delivered.is_err() {
             if let Some(session) = sessions.remove(&forward.request_id) {
                 session.cancel.cancel();
             }
         }
         delivered.map_err(ForwardError::Failed)
+    }
+
+    /// Deliver a `StageForward` read from `pool_stage/1` in `pool_id`. On an
+    /// error the session's failure is set, so its stage stops and reports it.
+    pub fn forward_direct(
+        &self,
+        pool_id: &str,
+        forward: &StageForward,
+    ) -> Result<(), ForwardError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(&forward.request_id) else {
+            return Err(ForwardError::NoSession);
+        };
+        let delivered = match &session.direct {
+            Some(target) if target.pool_id == pool_id => session.accept(forward),
+            _ => Err("a direct stage input for a request not running direct in this pool".into()),
+        };
+        if let Err(error) = &delivered {
+            session.failure.set(None, error.clone());
+        }
+        delivered.map_err(ForwardError::Failed)
+    }
+
+    /// Where a DIRECT request's inputs come from, if it is open and direct.
+    pub fn direct_target(&self, request_id: &str) -> Option<DirectTarget> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.get(request_id).and_then(|s| s.direct.clone())
+    }
+
+    /// A DIRECT request's link failed: its stage stops and reports `code`.
+    pub fn fail_link(&self, request_id: &str, code: &'static str, message: &str) {
+        if let Some(session) = self.sessions.lock().unwrap().get(request_id) {
+            session.failure.set(Some(code), message);
+        }
+    }
+
+    /// A DIRECT request's input was unusable: its stage stops and reports it
+    /// as a node failure.
+    pub fn fail_stage(&self, request_id: &str, message: &str) {
+        if let Some(session) = self.sessions.lock().unwrap().get(request_id) {
+            session.failure.set(None, message);
+        }
     }
 
     /// EndStage: drop the session; its stage sees the inbox close and stops.
@@ -399,6 +501,7 @@ pub async fn start_stage(
     engine: Arc<dyn StageEngine>,
     job: StageJob,
     outbox: Outbox,
+    direct: Option<crate::direct::DirectDeps>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let request_id = job.request_id.clone();
     let device_id = job.device_id.clone();
@@ -410,19 +513,37 @@ pub async fn start_stage(
     let Some(cancel) = generations.begin(&request_id).await else {
         return Err("Node is switching models; retry on another node".into());
     };
-    let inbox = match sessions.open(&request_id, job.role, cancel.clone()) {
-        Ok(inbox) => inbox,
-        Err(error) => {
+    let (inbox, failure) =
+        match sessions.open(&request_id, job.role, cancel.clone(), job.direct.clone()) {
+            Ok(opened) => opened,
+            Err(error) => {
+                generations.finish(&request_id).await;
+                return Err(error);
+            }
+        };
+    let link: Box<dyn StageLink + Send> = match (&job.direct, direct) {
+        (None, _) => Box::new(ClientLink {
+            request_id: request_id.clone(),
+            device_id: device_id.clone(),
+            inbox,
+            outbox: outbox.clone(),
+            cancel: cancel.clone(),
+        }),
+        (Some(target), Some(deps)) => Box::new(crate::direct::DirectLink::start(
+            &deps,
+            &request_id,
+            &device_id,
+            target,
+            inbox,
+            cancel.clone(),
+            failure.clone(),
+            outbox.clone(),
+        )),
+        (Some(_), None) => {
+            sessions.end(&request_id);
             generations.finish(&request_id).await;
-            return Err(error);
+            return Err("a direct stage with no P2P link on this node".into());
         }
-    };
-    let link = ClientLink {
-        request_id: request_id.clone(),
-        device_id: device_id.clone(),
-        inbox,
-        outbox: outbox.clone(),
-        cancel: cancel.clone(),
     };
     let run = engine.run(job, link, outbox.clone(), cancel.clone());
     Ok(tokio::spawn(async move {
@@ -431,8 +552,16 @@ pub async fn start_stage(
         generations.finish(&request_id).await;
         if let Err(error) = result {
             if !cancel.is_cancelled() {
+                // A link's own failure says what went wrong better than the
+                // driver's "the link is gone".
+                let (code, error) = failure.get().unwrap_or((None, error));
                 eprintln!("Stage for {request_id} failed: {error}");
-                send_stage_result(&outbox, &device_id, stage_error(&request_id, &error)).await;
+                send_stage_result(
+                    &outbox,
+                    &device_id,
+                    stage_error_with(&request_id, &error, code),
+                )
+                .await;
             }
         }
     }))
@@ -520,6 +649,8 @@ pub struct StageRouter {
     pub engine: Arc<dyn StageEngine>,
     pub outbox: Outbox,
     pub device_id: String,
+    /// The P2P link, for DIRECT requests (P2P project 1).
+    pub p2p: crate::p2p::P2pRuntime,
 }
 
 impl StageRouter {
@@ -533,12 +664,37 @@ impl StageRouter {
                 placement,
                 turns,
                 options,
+                direct,
             } => {
                 let role = crate::protocol::pool_role(&Some(placement.clone()))
                     .unwrap_or(PoolRole::Unspecified);
+                let deps = match direct {
+                    true => match self.p2p.links().await {
+                        Some(links) => Some(crate::direct::DirectDeps {
+                            links,
+                            table: self.p2p.pool_links(),
+                        }),
+                        None => {
+                            let error = "no P2P link on this node for a direct request";
+                            eprintln!("Could not open a stage for {request_id}: {error}");
+                            self.fail_with(
+                                &request_id,
+                                error,
+                                Some(crate::direct::POOL_LINK_FAILED),
+                            )
+                            .await;
+                            return None;
+                        }
+                    },
+                    false => None,
+                };
                 let job = StageJob {
                     request_id: request_id.clone(),
                     device_id: self.device_id.clone(),
+                    direct: direct.then(|| DirectTarget {
+                        pool_id: placement.pool_id.clone(),
+                        position: placement.position,
+                    }),
                     placement,
                     role,
                     turns,
@@ -550,6 +706,7 @@ impl StageRouter {
                     self.engine.clone(),
                     job,
                     self.outbox.clone(),
+                    deps,
                 )
                 .await
                 {
@@ -587,10 +744,14 @@ impl StageRouter {
     }
 
     async fn fail(&self, request_id: &str, error: &str) {
+        self.fail_with(request_id, error, None).await;
+    }
+
+    async fn fail_with(&self, request_id: &str, error: &str, code: Option<&str>) {
         send_stage_result(
             &self.outbox,
             &self.device_id,
-            stage_error(request_id, error),
+            stage_error_with(request_id, error, code),
         )
         .await;
     }
@@ -605,7 +766,7 @@ impl StageEngine for SliceEngine {
     fn run(
         &self,
         job: StageJob,
-        mut link: ClientLink,
+        mut link: Box<dyn StageLink + Send>,
         outbox: Outbox,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<(), String>> {
@@ -801,7 +962,7 @@ mod tests {
         fn run(
             &self,
             job: StageJob,
-            mut link: ClientLink,
+            mut link: Box<dyn StageLink + Send>,
             _outbox: Outbox,
             cancel: CancellationToken,
         ) -> BoxFuture<'static, Result<(), String>> {
@@ -863,6 +1024,7 @@ mod tests {
                 engine: Arc::new(engine),
                 outbox,
                 device_id: "device-1".into(),
+                p2p: crate::p2p::P2pRuntime::disabled(),
             },
             sent,
             received,

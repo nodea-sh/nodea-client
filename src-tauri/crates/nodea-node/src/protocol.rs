@@ -14,7 +14,7 @@ use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
     stream_events_response, DiscoveryKey, LoadShard, P2pTestCommand, PeerCandidates, PoolLinks,
-    PoolPlacement, PoolRole, ProbeRequest, StageForward, StreamEventsResponse,
+    PoolPlacement, PoolRole, ProbeRequest, StageForward, StageTransport, StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -41,6 +41,9 @@ pub enum ServerAction {
         placement: PoolPlacement,
         turns: Vec<ChatTurn>,
         options: Box<GenerationOptions>,
+        /// `stage_transport = DIRECT` (P2P project 1 §4.3): stage traffic goes
+        /// member to member on `pool_stage/1`, not through the backend.
+        direct: bool,
     },
     /// Download (or cut locally) and load a layer range of a model.
     LoadShard(Box<LoadShard>),
@@ -72,6 +75,7 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
                 request_id,
                 turns: chat_turns(&chat_request),
                 options: Box::new(generation_options(&chat_request)),
+                direct: chat_request.stage_transport == Some(StageTransport::Direct as i32),
                 placement: chat_request.placement.unwrap(),
             }
         }

@@ -106,6 +106,8 @@ struct Inner {
     test_warm: Mutex<HashMap<String, WarmGuard>>,
     /// P2P project 1: this member's hops in each pool.
     pool_links: crate::pool_links::PoolLinkTable,
+    /// P2P project 1: the node's stage sessions, which `pool_stage/1` feeds.
+    stage_sessions: Mutex<Option<Arc<crate::stage::StageSessions>>>,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -137,8 +139,16 @@ impl P2pRuntime {
                 test_entries: Mutex::new(HashMap::new()),
                 test_warm: Mutex::new(HashMap::new()),
                 pool_links: Default::default(),
+                stage_sessions: Mutex::new(None),
             }),
         }
+    }
+
+    /// Serve `pool_stage/1` into these sessions once the link starts (P2P
+    /// project 1 §4.4). Set before the backend session, by the node that
+    /// owns them.
+    pub fn serve_stages(&self, sessions: Arc<crate::stage::StageSessions>) {
+        *self.inner.stage_sessions.lock().unwrap() = Some(sessions);
     }
 
     /// No key: the backend never sends P2P messages to such a node, and any
@@ -317,6 +327,15 @@ impl P2pRuntime {
         let links = PeerLinks::start(cfg, key.clone())?;
         if opts.test_mode {
             links.on_stream(ECHO, PurposeLimits::default(), Echo);
+        }
+        if let Some(sessions) = self.inner.stage_sessions.lock().unwrap().clone() {
+            links.on_stream(
+                crate::pool_links::POOL_STAGE,
+                PurposeLimits {
+                    max_frame: crate::direct::MAX_FRAME,
+                },
+                crate::direct::StageHandler { sessions },
+            );
         }
         let prober = Prober::start(links.clone(), opts.prober.clone());
         let mdns = if opts.mdns {
@@ -577,25 +596,28 @@ async fn report_loop(rt: P2pRuntime, prober: Prober) {
 /// Report each pool hop's link changes (P2P project 1 §4.2).
 async fn pool_status_loop(rt: P2pRuntime, links: PeerLinks) {
     let mut events = links.subscribe();
+    // Also re-read each outgoing hop on the report interval: after a request
+    // fails on a hop, the backend holds it down until it is reported again,
+    // which a link that never changed state would not do (§4.7).
+    let mut every = tokio::time::interval(rt.inner.opts.report_every);
     loop {
-        match events.recv().await {
-            Ok(event) => {
-                for status in rt.inner.pool_links.on_link_state(&event.peer, &event.state) {
-                    rt.send(stream_events_request::Msg::PoolLinkStatus(status))
-                        .await;
-                }
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+        let peers = tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) => vec![event.peer],
                 // Missed events: re-read every outgoing peer's state.
-                for (peer, _) in links.candidate_peers() {
-                    let state = links.link_state(&peer);
-                    for status in rt.inner.pool_links.on_link_state(&peer, &state) {
-                        rt.send(stream_events_request::Msg::PoolLinkStatus(status))
-                            .await;
-                    }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    rt.inner.pool_links.outgoing_peers()
                 }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
+            _ = every.tick() => rt.inner.pool_links.outgoing_peers(),
+        };
+        for peer in peers {
+            let state = links.link_state(&peer);
+            for status in rt.inner.pool_links.on_link_state(&peer, &state) {
+                rt.send(stream_events_request::Msg::PoolLinkStatus(status))
+                    .await;
             }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
     }
 }

@@ -179,8 +179,10 @@ async fn a_chat_completion_request_survives_the_wire_with_every_field_intact() {
             placement,
             turns,
             options,
+            direct,
         } => {
             assert_eq!(request_id, "req-1");
+            assert!(direct, "stage_transport DIRECT survives the wire");
             assert_eq!(placement.pool_id, "pool-1");
             assert_eq!(placement.role, PoolRole::Head as i32);
             assert_eq!(placement.layers, Some(LayerRange { start: 0, end: 8 }));
@@ -412,9 +414,11 @@ async fn pool_stage_messages_are_recognised_over_the_wire() {
             request_id,
             placement: got,
             turns,
+            direct,
             ..
         } => {
             assert_eq!(request_id, "req-1");
+            assert!(!direct, "no stage_transport is the relay");
             assert_eq!(got, placement);
             assert_eq!(turns.len(), 1);
         }

@@ -795,4 +795,16 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "crates/nodea-node/tests/p2p_runtime_tests.rs",
         ],
     ),
+    // Not an engine capability either: the engine's part is the link's
+    // message limit (contract_slice::the_head_chunks_by_its_links_message_limit);
+    // the direct transport is nodea-node's.
+    (
+        "pool_direct_v1",
+        &[
+            "contract_slice::the_head_chunks_by_its_links_message_limit",
+            "crates/nodea-node/src/direct.rs unit tests (golden against the relay)",
+            "crates/nodea-node/tests/pool_links_tests.rs",
+            "crates/nodea-node/tests/direct_stage_tests.rs",
+        ],
+    ),
 ];
