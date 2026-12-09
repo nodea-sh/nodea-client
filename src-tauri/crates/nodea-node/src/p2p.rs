@@ -507,6 +507,12 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Why the peer ended an echo stream: the code it reset or stopped the stream
+/// with or, when its connection close arrived first, the code it closed with.
+fn peer_code(e: &std::io::Error) -> Option<u32> {
+    nodea_p2p::frame::stream_code(e).or_else(|| nodea_p2p::frame::close_code(e))
+}
+
 /// `echo/1` round trips for the harness: one frame per size, each echo
 /// checked, then frames every 200 ms for `hold_ms`.
 async fn test_open(links: &PeerLinks, o: crate::proto::P2pTestOpen, report: &mut P2pTestReport) {
@@ -531,14 +537,14 @@ async fn test_open(links: &PeerLinks, o: crate::proto::P2pTestOpen, report: &mut
     for size in o.frame_sizes {
         let frame = vec![0x5a; size as usize];
         if let Err(e) = s.write_frame(&frame).await {
-            fail(report, nodea_p2p::frame::stream_code(&e), e.to_string());
+            fail(report, peer_code(&e), e.to_string());
             return;
         }
         match s.read_frame().await {
             Ok(Some(echo)) if echo == frame => report.frames_echoed += 1,
             Ok(_) => return fail(report, None, "echo differs".into()),
             Err(nodea_p2p::frame::FrameError::Io(e)) => {
-                return fail(report, nodea_p2p::frame::stream_code(&e), e.to_string())
+                return fail(report, peer_code(&e), e.to_string())
             }
             Err(e) => return fail(report, None, e.to_string()),
         }
@@ -547,13 +553,13 @@ async fn test_open(links: &PeerLinks, o: crate::proto::P2pTestOpen, report: &mut
     while Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(200)).await;
         if let Err(e) = s.write_frame(b"hold").await {
-            return fail(report, nodea_p2p::frame::stream_code(&e), e.to_string());
+            return fail(report, peer_code(&e), e.to_string());
         }
         match s.read_frame().await {
             Ok(Some(_)) => {}
             Ok(None) => return fail(report, None, "closed".into()),
             Err(nodea_p2p::frame::FrameError::Io(e)) => {
-                return fail(report, nodea_p2p::frame::stream_code(&e), e.to_string())
+                return fail(report, peer_code(&e), e.to_string())
             }
             Err(e) => return fail(report, None, e.to_string()),
         }
