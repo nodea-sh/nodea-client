@@ -266,6 +266,25 @@ impl Drop for StreamHold {
     }
 }
 
+/// Counts an incoming stream from the moment the connection hands it over,
+/// header unread: a connection retired by the duplicate rule then waits for
+/// it instead of closing under a stream it is about to accept (§5.1).
+struct IncomingHold(Arc<Conn>);
+
+impl IncomingHold {
+    fn new(conn: &Arc<Conn>) -> Self {
+        conn.incoming.fetch_add(1, Ordering::SeqCst);
+        IncomingHold(conn.clone())
+    }
+}
+
+impl Drop for IncomingHold {
+    fn drop(&mut self) {
+        self.0.incoming.fetch_sub(1, Ordering::SeqCst);
+        self.0.touch();
+    }
+}
+
 /// Withdraws its entry when dropped (§5.3).
 pub struct AllowGuard {
     inner: Weak<Inner>,
@@ -1361,6 +1380,7 @@ async fn serve_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
+    let _hold = IncomingHold::new(&conn);
     let header: StreamHeader = match tokio::time::timeout(
         inner.cfg.accept_timeout,
         frame::read_msg(&mut recv, HEADER_MAX),
@@ -1446,7 +1466,6 @@ async fn serve_stream(
             reset: reset_tx,
         },
     );
-    conn.incoming.fetch_add(1, Ordering::SeqCst);
     let mut stream = PeerStream {
         peer_device_id: header.from_device_id.clone(),
         peer_spki_sha256: conn.peer_spki,
@@ -1473,8 +1492,6 @@ async fn serve_stream(
         }
     }
     inner.state.lock().unwrap().accepted.remove(&stream_id);
-    conn.incoming.fetch_sub(1, Ordering::SeqCst);
-    conn.touch();
 }
 
 /// Close connections nothing holds once they have been idle (§5.1, §7.1).

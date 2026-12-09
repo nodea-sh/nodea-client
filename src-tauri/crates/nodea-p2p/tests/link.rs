@@ -801,3 +801,67 @@ async fn a_stream_caught_by_the_duplicate_rule_opens_on_the_kept_connection() {
     let (from, ..) = peer.await.unwrap();
     assert_eq!(from, B);
 }
+
+/// The other side of the same race: a stream whose header is still arriving
+/// keeps the connection the duplicate rule retires open until it ends, so it
+/// is accepted rather than lost. `A` is a raw peer with the lower device id.
+#[tokio::test]
+async fn a_retired_connection_waits_for_a_stream_whose_header_is_arriving() {
+    use prost::Message;
+
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let key_a = DeviceKey::ephemeral();
+    let _allow = b.allow_peer(AllowEntry {
+        peer_spki_sha256: key_a.spki_sha256(),
+        peer_device_id: A.into(),
+        purpose: ECHO.into(),
+        context_match: vec![],
+        holder: "test".into(),
+    });
+    let connect = || async {
+        let (endpoint, client) = raw_client(&key_a, b.spki_sha256());
+        let conn = endpoint
+            .connect_with(client, addr(&b), tls::SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(raw_open(&conn, A, b"").await.ok);
+        (endpoint, conn)
+    };
+    let (_e1, first) = connect().await;
+    let header = nodea_proto::StreamHeader {
+        purpose: ECHO.into(),
+        context: vec![],
+        from_device_id: A.into(),
+        org_proof: vec![],
+        grant: vec![],
+    }
+    .encode_to_vec();
+    let mut framed = (header.len() as u32).to_be_bytes().to_vec();
+    framed.extend(header);
+    let (mut send, mut recv) = first.open_bi().await.unwrap();
+    send.write_all(&framed[..1]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // A dials again: `B` retires `first`, with the header still incomplete.
+    let (_e2, _second) = connect().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send.write_all(&framed[1..]).await.unwrap();
+    let accept: nodea_proto::StreamAccept =
+        nodea_p2p::frame::read_msg(&mut recv, nodea_p2p::frame::HEADER_MAX)
+            .await
+            .expect("the retired connection closed under the stream");
+    assert!(accept.ok, "{accept:?}");
+    send.finish().unwrap();
+    // Its stream done, the retired connection closes as the duplicate.
+    let closed = tokio::time::timeout(Duration::from_secs(5), first.closed())
+        .await
+        .expect("the retired connection stayed open");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code.into_inner(), codes::DUPLICATE as u64)
+        }
+        other => panic!("expected a duplicate close, got {other:?}"),
+    }
+}
