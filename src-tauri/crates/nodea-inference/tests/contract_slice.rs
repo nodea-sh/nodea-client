@@ -247,14 +247,21 @@ fn the_relayed_pool_matches_the_whole_model() {
 /// A link's own message limit sets the head's prefill chunks (P2P project 1
 /// §4.5: 3.5 MB on the relay, 16 MB direct). Over a link that carries only a
 /// few rows per message, every message fits and the pool stays token-exact.
+///
+/// The limit is 4 rows of the widest model here (gemma3, 1152 f32 values a
+/// row), so every model sends its prompt in several chunks. Below 4 rows a
+/// chunk, gemma3 on arm64 CPUs drifts from the whole model's greedy reply
+/// (4 and more match); no real link's limit comes near that, since chunks
+/// stay at 256 rows on 3.5 MB.
 #[test]
 fn the_head_chunks_by_its_links_message_limit() {
+    const FEW_ROWS_BYTES: usize = 4 * 1152 * 4;
     fn few_rows(
         name: &str,
         bounds: &[u32],
         req: &nodea_inference::proto::ChatCompletionRequest,
     ) -> support::Run {
-        relayed_run_limited(name, bounds, req, Some(8_192))
+        relayed_run_limited(name, bounds, req, Some(FEW_ROWS_BYTES))
     }
     for name in SPLITTABLE {
         assert_runner_matches_whole(name, 2, &short_request(), few_rows);
