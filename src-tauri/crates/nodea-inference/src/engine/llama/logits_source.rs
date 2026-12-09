@@ -26,6 +26,12 @@ pub(super) trait LogitsSource {
     fn logits_ctx(&self) -> &LlamaContext<'_>;
     fn logits_at(&self) -> i32;
 
+    /// How many tokens of the last prefill's prompt were already in the KV
+    /// cache and not computed again; None for a source that never reuses one.
+    fn reused(&self) -> Option<u32> {
+        None
+    }
+
     /// Sample the next token from the most recent logits. The default samples
     /// the context directly; a stage-chain tail routes it through the public
     /// `StageSession::sample` so the in-process and distributed paths share the
@@ -51,10 +57,20 @@ pub(super) fn context_params(n_ctx: Option<u32>) -> LlamaContextParams {
 
 /// One llama context over the whole model. The decoder allocates it once, at
 /// load, and every request runs on it in turn.
+///
+/// The KV cache outlives the request (nodea #359): a prompt that starts with
+/// what the cache holds - the same conversation one turn later, or the next
+/// choice of the same request - computes only the rest. Output is the same as
+/// from an empty cache.
 pub(super) struct WholeModel<'m> {
     ctx: LlamaContext<'m>,
+    /// The model's sliding attention window; 0 when it has none.
+    n_swa: i32,
     pos: i32,
     logits_at: i32,
+    /// The tokens whose K and V are in the cache, at positions 0..len.
+    cached: Vec<LlamaToken>,
+    reused: u32,
 }
 
 impl<'m> WholeModel<'m> {
@@ -65,33 +81,69 @@ impl<'m> WholeModel<'m> {
             .map_err(|e| format!("Could not create a llama.cpp context: {e}"))?;
         Ok(Self {
             ctx,
+            n_swa: inner.model.n_swa(),
             pos: 0,
             logits_at: 0,
+            cached: Vec::new(),
+            reused: 0,
         })
     }
+
+    /// Keep the longest prefix of `prompt` the cache already holds, and drop
+    /// the rest of the cache. Returns how many tokens were kept: 0 when the
+    /// cache cannot be trimmed (a recurrent or hybrid model, such as LFM2,
+    /// whose state cannot be rolled back) or no longer holds what a sliding
+    /// window needs, in which case it is cleared.
+    fn keep_prefix(&mut self, prompt: &[LlamaToken]) -> usize {
+        // At least the last prompt token is decoded again: its logits are the
+        // first ones sampled.
+        let keep = common_prefix(&self.cached, prompt).min(prompt.len().saturating_sub(1));
+        let trimmed = keep > 0
+            && matches!(
+                self.ctx
+                    .clear_kv_cache_seq(Some(0), Some(keep as u32), None),
+                Ok(true)
+            )
+            && window_intact(self.ctx.memory_seq_pos_min(0), keep as i32, self.n_swa);
+        let keep = if trimmed { keep } else { 0 };
+        if keep == 0 {
+            self.ctx.clear_kv_cache();
+        }
+        self.cached.truncate(keep);
+        keep
+    }
+}
+
+/// How many leading tokens `a` and `b` share.
+pub(super) fn common_prefix(a: &[LlamaToken], b: &[LlamaToken]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Whether a cache trimmed to `keep` tokens, whose oldest position still held
+/// is `pos_min`, has what decoding from `keep` needs. A sliding-window layer
+/// drops positions older than its window; the next token attends to the
+/// `n_swa` before it, so those must still be there (llama-server's check).
+pub(super) fn window_intact(pos_min: i32, keep: i32, n_swa: i32) -> bool {
+    if n_swa <= 0 {
+        return pos_min <= 0;
+    }
+    pos_min <= (keep - n_swa).max(0)
 }
 
 impl LogitsSource for WholeModel<'_> {
     fn prefill(&mut self, prompt: &[LlamaToken]) -> Result<(), String> {
-        // The context outlives the request: start from an empty cache.
-        self.ctx.clear_kv_cache();
-        self.pos = 0;
-        let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
-        for chunk in prompt.chunks(N_BATCH as usize) {
-            batch.clear();
-            for (i, token) in chunk.iter().enumerate() {
-                let last = self.pos as usize + i + 1 == prompt.len();
-                batch
-                    .add(*token, self.pos + i as i32, &[0], last)
-                    .map_err(|e| format!("Could not batch the prompt: {e}"))?;
-            }
-            self.ctx
-                .decode(&mut batch)
-                .map_err(|e| format!("Could not decode the prompt: {e}"))?;
-            self.pos += chunk.len() as i32;
+        let keep = self.keep_prefix(prompt);
+        self.reused = keep as u32;
+        self.pos = keep as i32;
+        let result = self.decode_prompt(&prompt[keep..], prompt.len());
+        if result.is_err() {
+            // What reached the cache is unknown: start the next request clean.
+            self.ctx.clear_kv_cache();
+            self.cached.clear();
+        } else {
+            self.cached.extend_from_slice(&prompt[keep..]);
         }
-        self.logits_at = batch.n_tokens() - 1;
-        Ok(())
+        result
     }
 
     fn advance(&mut self, token: LlamaToken) -> Result<(), String> {
@@ -99,9 +151,12 @@ impl LogitsSource for WholeModel<'_> {
         batch
             .add(token, self.pos, &[0], true)
             .map_err(|e| format!("Could not batch a token: {e}"))?;
-        self.ctx
-            .decode(&mut batch)
-            .map_err(|e| format!("Decode failed: {e}"))?;
+        if let Err(e) = self.ctx.decode(&mut batch) {
+            self.ctx.clear_kv_cache();
+            self.cached.clear();
+            return Err(format!("Decode failed: {e}"));
+        }
+        self.cached.push(token);
         self.pos += 1;
         self.logits_at = 0;
         Ok(())
@@ -113,6 +168,33 @@ impl LogitsSource for WholeModel<'_> {
 
     fn logits_at(&self) -> i32 {
         self.logits_at
+    }
+
+    fn reused(&self) -> Option<u32> {
+        Some(self.reused)
+    }
+}
+
+impl WholeModel<'_> {
+    /// Decode `rest`, the end of a prompt of `prompt_len` tokens, from
+    /// `self.pos` on; only the very last token's logits are kept.
+    fn decode_prompt(&mut self, rest: &[LlamaToken], prompt_len: usize) -> Result<(), String> {
+        let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
+        for chunk in rest.chunks(N_BATCH as usize) {
+            batch.clear();
+            for (i, token) in chunk.iter().enumerate() {
+                let last = self.pos as usize + i + 1 == prompt_len;
+                batch
+                    .add(*token, self.pos + i as i32, &[0], last)
+                    .map_err(|e| format!("Could not batch the prompt: {e}"))?;
+            }
+            self.ctx
+                .decode(&mut batch)
+                .map_err(|e| format!("Could not decode the prompt: {e}"))?;
+            self.pos += chunk.len() as i32;
+        }
+        self.logits_at = batch.n_tokens() - 1;
+        Ok(())
     }
 }
 
@@ -221,4 +303,42 @@ fn threads() -> i32 {
     std::thread::available_parallelism()
         .map(|n| n.get() as i32)
         .unwrap_or(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(ids: &[i32]) -> Vec<LlamaToken> {
+        ids.iter().map(|&id| LlamaToken(id)).collect()
+    }
+
+    #[test]
+    fn the_common_prefix_stops_at_the_first_difference() {
+        assert_eq!(
+            common_prefix(&tokens(&[1, 2, 3, 4]), &tokens(&[1, 2, 9, 4])),
+            2
+        );
+        assert_eq!(common_prefix(&tokens(&[1, 2]), &tokens(&[1, 2, 3])), 2);
+        assert_eq!(common_prefix(&tokens(&[]), &tokens(&[1])), 0);
+        assert_eq!(common_prefix(&tokens(&[5]), &tokens(&[1])), 0);
+    }
+
+    #[test]
+    fn without_a_window_the_cache_must_start_at_zero() {
+        assert!(window_intact(0, 100, 0));
+        assert!(window_intact(-1, 100, 0), "an empty sequence");
+        assert!(!window_intact(10, 100, 0));
+    }
+
+    #[test]
+    fn a_sliding_window_needs_the_tokens_it_attends_to() {
+        // Window 512: decoding from 1000 needs positions 488 onwards.
+        assert!(window_intact(488, 1000, 512));
+        assert!(window_intact(0, 1000, 512));
+        assert!(!window_intact(489, 1000, 512));
+        // Inside the first window, nothing may have been dropped.
+        assert!(window_intact(0, 300, 512));
+        assert!(!window_intact(1, 300, 512));
+    }
 }

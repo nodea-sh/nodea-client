@@ -163,6 +163,10 @@ pub enum GenerationOutcome {
 pub struct GenerationUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// Of `prompt_tokens`, how many were already in the KV cache, left by the
+    /// request before, and not computed again (nodea #359). None when the
+    /// engine cannot reuse a cache (a pooled model).
+    pub cached_prompt_tokens: Option<u32>,
 }
 
 /// One callback invocation: a piece of text, and on the terminal one, the

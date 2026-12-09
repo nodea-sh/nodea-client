@@ -169,8 +169,9 @@ fn a_cancelled_or_failed_request_leaves_the_context_usable() {
     assert_eq!(run(&model, &short).text(0), expected, "after a failure");
 }
 
-/// n > 1 runs its choices on the one context, each from an empty cache: a
-/// greedy request gives every choice the same text.
+/// n > 1 runs its choices on the one context, the later ones reusing the
+/// prompt the first left in the cache: a greedy request still gives every
+/// choice the same text.
 #[test]
 fn every_choice_starts_from_an_empty_cache() {
     let Some(path) = model_path("smoke") else {
@@ -186,4 +187,147 @@ fn every_choice_starts_from_an_empty_cache() {
     assert_invariants(&request, &run);
     assert_eq!(run.text(1), run.text(0));
     assert_eq!(run.text(2), run.text(0));
+}
+
+fn turn(messages: &str, max_tokens: u32) -> nodea_inference::proto::ChatCompletionRequest {
+    req(&format!(
+        r#"{{"messages":{messages},"max_tokens":{max_tokens},"temperature":0}}"#
+    ))
+}
+
+fn json(text: &str) -> String {
+    serde_json::to_string(text).unwrap()
+}
+
+/// The first visible token's logprob entry: token and log probability.
+fn first_logprob(run: &support::Run) -> (String, f64) {
+    let entry: serde_json::Value = run
+        .messages
+        .iter()
+        .find_map(|m| m.logprobs.as_deref())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .expect("a logprob");
+    (
+        entry["token"].as_str().unwrap().to_string(),
+        entry["logprob"].as_f64().unwrap(),
+    )
+}
+
+/// The next turn of a conversation starts with everything the previous one
+/// left in the cache: only the new part is computed. `reuses` is whether this
+/// architecture can trim its cache at all (a hybrid recurrent model, LFM2,
+/// cannot).
+///
+/// The reused K/V of the first reply were computed a token at a time, a fresh
+/// model computes them in one batch, and llama.cpp's batched kernels round
+/// differently: the logits agree to rounding, not to the bit, so a long greedy
+/// reply may part ways at a near-tie (as with llama-server's prompt cache).
+/// What is checked is the next token and its probability. Prompts end in
+/// `/no_think`, Qwen3's switch, so its first tokens are not hidden reasoning.
+fn the_next_turn_reuses_the_cache(name: &str, reuses: bool) {
+    let Some(path) = model_path(name) else {
+        return;
+    };
+    let first = turn(
+        r#"[{"role":"user","content":"Tell me about the sea. /no_think"}]"#,
+        16,
+    );
+    let model = load(&path, FIXTURE_LOAD.n_ctx);
+    let one = run(&model, &first);
+    let second = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"Tell me about the sea. /no_think"}},
+               {{"role":"assistant","content":{}}},
+               {{"role":"user","content":"And the sky? /no_think"}}],
+            "max_tokens":8,"temperature":0,"logprobs":true}}"#,
+        json(&one.text(0))
+    ));
+
+    let two = run(&model, &second);
+    let fresh = run(&load(&path, FIXTURE_LOAD.n_ctx), &second);
+
+    assert_invariants(&second, &two);
+    let (token, logprob) = first_logprob(&two);
+    let (fresh_token, fresh_logprob) = first_logprob(&fresh);
+    assert_eq!(token, fresh_token, "{name}: reuse changed the next token");
+    // How far batching alone moves a logprob, measured on these fixtures:
+    // ~0.02 for SmolLM2 and Qwen3; for Gemma 3 0.07 between CPU and Metal on
+    // the same fresh prompt, and up to 0.23 between one batch and another.
+    assert!(
+        (logprob - fresh_logprob).abs() < 0.35,
+        "{name}: logprob {logprob} vs {fresh_logprob} fresh"
+    );
+    let usage = two.usage();
+    assert_eq!(usage.prompt_tokens, fresh.usage().prompt_tokens);
+    let cached = usage
+        .cached_prompt_tokens
+        .expect("a whole model reports reuse");
+    if reuses {
+        // At least the first turn's prompt was still there.
+        assert!(
+            cached >= one.usage().prompt_tokens - 1,
+            "{name}: reused {cached} of {}",
+            usage.prompt_tokens
+        );
+        assert!(cached < usage.prompt_tokens);
+    } else {
+        assert_eq!(cached, 0, "{name}");
+    }
+    // A fresh model has nothing to reuse.
+    assert_eq!(fresh.usage().cached_prompt_tokens, Some(0));
+}
+
+#[test]
+fn the_next_turn_reuses_the_cache_smollm2() {
+    the_next_turn_reuses_the_cache("smoke", true);
+}
+
+#[test]
+fn the_next_turn_reuses_the_cache_qwen3() {
+    the_next_turn_reuses_the_cache("tools", true);
+}
+
+#[test]
+fn the_next_turn_reuses_the_cache_gemma3_sliding_window() {
+    the_next_turn_reuses_the_cache("gemma3", true);
+}
+
+#[test]
+fn a_hybrid_recurrent_model_starts_afresh_lfm2() {
+    the_next_turn_reuses_the_cache("lfm2", false);
+}
+
+#[test]
+fn the_same_request_again_recomputes_only_its_last_token() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let model = load(&path, FIXTURE_LOAD.n_ctx);
+    let request = turn(r#"[{"role":"user","content":"Hi"}]"#, 8);
+
+    let one = run(&model, &request);
+    let two = run(&model, &request);
+
+    assert_eq!(two.text(0), one.text(0));
+    let prompt = two.usage().prompt_tokens;
+    assert_eq!(two.usage().cached_prompt_tokens, Some(prompt - 1));
+}
+
+#[test]
+fn a_shorter_unrelated_prompt_answers_as_on_a_fresh_model() {
+    let Some(path) = model_path("tools") else {
+        return;
+    };
+    let long = turn(
+        r#"[{"role":"user","content":"Write a long poem about mountains and rivers."}]"#,
+        32,
+    );
+    let short = turn(r#"[{"role":"user","content":"2+2?"}]"#, 8);
+    let expected = run(&load(&path, FIXTURE_LOAD.n_ctx), &short).text(0);
+
+    let model = load(&path, FIXTURE_LOAD.n_ctx);
+    run(&model, &long);
+    let after = run(&model, &short);
+
+    assert_eq!(after.text(0), expected);
+    assert!(after.usage().cached_prompt_tokens.unwrap() < after.usage().prompt_tokens);
 }

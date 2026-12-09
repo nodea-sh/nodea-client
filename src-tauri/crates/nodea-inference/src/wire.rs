@@ -18,8 +18,7 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
         usage: update.usage.map(|usage| Usage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
-            // Set once requests reuse the KV cache (nodea #359, N3).
-            cached_prompt_tokens: None,
+            cached_prompt_tokens: usage.cached_prompt_tokens,
         }),
         finish_reason: update.finish_reason.clone(),
         error: None,
@@ -85,6 +84,7 @@ mod tests {
             usage: Some(GenerationUsage {
                 prompt_tokens: 11,
                 completion_tokens: 7,
+                cached_prompt_tokens: Some(9),
             }),
             tool_calls: Some("[]".to_string()),
             logprobs: Some("{}".to_string()),
@@ -96,7 +96,9 @@ mod tests {
         assert_eq!(message.text, "hi");
         assert!(message.last);
         assert_eq!(message.choice_index, Some(2));
-        assert_eq!(message.usage.unwrap().prompt_tokens, 11);
+        let usage = message.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 11);
+        assert_eq!(usage.cached_prompt_tokens, Some(9));
         assert_eq!(message.tool_calls.as_deref(), Some("[]"));
         assert_eq!(message.logprobs.as_deref(), Some("{}"));
         assert_eq!(message.error, None);
