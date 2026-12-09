@@ -80,7 +80,7 @@ jobs:
       - name: Install base tooling
         run: |
           apt-get update
-          apt-get install -y build-essential cmake clang libclang-dev git curl ca-certificates pkg-config libssl-dev
+          apt-get install -y build-essential cmake clang libclang-dev git curl ca-certificates pkg-config libssl-dev python3
 
       - uses: actions/checkout@v4
 
@@ -110,6 +110,17 @@ jobs:
         env:
           NODEA_REQUIRE_TEST_MODELS: '1'
         run: cargo test -p nodea-inference
+
+      # The harness bench_compare.py drives: one short run proves it still
+      # builds against the crate's API and writes the JSON the script reads.
+      # Only `decode`: this is a debug build on the CPU, where the long-prompt
+      # scenarios take minutes.
+      - name: nodea-bench smoke run
+        working-directory: src-tauri
+        run: |
+          cargo run -p nodea-inference --bin nodea-bench -- --model smoke \
+            --scenarios decode --repeats 1 --warmup 0 --out ../bench-smoke.json
+          python3 ../scripts/bench_compare.py report --base ../bench-smoke.json --head ../bench-smoke.json
 
       - name: Disk usage
         if: always()

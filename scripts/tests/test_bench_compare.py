@@ -1,0 +1,168 @@
+"""Tests for the report half of scripts/bench_compare.py.
+
+The report decides whether a branch made inference faster, slower or changed
+its output. A wrong verdict here sends a regression to main or holds back a
+real improvement, so the noise rule and the output check are pinned.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import bench_compare  # noqa: E402
+
+
+def result(label: str, decode: list[float], hashes: list[str] | None = None, errors: int = 0) -> dict:
+    """A nodea-bench result with one `decode` scenario, one run per value."""
+    hashes = hashes or ["aaaa"] * len(decode)
+    return {
+        "schema": bench_compare.SCHEMA,
+        "label": label,
+        "model": {"name": "tools", "file": "Qwen3-0.6B-Q4_K_M.gguf"},
+        "load": {"n_ctx": 8192, "n_gpu_layers": 999, "load_s": 1.0},
+        "machine": {"cpu": "Test CPU", "total_memory_mb": 16384, "os": "macos", "arch": "aarch64"},
+        "repeats": len(decode),
+        "warmup": 1,
+        "scenarios": [
+            {
+                "name": "decode",
+                "runs": [
+                    {
+                        "decode_tps": value,
+                        "wall_s": 256 / value,
+                        "peak_rss_mb": 1000,
+                        "errors": errors,
+                        "requests": [{"output_sha": sha}],
+                    }
+                    for value, sha in zip(decode, hashes)
+                ],
+            }
+        ],
+    }
+
+
+def row(report: str, scenario: str, label: str) -> list[str]:
+    for line in report.splitlines():
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if cells[:2] == [scenario, label]:
+            return cells
+    raise AssertionError(f"no row {scenario}/{label} in\n{report}")
+
+
+def test_a_steady_speedup_is_better():
+    report = bench_compare.render_report(
+        [result("main", [100, 101, 99])], [result("feat", [130, 131, 129])]
+    )
+    cells = row(report, "decode", "decode tok/s")
+    assert cells[2:] == ["100", "130", "+30.0%", "better"]
+
+
+def test_raw_speed_scenarios_show_only_their_rate_and_memory():
+    report = bench_compare.render_report([result("main", [100])], [result("feat", [130])])
+    with pytest.raises(AssertionError):
+        row(report, "decode", "wall s")
+    row(report, "decode", "peak RSS MB")
+
+
+def test_a_slowdown_is_worse():
+    report = bench_compare.render_report([result("main", [100, 100])], [result("feat", [80, 80])])
+    assert row(report, "decode", "decode tok/s")[-1] == "WORSE"
+
+
+def test_a_change_within_the_spread_is_noise():
+    # Base ranges 80-120 (20% noise): a 10% gain proves nothing.
+    report = bench_compare.render_report([result("main", [80, 100, 120])], [result("feat", [110, 110, 110])])
+    assert row(report, "decode", "decode tok/s")[-1] == "~"
+
+
+def test_a_tiny_change_is_noise_even_when_steady():
+    report = bench_compare.render_report([result("main", [100, 100])], [result("feat", [102, 102])])
+    assert row(report, "decode", "decode tok/s")[-1] == "~"
+
+
+def test_rounds_that_disagree_are_noise():
+    # Steady within each process, but the two base processes differ by 20%.
+    base = [result("main", [90, 90]), result("main", [110, 110])]
+    head = [result("feat", [110, 110]), result("feat", [110, 110])]
+    report = bench_compare.render_report(base, head)
+    assert row(report, "decode", "decode tok/s")[-1] == "~"
+
+
+def test_memory_needs_ten_percent_to_count():
+    base, head = result("main", [100, 100]), result("feat", [100, 100])
+    for run in base["scenarios"][0]["runs"]:
+        run["peak_rss_mb"] = 1000
+    for run in head["scenarios"][0]["runs"]:
+        run["peak_rss_mb"] = 1060
+    report = bench_compare.render_report([base], [head])
+    assert row(report, "decode", "peak RSS MB")[-1] == "~"
+
+
+def test_rounds_are_pooled_per_side():
+    base = [result("main", [100, 100]), result("main", [100, 100])]
+    head = [result("feat", [150, 150]), result("feat", [150, 150])]
+    report = bench_compare.render_report(base, head)
+    assert "2 rounds x 2 repeats" in report
+    assert row(report, "decode", "decode tok/s")[-1] == "better"
+
+
+def test_same_outputs_are_reported_same():
+    report = bench_compare.render_report([result("main", [100])], [result("feat", [100])])
+    assert "- decode: same" in report
+
+
+def test_changed_outputs_are_flagged():
+    report = bench_compare.render_report(
+        [result("main", [100, 100], ["aaaa", "bbbb"])], [result("feat", [100, 100], ["aaaa", "cccc"])]
+    )
+    assert "- decode: CHANGED in 1 of 2 requests" in report
+
+
+def test_outputs_compare_by_session_not_by_set():
+    # Run 0 and run 1 use different sessions, so their outputs differ
+    # legitimately; swapping them between sides is a change.
+    report = bench_compare.render_report(
+        [result("main", [100, 100], ["aaaa", "bbbb"])], [result("feat", [100, 100], ["bbbb", "aaaa"])]
+    )
+    assert "CHANGED in 2 of 2" in report
+
+
+def test_a_side_that_disagrees_with_itself_is_not_a_change():
+    base = [result("main", [100], ["aaaa"]), result("main", [100], ["zzzz"])]
+    head = [result("feat", [100], ["aaaa"]), result("feat", [100], ["aaaa"])]
+    report = bench_compare.render_report(base, head)
+    assert "- decode: same; 1 of 1 requests vary between runs" in report
+
+
+def test_failed_requests_are_listed():
+    report = bench_compare.render_report([result("main", [100])], [result("feat", [100], errors=2)])
+    assert "- decode: 2 failed requests on head" in report
+
+
+def test_different_models_are_refused():
+    head = result("feat", [100])
+    head["model"]["file"] = "other.gguf"
+    with pytest.raises(bench_compare.BenchError, match="different models"):
+        bench_compare.render_report([result("main", [100])], [head])
+
+
+def test_a_result_from_another_schema_is_refused(tmp_path: Path):
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps({**result("main", [100]), "schema": 0}))
+    with pytest.raises(bench_compare.BenchError, match="schema"):
+        bench_compare.load_results([path])
+
+
+def test_report_command_reads_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    base, head = tmp_path / "base.json", tmp_path / "head.json"
+    base.write_text(json.dumps(result("main", [100])))
+    head.write_text(json.dumps(result("feat", [200])))
+    assert bench_compare.main(["report", "--base", str(base), "--head", str(head)]) == 0
+    out = capsys.readouterr().out
+    assert "**base**: main" in out and "**head**: feat" in out

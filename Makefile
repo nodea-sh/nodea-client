@@ -4,7 +4,7 @@
 
 .PHONY: help install install-rust install-node test test-rust test-integration test-all \
         build build-frontend dev clean format check check-rust \
-        fetch-test-models test-inference infer
+        fetch-test-models test-inference infer bench bench-compare
 
 # Default target
 .DEFAULT_GOAL := help
@@ -47,6 +47,13 @@ test-inference: ## Run the inference crate's tests, failing if a test model is m
 infer: ## Run one request through the engine: make infer MODEL=tools REQ=crates/nodea-inference/examples/requests/tools-weather.json
 	cd src-tauri && cargo run -p nodea-inference --bin nodea-infer -- --model $(or $(MODEL),smoke) \
 		$(if $(REQ),--request $(REQ),--prompt "Hello") --format pretty $(ARGS)
+
+bench: ## Benchmark this tree as JSON: make bench MODEL=tools [ARGS="--scenarios decode"]
+	cd src-tauri && cargo run --release -p nodea-inference --bin nodea-bench $(if $(filter Darwin,$(shell uname -s)),--features metal) -- \
+		--model $(or $(MODEL),tools) $(ARGS)
+
+bench-compare: ## Benchmark the working tree against a base: make bench-compare MODEL=tools [BASE=main] [ARGS=...]
+	scripts/bench_compare.py run --model $(or $(MODEL),tools) --base $(or $(BASE),main) $(ARGS)
 
 test-unit: ## Run only Rust unit tests
 	@echo "🧪 Running unit tests..."
