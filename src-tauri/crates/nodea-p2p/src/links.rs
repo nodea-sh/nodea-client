@@ -456,11 +456,7 @@ impl PeerLinks {
         conn.outgoing.fetch_add(1, Ordering::SeqCst);
         conn.touch();
         let hold = StreamHold(conn.clone());
-        let (mut send, mut recv) = conn
-            .conn
-            .open_bi()
-            .await
-            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+        let (mut send, mut recv) = conn.conn.open_bi().await.map_err(|e| lost(&conn, e))?;
         let header = StreamHeader {
             purpose: purpose.to_string(),
             context,
@@ -470,7 +466,7 @@ impl PeerLinks {
         };
         frame::write_msg(&mut send, &header)
             .await
-            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+            .map_err(|e| lost(&conn, e))?;
         let accept: StreamAccept = match tokio::time::timeout(
             inner.cfg.accept_timeout,
             frame::read_msg(&mut recv, HEADER_MAX),
@@ -488,7 +484,7 @@ impl PeerLinks {
                         code,
                         message: String::new(),
                     },
-                    None => LinkError::Unreachable(e.to_string()),
+                    None => lost(&conn, e),
                 })
             }
             Ok(Ok(accept)) => accept,
@@ -742,6 +738,15 @@ fn transport_config(cfg: &Config) -> quinn::TransportConfig {
         ))
         .keep_alive_interval(Some(cfg.keep_alive));
     t
+}
+
+/// A stream on `conn` failed: unreachable, with why the connection closed
+/// when it did (a code and a reason, never stream contents).
+fn lost(conn: &Conn, e: impl std::fmt::Display) -> LinkError {
+    LinkError::Unreachable(match conn.conn.close_reason() {
+        Some(reason) => format!("{e} ({reason})"),
+        None => e.to_string(),
+    })
 }
 
 /// The reset code in a frame error, if the peer reset the stream.
