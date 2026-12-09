@@ -509,6 +509,9 @@ message PeerLink {
 message PoolLinks {
   string pool_id = 1;
   repeated PoolHop hops = 2;
+  // POOL_DIRECT_WRITE_TIMEOUT_MS: how long a stage frame write may wait
+  // before the member reports pool_backpressure (§4.5). 0: the node's default.
+  uint32 write_timeout_ms = 3;
 }
 
 message PoolHop {

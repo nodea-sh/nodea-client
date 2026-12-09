@@ -15,9 +15,14 @@ use nodea_p2p::{AllowEntry, AllowGuard, CandidateSource, LinkState, PeerLinks, W
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The purpose stage traffic travels on (§4.4).
 pub const POOL_STAGE: &str = "pool_stage/1";
+
+/// A stage frame write waits at most this long unless `PoolLinks` says
+/// otherwise (§4.5, POOL_DIRECT_WRITE_TIMEOUT_MS).
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// What an incoming hop's allow entry is scoped to: the pool and the
 /// receiving member's position.
@@ -44,6 +49,7 @@ struct Incoming {
 struct Pool {
     outgoing: Option<Outgoing>,
     incoming: Vec<Incoming>,
+    write_timeout: Option<Duration>,
 }
 
 /// One incoming hop, as `incoming` lists it: peer, its key, purpose, context.
@@ -59,7 +65,11 @@ impl PoolLinkTable {
     /// link already knows it.
     pub fn apply(&self, links: &PeerLinks, msg: PoolLinks) -> Option<PoolLinkStatus> {
         let holder = format!("pool:{}", msg.pool_id);
-        let mut next = Pool::default();
+        let mut next = Pool {
+            write_timeout: (msg.write_timeout_ms > 0)
+                .then(|| Duration::from_millis(msg.write_timeout_ms as u64)),
+            ..Pool::default()
+        };
         for hop in &msg.hops {
             let Ok(pin) = <[u8; 32]>::try_from(hop.peer_spki_sha256.as_slice()) else {
                 eprintln!(
@@ -155,6 +165,15 @@ impl PoolLinkTable {
         let pools = self.pools.lock().unwrap();
         let o = pools.get(pool_id)?.outgoing.as_ref()?;
         Some((o.peer.clone(), o.to_position))
+    }
+
+    /// How long a stage frame write may wait in `pool_id`.
+    pub fn write_timeout(&self, pool_id: &str) -> Duration {
+        let pools = self.pools.lock().unwrap();
+        pools
+            .get(pool_id)
+            .and_then(|p| p.write_timeout)
+            .unwrap_or(DEFAULT_WRITE_TIMEOUT)
     }
 
     /// Who may open `pool_stage/1` to this member in `pool_id`.

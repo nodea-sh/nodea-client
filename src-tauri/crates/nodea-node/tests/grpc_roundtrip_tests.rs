@@ -442,6 +442,7 @@ async fn pool_links_are_recognised_over_the_wire() {
     use nodea_node::protocol::P2pMessage;
     let links = PoolLinks {
         pool_id: "pool-1".to_string(),
+        write_timeout_ms: 5000,
         hops: vec![
             PoolHop {
                 to_position: 1,

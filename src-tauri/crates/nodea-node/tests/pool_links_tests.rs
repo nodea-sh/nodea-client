@@ -61,6 +61,7 @@ async fn links_for(me: &Node, my_position: u32, peer: &Node, pin: Vec<u8>) -> Po
     let _ = me;
     PoolLinks {
         pool_id: "pool-1".into(),
+        write_timeout_ms: 1500,
         hops: vec![
             PoolHop {
                 to_position: peer_position,
@@ -188,6 +189,7 @@ async fn an_empty_list_withdraws_everything_for_the_pool() {
         n.rt.handle(P2pMessage::PoolLinks(PoolLinks {
             pool_id: "pool-1".into(),
             hops: vec![],
+            write_timeout_ms: 0,
         }))
         .await;
     }
@@ -227,6 +229,7 @@ async fn links_for_other_pools_are_kept_apart() {
     a.rt.handle(P2pMessage::PoolLinks(PoolLinks {
         pool_id: "pool-1".into(),
         hops: vec![],
+        write_timeout_ms: 0,
     }))
     .await;
     assert_eq!(a.rt.pool_links().outgoing("pool-1"), None);
@@ -235,4 +238,22 @@ async fn links_for_other_pools_are_kept_apart() {
         Some(("dev-b".to_string(), 1))
     );
     assert_eq!(a.rt.links().await.unwrap().allow_entries(), 1);
+}
+
+#[tokio::test]
+async fn each_pool_keeps_its_write_timeout_and_zero_means_the_default() {
+    let a = node("dev-a").await;
+    let b = node("dev-b").await;
+    let mut links = links_for(&a, 0, &b, b.key.spki_sha256().to_vec()).await;
+    a.rt.handle(P2pMessage::PoolLinks(links.clone())).await;
+    assert_eq!(
+        a.rt.pool_links().write_timeout("pool-1"),
+        Duration::from_millis(1500)
+    );
+    links.write_timeout_ms = 0;
+    a.rt.handle(P2pMessage::PoolLinks(links)).await;
+    assert_eq!(
+        a.rt.pool_links().write_timeout("pool-1"),
+        nodea_node::pool_links::DEFAULT_WRITE_TIMEOUT
+    );
 }
