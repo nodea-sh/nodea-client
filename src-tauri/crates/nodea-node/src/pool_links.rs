@@ -197,6 +197,23 @@ impl PoolLinkTable {
             .unwrap_or_default()
     }
 
+    /// The next member refused this member's stage stream in `pool_id`
+    /// (`reason` is the refusal code's name): the hop is down, and the
+    /// backend re-sends the hop when it hears why (§4.7).
+    pub fn refused(&self, pool_id: &str, reason: &str) -> Option<PoolLinkStatus> {
+        let mut pools = self.pools.lock().unwrap();
+        let o = pools.get_mut(pool_id)?.outgoing.as_mut()?;
+        let code = LinkStateMsg::Down as i32;
+        o.reported = Some((code, Some(reason.to_string())));
+        Some(PoolLinkStatus {
+            pool_id: pool_id.to_string(),
+            to_position: o.to_position,
+            state: code,
+            down_reason: Some(reason.to_string()),
+            rtt_p50_us: 0,
+        })
+    }
+
     /// A request on `pool_id`'s outgoing hop failed and the backend marked it
     /// down: report the link's state again on the next check.
     pub fn forget_reported(&self, pool_id: &str) {

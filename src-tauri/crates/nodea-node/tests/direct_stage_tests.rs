@@ -684,3 +684,44 @@ fn the_codes_are_the_backends() {
     assert_eq!(POOL_LINK_FAILED, "pool_link_failed");
     assert_eq!(POOL_BACKPRESSURE, "pool_backpressure");
 }
+
+#[tokio::test]
+async fn a_refused_stage_stream_reports_the_hop_down_with_why() {
+    // The tail never got its incoming hop: it refuses the head's stream, and
+    // the head tells the backend why, so the hop can be sent again (§4.7).
+    let mut head = node("dev-head").await;
+    let tail = node("dev-tail").await;
+    let mut to_tail = links_for(1, &head, 2000).await;
+    to_tail
+        .hops
+        .retain(|h| h.direction == pool_hop::Direction::Outgoing as i32);
+    head.rt
+        .handle(P2pMessage::PoolLinks(links_for(0, &tail, 2000).await))
+        .await;
+    tail.rt.handle(P2pMessage::PoolLinks(to_tail)).await;
+    let up = next(&mut head.rx, |m| match m {
+        Msg::PoolLinkStatus(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(up.state, LinkState::Up as i32);
+
+    let script = Script::default();
+    router(&head, &script)
+        .route(classify(chat("r1", PoolRole::Head, StageTransport::Direct)))
+        .await;
+
+    let down = next(&mut head.rx, |m| match m {
+        Msg::PoolLinkStatus(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        (down.pool_id.as_str(), down.to_position, down.state),
+        (POOL, 1, LinkState::Down as i32)
+    );
+    assert_eq!(down.down_reason.as_deref(), Some("not_allowed"));
+    let failure = stage_error(&mut head.rx).await;
+    assert_eq!(failure.error_code.as_deref(), Some(POOL_LINK_FAILED));
+    drop(tail);
+}

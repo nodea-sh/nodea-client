@@ -23,7 +23,7 @@ use crate::stage::{
 use nodea_inference::slice::{StageEmit, StageInput, StageLink, DIRECT_MAX_STAGE_MESSAGE_BYTES};
 use nodea_p2p::frame::{self, FrameError};
 use nodea_p2p::links::{BoxFuture, PeerStream, StreamHandler};
-use nodea_p2p::{codes, AllowEntry, PeerLinks};
+use nodea_p2p::{codes, AllowEntry, LinkError, PeerLinks};
 use nodea_proto::StreamHeader;
 use prost::Message;
 use std::sync::{mpsc, Arc};
@@ -164,6 +164,8 @@ impl DirectLink {
                     outbox: outbox.clone(),
                     device_id: device_id.to_string(),
                     request_id: request_id.to_string(),
+                    table: deps.table.clone(),
+                    pool_id: target.pool_id.clone(),
                 }));
             }
             None => failure.set(
@@ -272,6 +274,8 @@ struct Writer {
     outbox: Outbox,
     device_id: String,
     request_id: String,
+    table: PoolLinkTable,
+    pool_id: String,
 }
 
 /// Open the stream, write each frame within the timeout, then FIN when the
@@ -287,6 +291,19 @@ async fn write_loop(mut w: Writer) {
     let mut stream = match opened {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
+            // A refusal means the peer lacks its half of the hop: say so, so
+            // the backend re-sends the hop to both of us (§4.7).
+            if let LinkError::Refused { code, .. } = &e {
+                if matches!(*code, codes::NOT_ALLOWED | codes::SCOPE_REFUSED) {
+                    if let Some(status) = w.table.refused(&w.pool_id, codes::name(*code)) {
+                        let message = crate::stage::envelope(
+                            &w.device_id,
+                            stream_events_request::Msg::PoolLinkStatus(status),
+                        );
+                        let _ = w.outbox.send(message).await;
+                    }
+                }
+            }
             w.failure.set(
                 Some(POOL_LINK_FAILED),
                 format!("could not open the stage stream to {}: {e}", w.peer),
