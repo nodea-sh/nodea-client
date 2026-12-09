@@ -292,9 +292,9 @@ function poolHero(node: NodeState, pool: PoolInfo): { title: React.ReactNode; bo
             {pool.others.length > 0 && `, with ${joinNames(pool.others)}`}
           </>
         ),
-        body: node.loadMs !== undefined
+        body: (node.loadMs !== undefined
           ? `Layers ${pool.firstLayer}–${pool.lastLayer}, loaded in ${formatDuration(node.loadMs)}.`
-          : `Layers ${pool.firstLayer}–${pool.lastLayer} are loaded.`,
+          : `Layers ${pool.firstLayer}–${pool.lastLayer} are loaded.`) + (pool.link ? ` ${pool.link}.` : ''),
       }
     default:
       return null

@@ -57,6 +57,24 @@ interface PoolView {
   status: string
   tokens_per_second: number | null
   members: PoolMemberView[]
+  /** Direct links between members (P2P project 1, US-069); absent from a
+   * backend without them. */
+  link_mode?: 'direct' | 'relay'
+  link_pinned?: boolean
+  hops?: PoolHop[]
+}
+
+// One hop of stage traffic, member `from_position` to `to_position`.
+interface PoolHop {
+  from_position: number
+  to_position: number
+  /** up | down | unknown | none (the pool uses no direct links) */
+  link: string
+  /** ethernet | wifi | thunderbolt | other, when up */
+  medium: string | null
+  rtt_us: number | null
+  /** Why it is not direct, when it is not */
+  reason: string | null
 }
 
 // A model the organization can add (GET /v1/model-catalog).
@@ -699,6 +717,7 @@ export type {
   ApiKeyResponse,
   OrgModel,
   PoolView,
+  PoolHop,
   PoolMemberView,
   FleetPool,
   CatalogModel,
