@@ -2,7 +2,7 @@
 
 mod support;
 
-use nodea_inference::{GenerationOutcome, LoadOptions, Model};
+use nodea_inference::{GenerationOutcome, KvCacheType, LoadOptions, Model};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::{assert_invariants, model, model_path, req, rt, run, run_with, FIXTURE_LOAD};
@@ -100,6 +100,35 @@ fn unload_then_load_again() {
     let second = rt().block_on(Model::load(&path, FIXTURE_LOAD)).unwrap();
     let run_two = run(&second, &request);
     assert_invariants(&request, &run_two);
+}
+
+#[test]
+fn a_q8_0_kv_cache_generates() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                kv_cache: KvCacheType::Q8_0,
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap();
+    let request = req(
+        r#"{"messages":[{"role":"user","content":"Name three colours."}],"max_tokens":16,"temperature":0}"#,
+    );
+
+    let run = run(&model, &request);
+
+    assert_invariants(&request, &run);
+    assert_eq!(run.outcome, Ok(GenerationOutcome::Completed));
+    assert!(
+        run.messages.iter().any(|m| !m.text.is_empty()),
+        "{:#?}",
+        run.messages
+    );
 }
 
 #[test]

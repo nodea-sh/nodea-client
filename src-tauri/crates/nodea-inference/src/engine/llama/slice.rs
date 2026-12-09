@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use super::backend;
 use super::chat::ChatInputs;
+use super::context::ContextSettings;
 pub use super::distributed::{
     generate_tail_streaming, prefill_chunk_tokens, run_head, run_middle, StageEmit, StageInput,
     StageLink, MAX_STAGE_MESSAGE_BYTES, PREFILL_CHUNK_TOKENS,
@@ -182,6 +183,7 @@ pub struct ModelSlice {
     templates: Option<ChatTemplates>,
     info: SliceInfo,
     n_ctx: u32,
+    context: ContextSettings,
 }
 
 impl ModelSlice {
@@ -287,11 +289,13 @@ fn load_blocking(
     // The template lives in the header KVs, so even a non-head slice carries
     // it; building it here is cheap and keeps `prepare` a pure session call.
     let templates = ChatTemplates::from_model(&model, None).ok();
+    let context = ContextSettings::new(&model, &opts);
     Ok(ModelSlice {
         model: Arc::new(model),
         templates,
         info,
         n_ctx,
+        context,
     })
 }
 
@@ -353,15 +357,12 @@ impl<'s> StageSession<'s> {
             ]))))
         };
 
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get() as i32)
-            .unwrap_or(4);
-        let params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(n_ctx))
-            .with_n_batch(N_BATCH)
-            .with_n_ubatch(N_BATCH)
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
+        let params = slice.context.apply(
+            LlamaContextParams::default()
+                .with_n_ctx(NonZeroU32::new(n_ctx))
+                .with_n_batch(N_BATCH)
+                .with_n_ubatch(N_BATCH),
+        );
         let params = match capture {
             // SAFETY: `capture` is a heap allocation that stays put and
             // outlives the context (see `Drop`), read only between forwards.

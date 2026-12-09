@@ -416,7 +416,7 @@ fn splittable_models_load_as_slices() {
                 LayerRange::all(),
                 LoadOptions {
                     n_ctx: 2048,
-                    n_gpu_layers: 0,
+                    ..support::FIXTURE_LOAD
                 },
             ))
             .unwrap_or_else(|e| panic!("{name} should load as a slice: {e}"));

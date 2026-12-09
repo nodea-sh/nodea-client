@@ -42,16 +42,17 @@ pub(super) struct WholeModel<'m> {
     ctx: LlamaContext<'m>,
     pos: i32,
     logits_at: i32,
+    /// The one-token batch `advance` refills every step.
+    step: LlamaBatch,
 }
 
 impl<'m> WholeModel<'m> {
     pub(super) fn new(inner: &'m Inner) -> Result<Self, String> {
-        let threads = threads();
-        let params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(inner.n_ctx))
-            .with_n_batch(N_BATCH)
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
+        let params = inner.context.apply(
+            LlamaContextParams::default()
+                .with_n_ctx(NonZeroU32::new(inner.n_ctx))
+                .with_n_batch(N_BATCH),
+        );
         let ctx = inner
             .model
             .new_context(backend(), params)
@@ -60,6 +61,7 @@ impl<'m> WholeModel<'m> {
             ctx,
             pos: 0,
             logits_at: 0,
+            step: LlamaBatch::new(1, 1),
         })
     }
 }
@@ -85,12 +87,12 @@ impl LogitsSource for WholeModel<'_> {
     }
 
     fn advance(&mut self, token: LlamaToken) -> Result<(), String> {
-        let mut batch = LlamaBatch::new(1, 1);
-        batch
+        self.step.clear();
+        self.step
             .add(token, self.pos, &[0], true)
             .map_err(|e| format!("Could not batch a token: {e}"))?;
         self.ctx
-            .decode(&mut batch)
+            .decode(&mut self.step)
             .map_err(|e| format!("Decode failed: {e}"))?;
         self.pos += 1;
         self.logits_at = 0;
@@ -205,10 +207,4 @@ impl LogitsSource for SplitModel<'_> {
             .map(|s| LlamaToken(s.token as i32))
             .map_err(|e| e.to_string())
     }
-}
-
-fn threads() -> i32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as i32)
-        .unwrap_or(4)
 }

@@ -320,8 +320,10 @@ async fn handle_chat_completion<E: NodeEvents>(
                 device_id: device_id_clone.clone(),
             };
 
-            // Debug: Log token being sent
-            println!("{}", describe_token_update(&request_id_clone, &update));
+            // One line per choice, not per token: stdout is not free.
+            if update.is_last {
+                println!("{}", describe_token_update(&request_id_clone, &update));
+            }
 
             // Send the message through the gRPC channel
             // Use block_in_place to safely block from within the runtime
@@ -329,9 +331,8 @@ async fn handle_chat_completion<E: NodeEvents>(
             #[allow(clippy::result_large_err)]
             let send_result = tokio::task::block_in_place(|| tx_clone.blocking_send(request));
 
-            match send_result {
-                Ok(_) => println!("✓ Token sent successfully"),
-                Err(ref e) => println!("✗ Failed to send token: {}", e),
+            if let Err(ref e) = send_result {
+                eprintln!("✗ Failed to send token: {}", e);
             }
 
             send_result.map_err(|e| format!("Failed to send generated text: {}", e))?;

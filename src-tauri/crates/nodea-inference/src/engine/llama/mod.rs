@@ -1,6 +1,7 @@
 //! The llama.cpp engine, through `llama-cpp-4`.
 
 mod chat;
+mod context;
 mod distributed;
 mod generate;
 mod logits_source;
@@ -95,6 +96,7 @@ pub(super) struct Inner {
     model: LlamaModel,
     templates: ChatTemplates,
     n_ctx: u32,
+    context: context::ContextSettings,
     info: ModelInfo,
 }
 
@@ -268,11 +270,13 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
     let templates = ChatTemplates::from_model(&model, None)
         .map_err(|e| format!("Failed to load model: it has no usable chat template: {e}"))?;
 
+    let settings = context::ContextSettings::new(&model, &options);
     let mut inner = Inner {
         info: ModelInfo::default(),
         model,
         templates,
         n_ctx,
+        context: settings,
     };
     inner.info = describe(&inner);
     eprintln!("Model loaded successfully! {:?}", inner.info);
