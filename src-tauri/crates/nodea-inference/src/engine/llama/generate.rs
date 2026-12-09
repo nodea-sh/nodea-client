@@ -353,13 +353,20 @@ pub(super) fn run_with_source(
         let bytes = model
             .token_to_bytes_with_size(token, 256, special, None)
             .unwrap_or_default();
+        let before = raw.len();
         raw.push_str(&utf8.push(&bytes));
 
-        // A stop the chat format itself needs, on the raw output.
+        // A stop the chat format itself needs, on the raw output. Earlier
+        // steps found none, so a match must end in what this token added.
+        let longest = plan.format_stops.iter().map(String::len).max().unwrap_or(0);
+        let mut from = before.saturating_sub(longest.saturating_sub(1));
+        while !raw.is_char_boundary(from) {
+            from -= 1;
+        }
         if let Some(at) = plan
             .format_stops
             .iter()
-            .filter_map(|s| raw.find(s.as_str()))
+            .filter_map(|s| raw[from..].find(s.as_str()).map(|i| from + i))
             .min()
         {
             raw.truncate(at);
@@ -367,8 +374,25 @@ pub(super) fn run_with_source(
             break;
         }
 
-        let visible = visible_content(plan, &raw, true);
-        if let Some(new) = extension(&fed, visible.as_deref(), &mut diverged) {
+        // Without the parser the new text is simply what this token added.
+        // The parser re-reads the whole reply, so it runs every
+        // `PARSE_EVERY` tokens unless a stop string or logprobs need each
+        // token's text as it comes; the final parse below catches up.
+        let new = if !plan.parse {
+            Some(raw[before..].to_string()).filter(|new| !new.is_empty())
+        } else if generated.is_multiple_of(PARSE_EVERY)
+            || !plan.stops.is_empty()
+            || plan.logprobs.is_some()
+        {
+            extension(
+                &fed,
+                visible_content(plan, &raw, true).as_deref(),
+                &mut diverged,
+            )
+        } else {
+            None
+        };
+        if let Some(new) = new {
             fed.push_str(&new);
             let pushed = stop.push(&new);
             if emit(pushed.emit, &last_logprob).is_err() {
@@ -445,6 +469,10 @@ pub(super) fn run_with_source(
     }
     Ok(Some(()))
 }
+
+/// How often, in tokens, the decode loop re-parses the reply when nothing
+/// needs each token's text at once.
+const PARSE_EVERY: usize = 8;
 
 /// What the client may see of `raw` so far: the raw text itself, or the
 /// `content` llama.cpp's parser extracts from it (no tool-call syntax, no

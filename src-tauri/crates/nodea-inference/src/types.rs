@@ -142,6 +142,17 @@ pub struct LoadOptions {
     pub n_ctx: u32,
     /// Layers to offload to the GPU. `u32::MAX` is all of them; 0 forces CPU.
     pub n_gpu_layers: u32,
+    /// How the KV cache stores keys and values.
+    pub kv_cache: KvCacheType,
+}
+
+/// The KV cache's element type. `Q8_0` takes about half the memory of `F16`
+/// for a small slowdown; llama.cpp turns flash attention on for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvCacheType {
+    #[default]
+    F16,
+    Q8_0,
 }
 
 impl Default for LoadOptions {
@@ -149,6 +160,7 @@ impl Default for LoadOptions {
         Self {
             n_ctx: 8192,
             n_gpu_layers: u32::MAX,
+            kv_cache: KvCacheType::F16,
         }
     }
 }

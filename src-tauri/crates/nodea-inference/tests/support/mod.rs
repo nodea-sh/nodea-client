@@ -17,7 +17,7 @@ use nodea_inference::slice::{
     StageLink,
 };
 use nodea_inference::{
-    request, test_models, wire, GenerationOutcome, LoadOptions, Model, RenderedPrompt,
+    request, test_models, wire, GenerationOutcome, KvCacheType, LoadOptions, Model, RenderedPrompt,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -41,6 +41,7 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
 pub const FIXTURE_LOAD: LoadOptions = LoadOptions {
     n_ctx: 4096,
     n_gpu_layers: 0,
+    kv_cache: KvCacheType::F16,
 };
 
 fn require_models() -> bool {
