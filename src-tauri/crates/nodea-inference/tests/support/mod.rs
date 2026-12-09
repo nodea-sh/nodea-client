@@ -762,4 +762,14 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_slice::the_relayed_tail_runs_the_same_sampler_chain",
         ],
     ),
+    // Not an engine capability: the P2P link lives in crates/nodea-p2p and
+    // its node glue in crates/nodea-node, tested there.
+    (
+        "p2p_link_v1",
+        &[
+            "crates/nodea-p2p tests (keystore, link, probe)",
+            "crates/nodea-node/tests/p2p_glue_tests.rs",
+            "crates/nodea-node/tests/p2p_runtime_tests.rs",
+        ],
+    ),
 ];

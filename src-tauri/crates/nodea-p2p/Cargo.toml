@@ -1,0 +1,33 @@
+[package]
+name = "nodea-p2p"
+version = "0.1.0"
+description = "The P2P shared base: device key, authenticated QUIC links between devices of one organization, sealed mDNS discovery and the prober (docs: p2p shared base)"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nodea-proto = { path = "../nodea-proto" }
+ring = "0.17"
+prost = "0.12"
+bytes = "1"
+tokio = { version = "1", features = ["full"] }
+# QUIC links (§5.1): rustls 0.23 with the ring provider, already in the tree.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# Sealed mDNS announcements (§6.4).
+mdns-sd = "0.22"
+if-addrs = "0.16"
+rand = "0.8"
+base64 = "0.22"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+tempfile = "3.8"

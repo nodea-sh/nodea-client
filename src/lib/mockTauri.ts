@@ -223,6 +223,9 @@ export const mockInvoke = async <T>(command: string, args?: any): Promise<T> => 
     case 'get_device_id':
       return 'device-001' as unknown as T
 
+    case 'get_p2p_status':
+      return getForcedP2p() as unknown as T
+
     case 'nodea_usage':
       return getForcedUsage() as unknown as T
 
@@ -368,6 +371,15 @@ const getForcedUsage = () => {
   const raw = params.get('usage')
   const percent = raw === 'none' ? null : Number(raw ?? 0)
   return { source: params.get('usageSource') === 'cpu' ? 'cpu' : 'gpu', percent }
+}
+
+/**
+ * Direct device links via ?p2p=<on|os_denied> (with ?demo=true); off
+ * otherwise. Used by tests/node.spec.ts.
+ */
+const getForcedP2p = () => {
+  const p2p = new URLSearchParams(window.location.search).get('p2p')
+  return { active: p2p !== null, connected_peers: 0, os_denied: p2p === 'os_denied' }
 }
 
 const applyForcedPhase = (phase: string) => {

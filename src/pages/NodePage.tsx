@@ -11,6 +11,7 @@ import { PrimaryButton } from '@/components/nocturne'
 import { downloadSummary, formatBytes, formatDuration, joinNames } from '@/lib/utils'
 import { thisDeviceNoun } from '@/lib/platform'
 import { useNodeaUsage } from '@/hooks/useNodeaUsage'
+import { useP2pStatus } from '@/hooks/useP2pStatus'
 import { usageRing, USAGE_TOOLTIP } from '@/lib/usageRing'
 
 export function NodePage() {
@@ -25,6 +26,7 @@ export function NodePage() {
   const [dayStats, setDayStats] = useState<TokenStatsResponse[]>([])
   const ready = isReadyPhase(node.phase)
   const usage = useNodeaUsage(ready)
+  const p2p = useP2pStatus()
 
   useEffect(() => {
     let cancelled = false
@@ -231,6 +233,8 @@ export function NodePage() {
                       tooltip={ready ? USAGE_TOOLTIP : undefined} />
       </div>
 
+      {p2p?.os_denied && <LocalNetworkNotice />}
+
       <SetupChecklist node={node} onVisibleChange={setSettingUp} />
 
       {/* Connecting means nothing is assigned yet: no model, so no checklist for one. */}
@@ -432,6 +436,21 @@ function Checklist({ rows, label }: { rows: readonly ChecklistRow[]; label?: str
           <span className="font-mono text-[13.5px] font-medium leading-none text-[var(--n-text-2)]">{r.value}</span>
         </div>
       ))}
+    </div>
+  )
+}
+
+/* macOS refused local-network access, so direct links to the
+ * organization's other devices on this network fail (p2p shared base §11). */
+function LocalNetworkNotice() {
+  return (
+    <div role="status" data-testid="local-network-notice"
+         className="mt-6 flex items-start gap-3 rounded-[10px] border border-[var(--n-border)] px-4 py-3 text-[14px] leading-[1.45] text-[var(--n-text-2)]">
+      <WifiSlash size={18} className="mt-0.5 flex-none text-[var(--n-accent-400)]" />
+      <span>
+        Nodea can't reach your organization's devices on this network. Allow Nodea in System Settings ›
+        Privacy &amp; Security › Local Network to link to them directly.
+      </span>
     </div>
   )
 }

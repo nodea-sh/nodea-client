@@ -416,17 +416,14 @@ pub async fn connect_and_stream_with_server(
         holdings,
     };
 
-    let identity_request = StreamEventsRequest {
-        msg: Some(stream_events_request::Msg::DeviceIdentity(device_identity)),
-        user_id: String::new(),
-        device_id: device_id.to_string(),
-    };
+    // DeviceIdentity, then DeviceKey (p2p shared base §4.2).
+    let hello = ai4all_tauri::p2p::hello(&device_id, device_identity, state.device_key.as_deref());
 
     println!("Sending DeviceIdentity request for device: {}", device_id);
 
     // Create a stream that starts with the device identity, then chains the receiver
     let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let outbound = stream::once(async move { identity_request }).chain(receiver_stream);
+    let outbound = stream::iter(hello).chain(receiver_stream);
 
     let mut request = Request::new(outbound);
     request.metadata_mut().insert(
@@ -495,6 +492,8 @@ pub async fn connect_and_stream_with_server(
 
     // Set connected status
     set_connection_status(&state, &app_handle, status::ConnectionStatus::Connected).await;
+    // P2P follows this session; without it for 60 s, links drop (base §5.1).
+    let _p2p_session = state.p2p.session(tx.clone()).await;
 
     // Fired when the heartbeat task gives up. The receive loop watches it, so
     // a dead heartbeat unwinds the connection into the retry loop instead of
@@ -785,6 +784,7 @@ async fn handle_server_message(
         stage_sessions: state.stage_sessions.clone(),
         model_cache_dir: state.model_cache_dir.clone(),
         model_switch: state.model_switch.clone(),
+        p2p: state.p2p.clone(),
     };
     let events = AppEvents {
         state: state.clone(),

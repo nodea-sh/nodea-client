@@ -3,10 +3,12 @@
 // compile-time environment: the desktop app (src-tauri) is a shell on top and
 // re-exports these modules under its own crate name.
 pub mod catalogue;
+pub mod data_dir;
 pub mod download_rate;
 pub mod generations;
 pub mod model_manager;
 pub mod node;
+pub mod p2p;
 pub mod protocol;
 pub mod reconnect;
 pub mod reload;

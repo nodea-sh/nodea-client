@@ -21,6 +21,8 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
         }),
         finish_reason: update.finish_reason.clone(),
         error: None,
+        // Not set by this node yet: the backend reads `error` alone as a 502.
+        error_code: None,
         tool_calls: update.tool_calls.clone(),
         logprobs: update.logprobs.clone(),
     }
@@ -39,6 +41,7 @@ pub fn generation_error(request_id: &str, error: &str) -> GeneratedText {
         usage: None,
         finish_reason: None,
         error: Some(error.to_string()),
+        error_code: None,
         tool_calls: None,
         logprobs: None,
         choice_index: None,

@@ -9,6 +9,7 @@ mod grpc_client;
 // reach it; these re-exports keep `crate::…` paths working in the binary.
 pub use ai4all_tauri::{devlog, model_manager, openai_request, proto, protocol, reconnect, status};
 
+use ai4all_tauri::token_store::{StoredTokens, TokenStore};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -250,12 +251,13 @@ struct AppState {
     pool_part: Arc<Mutex<Option<ai4all_tauri::node::PoolPart>>>,
     // Created on first use: picking GPU or CPU probes the accelerator.
     usage_sampler: Arc<std::sync::Mutex<Option<nodea_usage::UsageSampler>>>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredTokens {
-    access_token: String,
-    refresh_token: String,
+    // The device key (p2p shared base §4.2), reported in DeviceKey after
+    // DeviceIdentity. None when its store could not be opened: the node then
+    // reports no key and peers never pin it.
+    device_key: Option<Arc<nodea_p2p::keystore::DeviceKey>>,
+    /// The P2P shared base. Default options only: the test switches of
+    /// `nodea-node --p2p-test` cannot be set in the app.
+    p2p: ai4all_tauri::p2p::P2pRuntime,
 }
 
 /// Login with email and password
@@ -451,6 +453,15 @@ async fn get_all_status(
         model,
         pool_placement,
     })
+}
+
+/// Direct device links (p2p shared base §11): whether they run, and whether
+/// the OS blocks them, for the Node page's local-network hint.
+#[tauri::command]
+async fn get_p2p_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<ai4all_tauri::p2p::P2pStatus, String> {
+    Ok(state.p2p.status().await)
 }
 
 /// Set (or clear) the pool part this device holds, and tell the Node page.
@@ -1176,17 +1187,15 @@ async fn check_stored_auth_internal(
 }
 
 // Helper functions for token storage
-fn get_token_file_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+fn token_store(app_handle: &tauri::AppHandle) -> Result<TokenStore, String> {
     let app_data_dir = app_handle
         .path()
         .app_data_dir()
         .map_err(|e| format!("Failed to get app data directory: {}", e))?;
-
-    // Create directory if it doesn't exist
     fs::create_dir_all(&app_data_dir)
         .map_err(|e| format!("Failed to create app data directory: {}", e))?;
-
-    Ok(app_data_dir.join(".auth_tokens.json"))
+    // Keychain on macOS, DPAPI on Windows (p2p shared base §4.2).
+    Ok(TokenStore::for_desktop(&app_data_dir))
 }
 
 async fn save_tokens_to_store(
@@ -1194,104 +1203,35 @@ async fn save_tokens_to_store(
     access_token: &str,
     refresh_token: &str,
 ) -> Result<(), String> {
-    let file_path = get_token_file_path(app_handle)?;
-
-    let tokens = StoredTokens {
+    token_store(app_handle)?.save(&StoredTokens {
         access_token: access_token.to_string(),
         refresh_token: refresh_token.to_string(),
-    };
-
-    let json =
-        serde_json::to_string(&tokens).map_err(|e| format!("Failed to serialize tokens: {}", e))?;
-
-    // Owner-only: this file holds the refresh token.
-    ai4all_tauri::private_file::write_private(&file_path, json.as_bytes())
-        .map_err(|e| format!("Failed to write tokens: {}", e))?;
-
-    Ok(())
+    })
 }
 
 async fn load_tokens_from_store(app_handle: &tauri::AppHandle) -> Result<(String, String), String> {
-    let file_path = get_token_file_path(app_handle)?;
-
-    if !file_path.exists() {
-        return Err("No stored tokens found".to_string());
+    match token_store(app_handle)?.load()? {
+        Some(tokens) => Ok((tokens.access_token, tokens.refresh_token)),
+        None => Err("No stored tokens found".to_string()),
     }
-
-    let json =
-        fs::read_to_string(file_path).map_err(|e| format!("Failed to read tokens: {}", e))?;
-
-    let tokens: StoredTokens =
-        serde_json::from_str(&json).map_err(|e| format!("Failed to parse tokens: {}", e))?;
-
-    Ok((tokens.access_token, tokens.refresh_token))
 }
 
 async fn clear_tokens_from_store(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let file_path = get_token_file_path(app_handle)?;
-
-    if file_path.exists() {
-        fs::remove_file(file_path).map_err(|e| format!("Failed to remove tokens: {}", e))?;
-    }
-
-    Ok(())
-}
-
-// Helper functions for device ID storage
-fn get_device_id_file_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let app_data_dir = app_handle
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to get app data directory: {}", e))?;
-
-    // Create directory if it doesn't exist
-    fs::create_dir_all(&app_data_dir)
-        .map_err(|e| format!("Failed to create app data directory: {}", e))?;
-
-    Ok(app_data_dir.join(".device_id"))
-}
-
-fn save_device_id_to_store(app_handle: &tauri::AppHandle, device_id: &str) -> Result<(), String> {
-    let file_path = get_device_id_file_path(app_handle)?;
-
-    fs::write(file_path, device_id).map_err(|e| format!("Failed to write device ID: {}", e))?;
-
-    println!("Device ID saved to persistent storage: {}", device_id);
-    Ok(())
-}
-
-fn load_device_id_from_store(app_handle: &tauri::AppHandle) -> Result<String, String> {
-    let file_path = get_device_id_file_path(app_handle)?;
-
-    if !file_path.exists() {
-        return Err("No stored device ID found".to_string());
-    }
-
-    let device_id =
-        fs::read_to_string(file_path).map_err(|e| format!("Failed to read device ID: {}", e))?;
-
-    println!("Device ID loaded from persistent storage: {}", device_id);
-    Ok(device_id.trim().to_string())
+    token_store(app_handle)?.clear()
 }
 
 fn get_or_create_device_id(app_handle: &tauri::AppHandle) -> String {
-    // Try to load existing device ID
-    match load_device_id_from_store(app_handle) {
-        Ok(device_id) => {
-            println!("Using existing device ID");
-            device_id
-        }
-        Err(_) => {
-            // Generate new device ID
-            let device_id = uuid::Uuid::new_v4().to_string();
-            println!("Generated new device ID: {}", device_id);
-
-            // Save for future use
-            if let Err(e) = save_device_id_to_store(app_handle, &device_id) {
-                eprintln!("Warning: Failed to save device ID: {}", e);
-            }
-
-            device_id
+    // Owner-only on disk (p2p shared base §4.1); see src/device_id.rs.
+    let stored = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to get app data directory: {}", e))
+        .and_then(|dir| ai4all_tauri::device_id::load_or_create(&dir));
+    match stored {
+        Ok(device_id) => device_id,
+        Err(e) => {
+            eprintln!("Warning: {}; using a device ID for this run only", e);
+            uuid::Uuid::new_v4().to_string()
         }
     }
 }
@@ -1359,6 +1299,27 @@ fn main() {
             let model_cache_dir = app_data_dir.join("models");
             println!("Model cache directory: {:?}", model_cache_dir);
 
+            // Keychain on macOS, DPAPI on Windows, an owner-only file elsewhere.
+            let device_key = match nodea_p2p::keystore::DeviceKey::load_or_create(
+                &nodea_p2p::secret::SecretStore::for_desktop(
+                    &app_data_dir,
+                    ai4all_tauri::token_store::KEYCHAIN_SERVICE,
+                    "device_key",
+                ),
+            ) {
+                Ok(key) => Some(Arc::new(key)),
+                Err(e) => {
+                    eprintln!("Device key unavailable, P2P links disabled: {}", e);
+                    None
+                }
+            };
+
+            let p2p = ai4all_tauri::p2p::P2pRuntime::new(
+                &device_id,
+                device_key.clone(),
+                ai4all_tauri::p2p::P2pOptions::default(),
+            );
+
             // Store in app state
             app.manage(AppState {
                 access_token: Arc::new(Mutex::new(None)),
@@ -1375,6 +1336,8 @@ fn main() {
                 model_switch: Arc::new(Mutex::new(())),
                 pool_part: Arc::new(Mutex::new(None)),
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),
+                device_key,
+                p2p,
             });
 
             build_tray(app)?;
@@ -1445,6 +1408,7 @@ fn main() {
             reveal_model_cache,
             load_model_auto,
             get_all_status,
+            get_p2p_status,
             app_updater::get_update_state,
             app_updater::check_for_updates,
             app_updater::restart_to_update

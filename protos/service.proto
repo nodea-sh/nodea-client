@@ -66,6 +66,15 @@ message GeneratedText {
   // `last` per-choice instead would have meant the backend could not tell when
   // to stop reading, and get_response would have needed to know n.
   optional uint32 choice_index = 9;
+
+  // Set with `error` when the request itself caused the failure, so the
+  // backend can answer with a 400 the client can act on instead of a 502:
+  //   "context_length_exceeded" - the prompt does not fit the model's context;
+  //   "invalid_request" - something else in the request this node cannot
+  //   serve, e.g. a logit_bias token id outside the model's vocabulary.
+  // Unset for the node's own failures. A backend that predates it reads
+  // `error` alone and keeps answering 502.
+  optional string error_code = 10;
 }
 
 message Heartbeat {
@@ -209,7 +218,17 @@ message StreamEventsRequest {
     // 6, not 3: 3 and 4 are the top-level user_id/device_id below.
     ModelLoadStatus model_load_status = 6;
     StageResult stage_result = 7;
+    // P2P shared base (docs/p2p-shared-base.md §9). Field numbers across the
+    // base and its projects are allocated in that section's table.
+    DeviceKey device_key = 8;
+    PeerAdvert peer_advert = 9;
+    PeerLinkReport peer_link_report = 10;
+    // 11-15: P2P projects 1 and 2. 16: base B3 (DeviceCertRequest).
+    // Test only (Revision 3.1 of the base): sent only by a node started with
+    // --p2p-test, accepted only with P2P_TEST_PURPOSES=1.
+    P2PTestReport p2p_test_report = 99;
   }
+  reserved 16;
 
   string user_id = 3;
   string device_id = 4;
@@ -227,7 +246,16 @@ message StreamEventsResponse {
     LoadShard load_shard = 6;
     StageForward stage_forward = 7;
     EndStage end_stage = 8;
+    // P2P shared base (docs/p2p-shared-base.md §9).
+    DiscoveryKey discovery_key = 9;
+    PeerCandidates peer_candidates = 10;
+    ProbeRequest probe_request = 12;
+    // 13-17: P2P projects 1 and 2. 11, 18: base B3 (PeerRevocations, DeviceCert).
+    // Test only (Revision 3.1): sent only with P2P_TEST_PURPOSES=1, to a node
+    // started with --p2p-test.
+    P2PTestCommand p2p_test_command = 99;
   }
+  reserved 11, 18;
 }
 
 // Stop generating for the request_id on the envelope. Empty by design: the
@@ -369,3 +397,169 @@ message LoadModel {
   // letting each node guess.
   string model_key = 3;
 }
+
+
+// ---------------------------------------------------------------------------
+// P2P shared base (docs/p2p-shared-base.md). Sent only by nodes with the
+// `p2p_link_v1` capability; the backend sends nothing P2P to a node without
+// it, to an organization without `p2p_links_enabled`, or with the platform
+// switch P2P_LINKS_ENABLED off.
+// ---------------------------------------------------------------------------
+
+// Node -> backend, right after DeviceIdentity (§4.2). The backend records the
+// SHA-256 of `spki_der` on the session; peers pin that hash. No proof of
+// possession here: the TLS handshake on the link is the proof.
+message DeviceKey {
+  bytes  spki_der = 1;                 // P-256 SubjectPublicKeyInfo, DER
+  string key_storage = 2;              // keychain | dpapi_file | file
+}
+
+// Node -> backend, on connect and on every interface change (§6.1).
+message PeerAdvert {
+  repeated Candidate candidates = 1;   // private addresses + QUIC port
+  optional string network_profile = 2; // Windows: public | private | domain
+}
+
+// Node -> backend: the node's full view of its links, on session open, every
+// 30 s and on change at most every 5 s (§7.2).
+message PeerLinkReport {
+  repeated PeerLink links = 1;
+}
+
+// Backend -> node, on session open and on rotation (§6.4). An empty `key`
+// tells the node P2P is off for it (platform switch, org switch): drop the
+// key, stop mDNS and close links (Revision 3.1).
+message DiscoveryKey {
+  bytes  key = 1;                      // 32 random bytes, per org
+  uint32 key_id = 2;
+}
+
+// Backend -> node: the whole current candidate list for this device (§6.2).
+message PeerCandidates {
+  repeated PeerCandidate peers = 1;
+}
+
+// Backend -> node: measure bandwidth to a peer (§7.1).
+message ProbeRequest {
+  string peer_device_id = 1;
+  uint32 bytes = 2;
+}
+
+message Candidate {
+  enum Kind {
+    HOST = 0;
+    REFLEXIVE = 1;                     // project 2
+    RELAY = 2;                         // project 2
+  }
+  string ip = 1;
+  uint32 port = 2;
+  uint32 prefix_len = 3;
+  Kind kind = 4;
+}
+
+message PeerCandidate {
+  string device_id = 1;
+  repeated Candidate candidates = 2;
+  bytes spki_sha256 = 3;
+}
+
+enum LinkState {
+  LINK_STATE_UNKNOWN = 0;
+  LINK_STATE_UP = 1;
+  LINK_STATE_DOWN = 2;
+}
+
+message PeerLink {
+  string peer_device_id = 1;
+  LinkState state = 2;
+  // unreachable | pin_mismatch | not_allowed | withdrawn | timeout | os_denied
+  // | no_candidates
+  optional string down_reason = 3;
+  uint32 rtt_p50_us = 4;
+  uint32 rtt_p90_us = 5;
+  optional uint32 mbps = 6;
+  string medium = 7;                   // ethernet | wifi | thunderbolt | other
+  int64  measured_at_ms = 8;
+  bytes  peer_spki_sha256 = 9;         // checked by the backend (§6.6)
+}
+
+// On the P2P link itself (§5.2), not on StreamEvents: the first frame of
+// every stream, from the opener, and the acceptor's answer.
+message StreamHeader {
+  string purpose = 1;
+  bytes  context = 2;
+  string from_device_id = 3;
+  bytes  org_proof = 4;                // probe/1
+  bytes  grant = 5;                    // empty in B1; B3 signed grant
+}
+
+message StreamAccept {
+  bool   ok = 1;
+  uint32 error = 2;                    // §5.2 codes
+  string message = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Test only (base Revision 3.1). Drives the `echo/1` test purpose on nodes
+// started with --p2p-test, from the network e2e harness through the backend's
+// test route, which exists only with P2P_TEST_PURPOSES=1 (refused in
+// production). Nothing here is used by the desktop app.
+// ---------------------------------------------------------------------------
+
+message P2PTestCommand {
+  string command_id = 1;
+  oneof op {
+    P2PTestAllow allow = 2;
+    P2PTestWithdraw withdraw = 3;
+    P2PTestOpen open = 4;
+    P2PTestKeepWarm keep_warm = 5;
+    P2PTestStatus status = 6;
+  }
+}
+
+// Allow `peer` to open echo/1 streams whose context equals `context`.
+message P2PTestAllow {
+  string entry_id = 1;
+  string peer_device_id = 2;
+  bytes  peer_spki_sha256 = 3;
+  bytes  context = 4;
+}
+
+message P2PTestWithdraw {
+  string entry_id = 1;
+}
+
+// Open an echo/1 stream to `peer`, send one frame per size and check each
+// echo. With `hold_ms`, keep the stream open that long after the frames, so a
+// withdrawal can land mid-stream.
+message P2PTestOpen {
+  string peer_device_id = 1;
+  bytes  context = 2;
+  repeated uint32 frame_sizes = 3;
+  uint32 hold_ms = 4;
+  // Pin to dial with, as a project message would give it. Empty: use the
+  // pin already known for the peer.
+  bytes  peer_spki_sha256 = 5;
+  repeated Candidate candidates = 6;
+}
+
+message P2PTestKeepWarm {
+  string peer_device_id = 1;
+  string holder = 2;
+  bool   on = 3;
+}
+
+message P2PTestStatus {
+}
+
+message P2PTestReport {
+  string command_id = 1;
+  bool   ok = 2;
+  uint32 error = 3;                    // §5.2 code, or 0
+  string message = 4;
+  uint32 frames_echoed = 5;
+  uint64 connection_id = 6;            // stable id of the connection used
+  uint32 connections = 7;              // open connections on this node
+  uint32 allow_entries = 8;
+}
+
