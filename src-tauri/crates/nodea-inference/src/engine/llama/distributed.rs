@@ -35,6 +35,10 @@ pub const PREFILL_CHUNK_TOKENS: u32 = 256;
 /// default (§11.2 `GRPC_MAX_STAGE_MESSAGE_BYTES`, 3.5 MB).
 pub const MAX_STAGE_MESSAGE_BYTES: usize = 3_500_000;
 
+/// The same limit on a direct `pool_stage/1` link (P2P project 1 §4.5): under
+/// its 16 MiB frame limit, so a 70B f32 chunk reaches the full 256 rows.
+pub const DIRECT_MAX_STAGE_MESSAGE_BYTES: usize = 16_000_000;
+
 /// Rows per prefill chunk for `n_embd` f32 hidden states:
 /// `min(256, floor(limit / (n_embd · 4)))`, and at least one (§11.2).
 pub fn prefill_chunk_tokens(n_embd: u32, limit_bytes: usize) -> u32 {
@@ -79,6 +83,22 @@ pub trait StageLink {
     /// cancel): the stage stops.
     fn recv(&mut self) -> Result<Option<StageInput>, String>;
     fn send(&mut self, out: StageEmit) -> Result<(), String>;
+    /// Largest hidden-state payload one message may carry on this link.
+    fn max_message_bytes(&self) -> usize {
+        MAX_STAGE_MESSAGE_BYTES
+    }
+}
+
+impl<T: StageLink + ?Sized> StageLink for Box<T> {
+    fn recv(&mut self) -> Result<Option<StageInput>, String> {
+        (**self).recv()
+    }
+    fn send(&mut self, out: StageEmit) -> Result<(), String> {
+        (**self).send(out)
+    }
+    fn max_message_bytes(&self) -> usize {
+        (**self).max_message_bytes()
+    }
 }
 
 fn open_as<'s>(
@@ -129,7 +149,7 @@ pub fn run_head(
         return Err("the prompt rendered to no tokens".into());
     }
 
-    let chunk_rows = prefill_chunk_tokens(slice.info().n_embd, MAX_STAGE_MESSAGE_BYTES) as usize;
+    let chunk_rows = prefill_chunk_tokens(slice.info().n_embd, link.max_message_bytes()) as usize;
     let n_chunks = prompt.len().div_ceil(chunk_rows);
     let mut pos = 0u32;
     for (i, chunk) in prompt.chunks(chunk_rows).enumerate() {
@@ -412,5 +432,52 @@ mod tests {
         assert!(rows as usize * 8192 * 4 <= MAX_STAGE_MESSAGE_BYTES);
         // Never zero, however wide the rows.
         assert_eq!(prefill_chunk_tokens(u32::MAX, 16), 1);
+    }
+
+    #[test]
+    fn a_direct_link_carries_full_chunks_of_a_70b_model() {
+        assert_eq!(
+            prefill_chunk_tokens(8192, DIRECT_MAX_STAGE_MESSAGE_BYTES),
+            256
+        );
+        const {
+            assert!(
+                DIRECT_MAX_STAGE_MESSAGE_BYTES < 16 << 20,
+                "under the frame limit"
+            )
+        };
+    }
+
+    struct Fixed(Option<usize>);
+
+    impl StageLink for Fixed {
+        fn recv(&mut self) -> Result<Option<StageInput>, String> {
+            Ok(None)
+        }
+        fn send(&mut self, _out: StageEmit) -> Result<(), String> {
+            Ok(())
+        }
+        fn max_message_bytes(&self) -> usize {
+            self.0.unwrap_or(MAX_STAGE_MESSAGE_BYTES)
+        }
+    }
+
+    struct Plain;
+
+    impl StageLink for Plain {
+        fn recv(&mut self) -> Result<Option<StageInput>, String> {
+            Ok(None)
+        }
+        fn send(&mut self, _out: StageEmit) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_link_keeps_the_relay_limit_unless_it_says_otherwise() {
+        assert_eq!(Plain.max_message_bytes(), MAX_STAGE_MESSAGE_BYTES);
+        let boxed: Box<dyn StageLink + Send> =
+            Box::new(Fixed(Some(DIRECT_MAX_STAGE_MESSAGE_BYTES)));
+        assert_eq!(boxed.max_message_bytes(), DIRECT_MAX_STAGE_MESSAGE_BYTES);
     }
 }

@@ -19,8 +19,8 @@ mod support;
 use nodea_inference::slice::{LayerRange, ModelSlice, SliceError, StageRole};
 use nodea_inference::LoadOptions;
 use support::{
-    assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, relayed_run, req, rt,
-    run, split_run, FIXTURE_LOAD,
+    assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, relayed_run,
+    relayed_run_limited, req, rt, run, split_run, FIXTURE_LOAD,
 };
 
 /// The models the suite can split, with the arch each reports. `smoke` (llama),
@@ -241,6 +241,23 @@ fn the_pooled_tail_runs_the_same_sampler_chain() {
 fn the_relayed_pool_matches_the_whole_model() {
     for name in SPLITTABLE {
         assert_relayed_matches_whole(name, 2, &short_request());
+    }
+}
+
+/// A link's own message limit sets the head's prefill chunks (P2P project 1
+/// §4.5: 3.5 MB on the relay, 16 MB direct). Over a link that carries only a
+/// few rows per message, every message fits and the pool stays token-exact.
+#[test]
+fn the_head_chunks_by_its_links_message_limit() {
+    fn few_rows(
+        name: &str,
+        bounds: &[u32],
+        req: &nodea_inference::proto::ChatCompletionRequest,
+    ) -> support::Run {
+        relayed_run_limited(name, bounds, req, Some(8_192))
+    }
+    for name in SPLITTABLE {
+        assert_runner_matches_whole(name, 2, &short_request(), few_rows);
     }
 }
 

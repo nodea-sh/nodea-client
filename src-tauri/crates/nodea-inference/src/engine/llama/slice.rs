@@ -37,7 +37,7 @@ use super::backend;
 use super::chat::ChatInputs;
 pub use super::distributed::{
     generate_tail_streaming, prefill_chunk_tokens, run_head, run_middle, StageEmit, StageInput,
-    StageLink, MAX_STAGE_MESSAGE_BYTES, PREFILL_CHUNK_TOKENS,
+    StageLink, DIRECT_MAX_STAGE_MESSAGE_BYTES, MAX_STAGE_MESSAGE_BYTES, PREFILL_CHUNK_TOKENS,
 };
 use crate::types::{ChatTurn, GenerationOptions, LoadOptions};
 

@@ -313,6 +313,8 @@ struct ChanLink {
     position: usize,
     inbox: std::sync::mpsc::Receiver<StageInput>,
     outbox: std::sync::mpsc::Sender<(usize, StageEmit)>,
+    /// The link's message limit; None keeps the trait's default.
+    max_bytes: Option<usize>,
 }
 
 impl StageLink for ChanLink {
@@ -325,6 +327,10 @@ impl StageLink for ChanLink {
             .send((self.position, out))
             .map_err(|_| "the relay is gone".to_string())
     }
+    fn max_message_bytes(&self) -> usize {
+        self.max_bytes
+            .unwrap_or(nodea_inference::slice::MAX_STAGE_MESSAGE_BYTES)
+    }
 }
 
 /// Cut `name` into stages at `bounds` and run `req` as a *distributed* pool:
@@ -335,6 +341,18 @@ impl StageLink for ChanLink {
 /// the tail's token after step k → the head for step k+1. No whole model and
 /// no shared memory between the stages.
 pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> Run {
+    relayed_run_limited(name, bounds, req, None)
+}
+
+/// `relayed_run` over links that carry at most `max_bytes` of hidden states
+/// per message, as a direct link's larger limit does (P2P project 1 §4.5).
+/// The relay panics on any message over it.
+pub fn relayed_run_limited(
+    name: &str,
+    bounds: &[u32],
+    req: &ChatCompletionRequest,
+    max_bytes: Option<usize>,
+) -> Run {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
@@ -368,6 +386,7 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
             position,
             inbox: rx,
             outbox: emit_tx.clone(),
+            max_bytes,
         });
     }
     drop(emit_tx);
@@ -391,6 +410,10 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
                         hidden,
                         ..
                     } => {
+                        if let Some(limit) = max_bytes {
+                            let bytes = hidden.data.len() * std::mem::size_of::<f32>();
+                            assert!(bytes <= limit, "a {bytes}-byte message over {limit}");
+                        }
                         let to = from + 1;
                         let at = pos[to];
                         pos[to] += hidden.n_tokens;
