@@ -733,3 +733,71 @@ async fn a_second_connection_from_one_device_retires_the_first_with_duplicate() 
     assert!(second.close_reason().is_none());
     assert_eq!(b.connections(), 1);
 }
+
+/// Both devices dialed (a pool's two members on `PoolLinks`) and the peer
+/// closes ours as the duplicate (§5.1) while our stream on it is opening:
+/// the stream opens on the connection the peer kept. `A` is a raw peer
+/// with the lower device id, so its dial is the one kept.
+#[tokio::test]
+async fn a_stream_caught_by_the_duplicate_rule_opens_on_the_kept_connection() {
+    let key_a = DeviceKey::ephemeral();
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let _allow = b.allow_peer(AllowEntry {
+        peer_spki_sha256: key_a.spki_sha256(),
+        peer_device_id: A.into(),
+        purpose: ECHO.into(),
+        context_match: vec![],
+        holder: "test".into(),
+    });
+    let server = quinn::ServerConfig::with_crypto(Arc::new(tls::server_config(&key_a).unwrap()));
+    let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+    b.add_candidates(
+        A,
+        CandidateSource::Backend,
+        vec![endpoint.local_addr().unwrap()],
+        key_a.spki_sha256(),
+    );
+    let (b_addr, b_pin) = (addr(&b), b.spki_sha256());
+    let peer = tokio::spawn(async move {
+        // B's dial: read its stream's header, then retire it as the duplicate.
+        let ours = endpoint.accept().await.unwrap().await.unwrap();
+        let (_send, mut recv) = ours.accept_bi().await.unwrap();
+        let _: nodea_proto::StreamHeader =
+            nodea_p2p::frame::read_msg(&mut recv, nodea_p2p::frame::HEADER_MAX)
+                .await
+                .unwrap();
+        ours.close(quinn::VarInt::from_u32(codes::DUPLICATE), b"duplicate");
+        // A's own dial, which B learns is A's on its first stream.
+        let (client, config) = raw_client(&key_a, b_pin);
+        let kept = client
+            .connect_with(config, b_addr, tls::SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(raw_open(&kept, A, b"").await.ok);
+        let (mut send, mut recv) = kept.accept_bi().await.unwrap();
+        let header: nodea_proto::StreamHeader =
+            nodea_p2p::frame::read_msg(&mut recv, nodea_p2p::frame::HEADER_MAX)
+                .await
+                .unwrap();
+        let accept = nodea_proto::StreamAccept {
+            ok: true,
+            error: 0,
+            message: String::new(),
+        };
+        nodea_p2p::frame::write_msg(&mut send, &accept)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        (header.from_device_id, client, kept, endpoint)
+    });
+
+    let opened = tokio::time::timeout(Duration::from_secs(5), b.open_stream(A, ECHO, vec![]))
+        .await
+        .expect("the stream never opened");
+    let opened = opened.unwrap_or_else(|e| panic!("the stream failed: {e}"));
+    assert_eq!(Some(opened.connection_id), b.connection_id(A));
+    let (from, ..) = peer.await.unwrap();
+    assert_eq!(from, B);
+}
