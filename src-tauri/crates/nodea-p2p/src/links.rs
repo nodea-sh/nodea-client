@@ -90,6 +90,13 @@ impl CandidateSource {
     fn pins_purpose_streams(self) -> bool {
         !matches!(self, CandidateSource::Mdns)
     }
+
+    /// B3: whether a certificate naming the dialed device may stand in for
+    /// a pin from this source. Never for mDNS: a pair found only there must
+    /// match the announced key (base §6.4, revision 3.2).
+    fn certificate_stands_in(self) -> bool {
+        !matches!(self, CandidateSource::Mdns)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1095,9 +1102,10 @@ impl Inner {
         }
     }
 
-    /// Pin and addresses for a dial to `peer`. Purpose streams take pins only
-    /// from the backend or a project; probes take any, preferring those.
-    fn dial_target(&self, peer: &str, probe: bool) -> Option<(Vec<SocketAddr>, [u8; 32])> {
+    /// Pin and addresses for a dial to `peer`, and whether a certificate may
+    /// stand in for the pin. Purpose streams take pins only from the backend
+    /// or a project; probes take any, preferring those.
+    fn dial_target(&self, peer: &str, probe: bool) -> Option<(Vec<SocketAddr>, [u8; 32], bool)> {
         let st = self.state.lock().unwrap();
         let by_source = st.candidates.get(peer)?;
         let order = [
@@ -1116,7 +1124,7 @@ impl Inner {
                 addrs.extend(a.iter().copied());
             }
         }
-        Some((addrs, pin))
+        Some((addrs, pin, pin_source.certificate_stands_in()))
     }
 
     /// The connection to `peer` the duplicate rule kept instead of `lost`.
@@ -1129,10 +1137,10 @@ impl Inner {
         peer: &str,
         probe: bool,
     ) -> Result<Arc<Conn>, LinkError> {
-        if let Some((_, pin)) = self.dial_target(peer, probe) {
+        if let Some((_, pin, certs)) = self.dial_target(peer, probe) {
             let until = Instant::now() + self.cfg.accept_timeout;
             while Instant::now() < until {
-                if let Some(c) = self.usable(peer, &pin).filter(|c| c.id != lost.id) {
+                if let Some(c) = self.usable(peer, &pin, certs).filter(|c| c.id != lost.id) {
                     return Ok(c);
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1158,13 +1166,14 @@ impl Inner {
         self.connection(peer, false).await
     }
 
-    fn usable(&self, peer: &str, pin: &[u8; 32]) -> Option<Arc<Conn>> {
+    fn usable(&self, peer: &str, pin: &[u8; 32], certs: bool) -> Option<Arc<Conn>> {
         let st = self.state.lock().unwrap();
         let conn = st.by_device.get(peer).and_then(|id| st.conns.get(id))?;
-        let certified = conn
-            .cert
-            .as_ref()
-            .is_some_and(|c| c.device_id == peer && !st.revoked.contains(&c.serial));
+        let certified = certs
+            && conn
+                .cert
+                .as_ref()
+                .is_some_and(|c| c.device_id == peer && !st.revoked.contains(&c.serial));
         ((conn.peer_spki == *pin || certified)
             && !conn.retiring.load(Ordering::SeqCst)
             && conn.conn.close_reason().is_none())
@@ -1181,7 +1190,7 @@ impl Inner {
                 return Err(LinkError::Withdrawn);
             }
         }
-        let Some((addrs, pin)) = self.dial_target(peer, probe) else {
+        let Some((addrs, pin, certs)) = self.dial_target(peer, probe) else {
             // A peer may have dialed us (a probe from a device we did not
             // hear): probes can use that connection as it is.
             if probe {
@@ -1200,7 +1209,7 @@ impl Inner {
             );
             return Err(LinkError::NoCandidates);
         };
-        if let Some(c) = self.usable(peer, &pin) {
+        if let Some(c) = self.usable(peer, &pin, certs) {
             return Ok(c);
         }
         let lock = self
@@ -1212,7 +1221,7 @@ impl Inner {
             .or_default()
             .clone();
         let _dialing = lock.lock().await;
-        if let Some(c) = self.usable(peer, &pin) {
+        if let Some(c) = self.usable(peer, &pin, certs) {
             return Ok(c);
         }
         if addrs.is_empty() {
@@ -1228,7 +1237,7 @@ impl Inner {
             }
             self.emit(&mut st, peer, LinkState::Connecting);
         }
-        match self.dial(peer, &addrs, pin).await {
+        match self.dial(peer, &addrs, pin, certs).await {
             Ok(conn) => Ok(conn),
             Err(e) => {
                 let mut st = self.state.lock().unwrap();
@@ -1249,11 +1258,12 @@ impl Inner {
         peer: &str,
         addrs: &[SocketAddr],
         pin: [u8; 32],
+        certs: bool,
     ) -> Result<Arc<Conn>, LinkError> {
         let ordered = netinfo::order_candidates(addrs, &netinfo::local_interfaces());
         let trust = self.state.lock().unwrap().trust.clone();
         let presented = trust.as_ref().map(|t| t.own_cert().clone());
-        let fallback = trust.map(|trust| tls::Fallback {
+        let fallback = trust.filter(|_| certs).map(|trust| tls::Fallback {
             trust,
             device_id: peer.to_string(),
         });
@@ -1303,7 +1313,7 @@ impl Inner {
             }
         };
         attempts.abort_all();
-        let conn = self.adopt(conn, Some((peer, pin)))?;
+        let conn = self.adopt(conn, Some((peer, pin, certs)))?;
         self.install(&conn, peer);
         let medium =
             netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
@@ -1320,12 +1330,13 @@ impl Inner {
     }
 
     /// Track a new connection and serve the streams the peer opens on it.
-    /// `dialed` is the peer we dialed and the pin we dialed it with; None
-    /// for a connection the peer dialed.
+    /// `dialed` is the peer we dialed, the pin we dialed it with and whether
+    /// a certificate may stand in for that pin; None for a connection the
+    /// peer dialed.
     fn adopt(
         self: &Arc<Self>,
         conn: quinn::Connection,
-        dialed: Option<(&str, [u8; 32])>,
+        dialed: Option<(&str, [u8; 32], bool)>,
     ) -> Result<Arc<Conn>, LinkError> {
         let dialed_by_us = dialed.is_some();
         let peer_spki = tls::peer_spki_sha256(&conn).ok_or(LinkError::PinMismatch)?;
@@ -1338,8 +1349,8 @@ impl Inner {
         let cert = trust
             .as_ref()
             .and_then(|t| tls::peer_certificate(&conn).and_then(|der| t.verify_peer(&der).ok()));
-        if let Some((peer, pin)) = dialed {
-            let certified = cert.as_ref().is_some_and(|c| c.device_id == peer);
+        if let Some((peer, pin, certs)) = dialed {
+            let certified = certs && cert.as_ref().is_some_and(|c| c.device_id == peer);
             if peer_spki != pin && !certified {
                 conn.close(codes::varint(codes::NOT_ALLOWED), b"");
                 return Err(LinkError::PinMismatch);
