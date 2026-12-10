@@ -632,7 +632,17 @@ impl P2pRuntime {
                         pin,
                     );
                 }
+                let peer = o.peer_device_id.clone();
                 test_open(&links, o, &mut report).await;
+                // The harness reads this when the backend was away while the
+                // stream ran and the report could not reach it.
+                println!(
+                    "[p2p-test] open {} to {peer}: ok={} frames={} error={}",
+                    report.command_id,
+                    report.ok,
+                    report.frames_echoed,
+                    codes::name(report.error)
+                );
             }
             Some(p2p_test_command::Op::Status(_)) | None => report.ok = true,
         }
