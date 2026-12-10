@@ -285,6 +285,7 @@ impl Answer {
         );
         tokio::spawn(async move {
             let text_tx = tx.clone();
+            let started = Instant::now();
             let routed = rt
                 .route(
                     &model,
@@ -295,6 +296,19 @@ impl Answer {
                     token,
                 )
                 .await;
+            // Device ids and codes only, never content.
+            let ms = started.elapsed().as_millis();
+            match &routed {
+                Routed::Served { provider, .. } => {
+                    eprintln!("[local api] served by {provider} in {ms} ms")
+                }
+                Routed::Fallback(reason) => {
+                    eprintln!("[local api] no direct route after {ms} ms ({reason}): through nodea")
+                }
+                Routed::Failed(reason) => {
+                    eprintln!("[local api] the provider failed after {ms} ms ({reason})")
+                }
+            }
             let _ = tx.send(Direct::Over(routed));
         });
         Self {

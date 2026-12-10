@@ -270,6 +270,9 @@ impl P2pRuntime {
         *self.inner.outbox.lock().unwrap() = None;
         *self.inner.disconnected_at.lock().unwrap() = Some(at);
         self.inner.receipts.redeliver(at);
+        // The answers to requests sent through nodea on that stream can no
+        // longer come: end them (an error to the app, never a hang).
+        self.inner.relayed.lock().unwrap().clear();
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(this.inner.opts.backend_grace).await;

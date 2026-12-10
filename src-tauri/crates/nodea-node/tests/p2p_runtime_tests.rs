@@ -454,6 +454,20 @@ async fn dropping_a_request_through_nodea_before_it_ends_cancels_it() {
 }
 
 #[tokio::test]
+async fn a_request_through_nodea_ends_when_the_backend_stream_does() {
+    // The stream it went out on died (a flap the keepalive caught): its
+    // answer can never come, so the app gets an error, not a hang.
+    let a = node("dev-a", options(false)).await;
+    let mut relayed = a.rt.through_nodea(b"{}".to_vec(), "no_lease").unwrap();
+    a.rt.disconnected();
+    let next = tokio::time::timeout(Duration::from_secs(1), relayed.next()).await;
+    assert!(
+        matches!(next, Ok(None)),
+        "the request still waits: {next:?}"
+    );
+}
+
+#[tokio::test]
 async fn without_a_backend_stream_nothing_goes_through_nodea() {
     let rt = P2pRuntime::new(
         "dev-a",
