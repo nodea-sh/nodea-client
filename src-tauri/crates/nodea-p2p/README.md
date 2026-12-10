@@ -1,6 +1,6 @@
 # nodea-p2p
 
-The P2P shared base (nodea `docs/p2p-shared-base.md`, revision 3.1): the
+The P2P shared base (nodea `docs/p2p-shared-base.md`, revision 3.2): the
 device key, authenticated QUIC links between devices of one organization,
 sealed mDNS discovery and the prober. Projects (pool links, later ones) build
 on `PeerLinks` and nothing below it.
@@ -43,6 +43,22 @@ per-stream and 64 MiB per-connection receive windows, a 256 MiB receive
 memory cap (new streams beyond it are refused `overloaded`), 16 connections,
 64 streams per connection, 10 handshakes per second per source.
 
+### B3: PKI (appendix A, revision 3.2)
+
+Additive and inert until `set_trust` is called; nothing above changes for a
+device without B3 trust, and project 1 uses none of it.
+
+| Item | Contract |
+|---|---|
+| `set_trust(Option<pki::Trust>)` / `trust()` | Our CA certificate, the trusted roots (two during a rotation), the grant keys by `kid` and the corrected clock (`pki::Clock`, from `DeviceCert.server_time_ms`). New connections present the CA certificate (same key, so pins still match). |
+| Verifier path 2 | A dialer whose pin does not match still accepts the peer if its certificate chains to a trusted root, names our org and is for the device dialed. The acceptor verifies the peer's certificate the same way when it has trust. Validity uses the corrected clock. |
+| `open_stream_with_grant(peer, purpose, context, grant)` | Carries a COSE grant in `StreamHeader.grant`. A stream with no matching entry is accepted on a grant if the opener holds a valid, unrevoked certificate for the device id it claims and the grant is for its org, the opener, us and this purpose now (≤ 600 s). Otherwise `grant_invalid` (2). |
+| `StreamHandler::check_grant(&Grant, &StreamHeader)` | Scope check for a grant stream. The default refuses (`grant_invalid`), so purposes that don't opt in never accept grants. `PeerStream.grant` and `PeerStream.peer_cert` say what a stream was accepted on. |
+| `set_revocations(serials)` | The org's whole list (`PeerRevocations`). Connections to a revoked certificate close at once with `revoked` (19); new ones are refused. |
+| `go_offline()` / `resume()` | The backend gone 60 s with trust: every allow entry dropped and every connection without a valid certificate closed, as `suspend` does for path 1. Certified connections stay until the peer's certificate expires, and grant streams are reset at their grant's `exp`. `suspend` still closes everything (P2P turned off). |
+| `take_seen_certificates()` / `certified_connections()` | Peer certificates seen since the last call, each once, for `CertificateReport`; and how many live connections are on path 2. |
+| `testing` (feature) | A CA with the backend's certificate profile and a grant signer, for tests here and in nodea-node. Never in a release build. |
+
 ### Deviation from the spec's sketch
 
 `open_stream` returns `OpenedStream` (a send/recv pair that also holds the
@@ -63,6 +79,11 @@ it, and the backend sends allow entries for it only when `P2P_TEST_PURPOSES=1`
   refusal codes, withdrawal, keep_warm, frame limits, memory cap, duplicate
   connections, suspension, 0-RTT, handshake rate, identity binding).
 - `tests/probe.rs`: the prober and org proofs.
+- `tests/b3.rs`: B3 over real QUIC (grants, path 2, stale pins, revocation
+  within a second, offline mode, seen certificates). `src/pki.rs` and
+  `src/grant.rs` unit tests include the backend's golden vector
+  (`tests/fixtures/b3_golden.json`, from nodea
+  `backend/tests/fixtures/make_b3_golden.py`).
 - `tests/throughput.rs` (ignored): 64 × 16 MiB frames over loopback.
   `cargo test -p nodea-p2p --release --test throughput -- --ignored --nocapture`.
   On an Apple M3 Pro (11 cores, 18 GiB), release build: about 2.0 Gbit/s,
@@ -75,6 +96,11 @@ it, and the backend sends allow entries for it only when `P2P_TEST_PURPOSES=1`
   live allow entry, or a valid org proof for `probe/1`.
 - A connection speaks for one device id for its life; a header naming another
   is refused.
+- B3: a grant is accepted only from a peer on path 2 whose certificate names
+  the grant's `from`; a pinned key with a grant is refused. Grants can't be
+  revoked before `exp`, so they stay short. The corrected clock runs on a
+  monotonic timer, so rolling the wall clock back can't revive a grant or a
+  certificate.
 - Logs carry device ids, purposes, codes and key-hash prefixes (§13), never
   keys, proofs, announcement contents or allow-entry contexts.
 - The discovery key lives in memory only; the device key is in the OS key

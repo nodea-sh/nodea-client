@@ -17,6 +17,10 @@ pub mod seal;
 pub mod secret;
 pub mod tls;
 
+/// B3 test support: a CA and a grant signer. Not in release builds.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+
 pub use allow::AllowEntry;
 pub use links::{
     AllowGuard, CandidateSource, Config, DeviceId, DownReason, LinkError, LinkEvent, LinkState,

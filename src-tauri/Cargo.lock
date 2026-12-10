@@ -2810,6 +2810,7 @@ dependencies = [
  "hex",
  "if-addrs 0.16.0",
  "mdns-sd",
+ "nodea-p2p",
  "nodea-proto",
  "prost",
  "quinn",

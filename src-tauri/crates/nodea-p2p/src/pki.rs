@@ -302,83 +302,9 @@ pub fn p256_point(spki_der: &[u8]) -> Result<Vec<u8>, PkiError> {
 }
 
 #[cfg(test)]
-pub(crate) mod testca {
-    //! A CA with the backend's certificate profile, for tests on this side
-    //! (the golden vector in tests/fixtures checks the backend's own).
-    use super::*;
-    use rcgen::{
-        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-        KeyUsagePurpose, SanType,
-    };
-
-    pub struct TestCa {
-        pub root_der: Vec<u8>,
-        issuer: rcgen::Issuer<'static, KeyPair>,
-    }
-
-    impl TestCa {
-        pub fn new() -> Self {
-            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-            let mut params = CertificateParams::new(vec![]).unwrap();
-            params
-                .distinguished_name
-                .push(DnType::CommonName, "test device CA");
-            params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-            params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-            let root = params.self_signed(&key).unwrap();
-            Self {
-                root_der: root.der().to_vec(),
-                issuer: rcgen::Issuer::new(params, key),
-            }
-        }
-
-        /// A device certificate as the backend writes it, valid from
-        /// `not_before` for `hours`.
-        pub fn issue(
-            &self,
-            key: &DeviceKey,
-            device: &str,
-            org: i64,
-            not_before: SystemTime,
-            hours: u64,
-        ) -> Vec<u8> {
-            let pkcs8 = rustls::pki_types::PrivatePkcs8KeyDer::from(key.pkcs8_der().to_vec());
-            let pair =
-                KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &rcgen::PKCS_ECDSA_P256_SHA256)
-                    .unwrap();
-            let mut params = CertificateParams::new(vec![]).unwrap();
-            params.distinguished_name.push(DnType::CommonName, device);
-            params.subject_alt_names = vec![
-                SanType::URI(
-                    format!("nodea://org/{org}/device/{device}")
-                        .try_into()
-                        .unwrap(),
-                ),
-                SanType::URI("nodea://user/u-1".try_into().unwrap()),
-            ];
-            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-            params.extended_key_usages = vec![
-                ExtendedKeyUsagePurpose::ServerAuth,
-                ExtendedKeyUsagePurpose::ClientAuth,
-            ];
-            params.not_before = not_before.into();
-            params.not_after = (not_before + Duration::from_secs(hours * 3600)).into();
-            params.serial_number = Some(rcgen::SerialNumber::from_slice(
-                &crate::keystore::sha256(device.as_bytes())[..16],
-            ));
-            params
-                .signed_by(&pair, &self.issuer)
-                .unwrap()
-                .der()
-                .to_vec()
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::testca::TestCa;
     use super::*;
+    use crate::testing::TestCa;
 
     fn hours_ago(h: u64) -> SystemTime {
         SystemTime::now() - Duration::from_secs(h * 3600)

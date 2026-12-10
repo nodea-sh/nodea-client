@@ -208,106 +208,12 @@ pub fn kid_of(spki_der: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-pub(crate) mod testsign {
-    //! Grants made the way the backend makes them, for tests on this side.
-    use super::*;
-    use coset::{CoseSign1Builder, HeaderBuilder};
-    use ring::rand::SystemRandom;
-    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
-
-    pub struct GrantKey {
-        pair: EcdsaKeyPair,
-        pub spki_der: Vec<u8>,
-        pub kid: Vec<u8>,
-    }
-
-    impl GrantKey {
-        pub fn new() -> Self {
-            let rng = SystemRandom::new();
-            let pkcs8 =
-                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-            let pair =
-                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-                    .unwrap();
-            let mut spki_der = crate::keystore::P256_SPKI_PREFIX.to_vec();
-            spki_der.extend_from_slice(pair.public_key().as_ref());
-            let kid = kid_of(&spki_der);
-            Self {
-                pair,
-                spki_der,
-                kid,
-            }
-        }
-
-        pub fn entry(&self) -> (Vec<u8>, Vec<u8>) {
-            (self.kid.clone(), self.spki_der.clone())
-        }
-
-        pub fn sign_payload(&self, payload: Vec<u8>) -> Vec<u8> {
-            self.sign_with(
-                HeaderBuilder::new()
-                    .algorithm(iana::Algorithm::ES256)
-                    .key_id(self.kid.clone())
-                    .build(),
-                payload,
-            )
-        }
-
-        pub fn sign_with(&self, protected: coset::Header, payload: Vec<u8>) -> Vec<u8> {
-            let rng = SystemRandom::new();
-            CoseSign1Builder::new()
-                .protected(protected)
-                .payload(payload)
-                .create_signature(b"", |data| {
-                    self.pair.sign(&rng, data).unwrap().as_ref().to_vec()
-                })
-                .build()
-                .to_tagged_vec()
-                .unwrap()
-        }
-
-        pub fn grant(
-            &self,
-            org: i64,
-            from: &str,
-            to: &str,
-            purpose: &str,
-            nbf: i64,
-            exp: i64,
-        ) -> Vec<u8> {
-            self.sign_payload(payload(org, from, to, purpose, nbf, exp))
-        }
-    }
-
-    pub fn payload(org: i64, from: &str, to: &str, purpose: &str, nbf: i64, exp: i64) -> Vec<u8> {
-        let map = Value::Map(vec![
-            (Value::Text("org".into()), Value::Integer(org.into())),
-            (Value::Text("from".into()), Value::Text(from.into())),
-            (Value::Text("to".into()), Value::Text(to.into())),
-            (Value::Text("purpose".into()), Value::Text(purpose.into())),
-            (
-                Value::Text("scope".into()),
-                Value::Map(vec![(
-                    Value::Text("model".into()),
-                    Value::Text("m-1".into()),
-                )]),
-            ),
-            (Value::Text("nbf".into()), Value::Integer(nbf.into())),
-            (Value::Text("exp".into()), Value::Integer(exp.into())),
-        ]);
-        let mut out = Vec::new();
-        ciborium::into_writer(&map, &mut out).unwrap();
-        out
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::testsign::{payload, GrantKey};
     use super::*;
     use crate::keystore::DeviceKey;
-    use crate::pki::testca::TestCa;
     use crate::pki::{Clock, Trust};
+    use crate::testing::TestCa;
+    use crate::testing::{payload, GrantKey};
     use std::time::{Duration, SystemTime};
 
     struct World {
