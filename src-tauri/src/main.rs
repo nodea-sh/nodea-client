@@ -258,6 +258,8 @@ struct AppState {
     /// The P2P shared base. Default options only: the test switches of
     /// `nodea-node --p2p-test` cannot be set in the app.
     p2p: ai4all_tauri::p2p::P2pRuntime,
+    /// Settings › Local API (P2P project 2 §4.7).
+    local_api: Arc<ai4all_tauri::local_api::LocalApiService>,
 }
 
 /// Login with email and password
@@ -364,6 +366,9 @@ async fn logout(
         eprintln!("Failed to clear tokens from store: {}", e);
     }
 
+    // Closes the Local API's port and deletes its token (§4.7).
+    state.local_api.sign_out().await;
+
     Ok(())
 }
 
@@ -462,6 +467,29 @@ async fn get_p2p_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<ai4all_tauri::p2p::P2pStatus, String> {
     Ok(state.p2p.status().await)
+}
+
+/// Settings › Local API and the Node page's status line (US-071).
+#[tauri::command]
+async fn get_local_api(
+    state: tauri::State<'_, AppState>,
+) -> Result<ai4all_tauri::local_api::LocalApiView, String> {
+    Ok(state.local_api.view().await)
+}
+
+#[tauri::command]
+async fn set_local_api_enabled(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<ai4all_tauri::local_api::LocalApiView, String> {
+    state.local_api.set_enabled(enabled).await
+}
+
+#[tauri::command]
+async fn regenerate_local_token(
+    state: tauri::State<'_, AppState>,
+) -> Result<ai4all_tauri::local_api::LocalApiView, String> {
+    state.local_api.regenerate().await
 }
 
 /// Set (or clear) the pool part this device holds, and tell the Node page.
@@ -1322,6 +1350,24 @@ fn main() {
             // The pool stages direct links feed (P2P project 1).
             let stage_sessions = Arc::new(ai4all_tauri::stage::StageSessions::new());
             p2p.serve_stages(stage_sessions.clone());
+            // Direct requests from other devices (P2P project 2 §4.2).
+            let model_manager = model_manager::create_model_manager(model_cache_dir.clone());
+            let generations = Arc::new(ai4all_tauri::generations::Generations::new());
+            p2p.serve_inference(
+                Arc::new(nodea_node::infer::ModelGenerator {
+                    model_manager: model_manager.clone(),
+                    cache_dir: model_cache_dir.clone(),
+                }),
+                generations.clone(),
+            );
+            let local_api = Arc::new(ai4all_tauri::local_api::LocalApiService::for_desktop(
+                &app_data_dir,
+                p2p.clone(),
+            ));
+            tauri::async_runtime::spawn({
+                let local_api = local_api.clone();
+                async move { local_api.start_saved().await }
+            });
 
             // Store in app state
             app.manage(AppState {
@@ -1329,11 +1375,11 @@ fn main() {
                 refresh_token: Arc::new(Mutex::new(None)),
                 device_id: Arc::new(device_id),
                 message_log: Arc::new(Mutex::new(Vec::new())),
-                model_manager: model_manager::create_model_manager(model_cache_dir.clone()),
+                model_manager,
                 connection_status: Arc::new(Mutex::new(status::ConnectionStatus::Disconnected)),
                 model_status: Arc::new(Mutex::new(status::ModelStatus::NoModel)),
                 active_connection_cancel: Arc::new(Mutex::new(None)),
-                generations: Arc::new(ai4all_tauri::generations::Generations::new()),
+                generations,
                 stage_sessions,
                 model_cache_dir: Arc::new(model_cache_dir),
                 model_switch: Arc::new(Mutex::new(())),
@@ -1341,6 +1387,7 @@ fn main() {
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),
                 device_key,
                 p2p,
+                local_api,
             });
 
             build_tray(app)?;
@@ -1412,6 +1459,9 @@ fn main() {
             load_model_auto,
             get_all_status,
             get_p2p_status,
+            get_local_api,
+            set_local_api_enabled,
+            regenerate_local_token,
             app_updater::get_update_state,
             app_updater::check_for_updates,
             app_updater::restart_to_update
