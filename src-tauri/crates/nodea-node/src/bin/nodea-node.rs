@@ -375,7 +375,12 @@ async fn connect(backend: &str) -> Result<Channel, String> {
             .tls_config(ClientTlsConfig::new())
             .map_err(|e| format!("invalid TLS config for {backend}: {e}"))?;
     }
+    // The app's keepalive: a backend cut off without a reset (the office
+    // line pulled) ends the stream instead of leaving it open forever.
     endpoint
+        .http2_keep_alive_interval(Duration::from_secs(reconnect::KEEPALIVE_INTERVAL_SECS))
+        .keep_alive_timeout(Duration::from_secs(reconnect::KEEPALIVE_TIMEOUT_SECS))
+        .keep_alive_while_idle(true)
         .connect()
         .await
         .map_err(|e| format!("cannot connect to {backend}: {e}"))
