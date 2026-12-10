@@ -60,6 +60,7 @@ impl NodeCore {
     }
 
     pub fn with_p2p(mut self, p2p: crate::p2p::P2pRuntime) -> Self {
+        p2p.serve_stages(self.stage_sessions.clone());
         self.p2p = p2p;
         self
     }
@@ -94,6 +95,7 @@ pub async fn handle_message<E: NodeEvents>(
         }),
         outbox: tx.clone(),
         device_id: device_id.to_string(),
+        p2p: core.p2p.clone(),
     };
     let Some(action) = router.route(protocol::classify(message)).await else {
         return;

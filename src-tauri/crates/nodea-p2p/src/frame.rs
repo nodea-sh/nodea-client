@@ -107,6 +107,27 @@ pub fn stream_code(e: &io::Error) -> Option<u32> {
     None
 }
 
+/// The code a peer closed the whole connection with, from the io error a read
+/// or write on one of its streams returned. A withdrawal resets the stream and
+/// then closes the connection, both with `withdrawn` (§5.3), and the close can
+/// arrive first: then this, not `stream_code`, carries the reason.
+pub fn close_code(e: &io::Error) -> Option<u32> {
+    let inner = e.get_ref()?;
+    let lost = if let Some(quinn::ReadError::ConnectionLost(lost)) = inner.downcast_ref() {
+        lost
+    } else if let Some(quinn::WriteError::ConnectionLost(lost)) = inner.downcast_ref() {
+        lost
+    } else {
+        return None;
+    };
+    match lost {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            u32::try_from(close.error_code.into_inner()).ok()
+        }
+        _ => None,
+    }
+}
+
 /// Read a frame from a link stream, resetting the stream with
 /// `frame_too_large` when the peer announced more than `max` (§5.2).
 pub async fn read_link_frame(
@@ -124,6 +145,40 @@ pub async fn read_link_frame(
 mod tests {
     use super::*;
     use nodea_proto::StreamAccept;
+
+    fn closed_with(code: u32) -> quinn::ConnectionError {
+        quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: codes::varint(code),
+            reason: bytes::Bytes::from_static(b"withdrawn"),
+        })
+    }
+
+    #[test]
+    fn close_code_reads_the_code_the_peer_closed_the_connection_with() {
+        // A withdrawal resets the stream, then closes the connection; when the
+        // close arrives first, a read or write sees only the close (§5.3).
+        let read = io::Error::from(quinn::ReadError::ConnectionLost(closed_with(
+            codes::WITHDRAWN,
+        )));
+        assert_eq!(stream_code(&read), None);
+        assert_eq!(close_code(&read), Some(codes::WITHDRAWN));
+        let write = io::Error::from(quinn::WriteError::ConnectionLost(closed_with(
+            codes::WITHDRAWN,
+        )));
+        assert_eq!(close_code(&write), Some(codes::WITHDRAWN));
+    }
+
+    #[test]
+    fn close_code_is_none_for_a_reset_or_a_connection_that_timed_out() {
+        let reset = io::Error::from(quinn::ReadError::Reset(codes::varint(codes::WITHDRAWN)));
+        assert_eq!(close_code(&reset), None);
+        assert_eq!(stream_code(&reset), Some(codes::WITHDRAWN));
+        let timed_out = io::Error::from(quinn::ReadError::ConnectionLost(
+            quinn::ConnectionError::TimedOut,
+        ));
+        assert_eq!(close_code(&timed_out), None);
+        assert_eq!(close_code(&io::Error::other("plain")), None);
+    }
 
     #[tokio::test]
     async fn round_trip() {

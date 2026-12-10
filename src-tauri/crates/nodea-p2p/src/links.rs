@@ -266,6 +266,25 @@ impl Drop for StreamHold {
     }
 }
 
+/// Counts an incoming stream from the moment the connection hands it over,
+/// header unread: a connection retired by the duplicate rule then waits for
+/// it instead of closing under a stream it is about to accept (§5.1).
+struct IncomingHold(Arc<Conn>);
+
+impl IncomingHold {
+    fn new(conn: &Arc<Conn>) -> Self {
+        conn.incoming.fetch_add(1, Ordering::SeqCst);
+        IncomingHold(conn.clone())
+    }
+}
+
+impl Drop for IncomingHold {
+    fn drop(&mut self) {
+        self.0.incoming.fetch_sub(1, Ordering::SeqCst);
+        self.0.touch();
+    }
+}
+
 /// Withdraws its entry when dropped (§5.3).
 pub struct AllowGuard {
     inner: Weak<Inner>,
@@ -434,9 +453,28 @@ impl PeerLinks {
         purpose: &str,
         context: Vec<u8>,
     ) -> Result<OpenedStream, LinkError> {
+        let probe = purpose == PROBE;
+        let conn = self.inner.connection(peer, probe).await?;
+        match self.open_on(&conn, purpose, context.clone()).await {
+            // Both devices dialed and the peer closed this one as the
+            // duplicate (§5.1) before it saw our stream: the stream never
+            // opened, so open it on the connection that was kept.
+            Err(LinkError::Unreachable(_)) if closed_as_duplicate(&conn) => {
+                let kept = self.inner.kept_instead_of(&conn, peer, probe).await?;
+                self.open_on(&kept, purpose, context).await
+            }
+            other => other,
+        }
+    }
+
+    async fn open_on(
+        &self,
+        conn: &Arc<Conn>,
+        purpose: &str,
+        context: Vec<u8>,
+    ) -> Result<OpenedStream, LinkError> {
         let inner = &self.inner;
         let probe = purpose == PROBE;
-        let conn = inner.connection(peer, probe).await?;
         let org_proof = if probe {
             let key = inner.state.lock().unwrap().org_key.clone();
             let key = key.ok_or(LinkError::Withdrawn)?;
@@ -456,11 +494,7 @@ impl PeerLinks {
         conn.outgoing.fetch_add(1, Ordering::SeqCst);
         conn.touch();
         let hold = StreamHold(conn.clone());
-        let (mut send, mut recv) = conn
-            .conn
-            .open_bi()
-            .await
-            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+        let (mut send, mut recv) = conn.conn.open_bi().await.map_err(|e| lost(conn, e))?;
         let header = StreamHeader {
             purpose: purpose.to_string(),
             context,
@@ -470,7 +504,7 @@ impl PeerLinks {
         };
         frame::write_msg(&mut send, &header)
             .await
-            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+            .map_err(|e| lost(conn, e))?;
         let accept: StreamAccept = match tokio::time::timeout(
             inner.cfg.accept_timeout,
             frame::read_msg(&mut recv, HEADER_MAX),
@@ -488,7 +522,7 @@ impl PeerLinks {
                         code,
                         message: String::new(),
                     },
-                    None => LinkError::Unreachable(e.to_string()),
+                    None => lost(conn, e),
                 })
             }
             Ok(Ok(accept)) => accept,
@@ -744,6 +778,24 @@ fn transport_config(cfg: &Config) -> quinn::TransportConfig {
     t
 }
 
+/// Whether the peer closed `conn` because it kept another connection (§5.1).
+fn closed_as_duplicate(conn: &Conn) -> bool {
+    matches!(
+        conn.conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code.into_inner() == codes::DUPLICATE as u64
+    )
+}
+
+/// A stream on `conn` failed: unreachable, with why the connection closed
+/// when it did (a code and a reason, never stream contents).
+fn lost(conn: &Conn, e: impl std::fmt::Display) -> LinkError {
+    LinkError::Unreachable(match conn.conn.close_reason() {
+        Some(reason) => format!("{e} ({reason})"),
+        None => e.to_string(),
+    })
+}
+
 /// The reset code in a frame error, if the peer reset the stream.
 fn stream_reset_code(e: &FrameError) -> Option<u32> {
     let FrameError::Io(io) = e else { return None };
@@ -865,6 +917,28 @@ impl Inner {
             }
         }
         Some((addrs, pin))
+    }
+
+    /// The connection to `peer` the duplicate rule kept instead of `lost`.
+    /// The peer closes the loser only once it holds the winner, whose
+    /// handshake ends here moments later: wait for it rather than dial
+    /// again, since a new dial from us would lose the rule the same way.
+    async fn kept_instead_of(
+        self: &Arc<Self>,
+        lost: &Conn,
+        peer: &str,
+        probe: bool,
+    ) -> Result<Arc<Conn>, LinkError> {
+        if let Some((_, pin)) = self.dial_target(peer, probe) {
+            let until = Instant::now() + self.cfg.accept_timeout;
+            while Instant::now() < until {
+                if let Some(c) = self.usable(peer, &pin).filter(|c| c.id != lost.id) {
+                    return Ok(c);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.connection(peer, probe).await
     }
 
     fn usable(&self, peer: &str, pin: &[u8; 32]) -> Option<Arc<Conn>> {
@@ -1306,6 +1380,7 @@ async fn serve_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
+    let _hold = IncomingHold::new(&conn);
     let header: StreamHeader = match tokio::time::timeout(
         inner.cfg.accept_timeout,
         frame::read_msg(&mut recv, HEADER_MAX),
@@ -1391,7 +1466,6 @@ async fn serve_stream(
             reset: reset_tx,
         },
     );
-    conn.incoming.fetch_add(1, Ordering::SeqCst);
     let mut stream = PeerStream {
         peer_device_id: header.from_device_id.clone(),
         peer_spki_sha256: conn.peer_spki,
@@ -1418,8 +1492,6 @@ async fn serve_stream(
         }
     }
     inner.state.lock().unwrap().accepted.remove(&stream_id);
-    conn.incoming.fetch_sub(1, Ordering::SeqCst);
-    conn.touch();
 }
 
 /// Close connections nothing holds once they have been idle (§5.1, §7.1).

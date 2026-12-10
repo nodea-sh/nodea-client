@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { OrgModel, PoolView } from './api'
-import { pooledDeviceCount, poolingCopy } from './pooling'
+import { pooledDeviceCount, poolingCopy, poolLinkCopy } from './pooling'
 
 const pool = (status: string, members = 2): PoolView => ({
   id: `pool-${status}`,
@@ -51,5 +51,40 @@ describe('pooledDeviceCount', () => {
   it('leaves the plain count when no pool is serving', () => {
     expect(pooledDeviceCount(model({ state: 'needs_pool', pools: [pool('forming')] }, 0))).toBeNull()
     expect(pooledDeviceCount(model(null, 3))).toBeNull()
+  })
+})
+
+// US-069: the Node page's line for this member's outgoing hop.
+describe('poolLinkCopy', () => {
+  const linked = (hop: Partial<NonNullable<PoolView['hops']>[number]>, extra: Partial<PoolView> = {}): PoolView => ({
+    ...pool('ready'),
+    members: pool('ready').members.map((m) => ({ ...m, name: m.position === 1 ? 'Office PC' : 'Demo Mac' })),
+    link_mode: 'direct',
+    hops: [
+      { from_position: 0, to_position: 1, link: 'up', medium: 'ethernet', rtt_us: 300, reason: null, ...hop },
+      { from_position: 1, to_position: 0, link: 'up', medium: 'ethernet', rtt_us: 300, reason: null },
+    ],
+    ...extra,
+  })
+
+  it('names the next device, the medium and the round trip when direct', () => {
+    expect(poolLinkCopy(linked({}), 0)).toBe('Direct link to Office PC (Ethernet, 0.3 ms)')
+    expect(poolLinkCopy(linked({ medium: 'wifi', rtt_us: 4200 }), 0)).toBe('Direct link to Office PC (Wi-Fi, 4 ms)')
+    expect(poolLinkCopy(linked({ medium: null, rtt_us: null }), 0)).toBe('Direct link to Office PC')
+  })
+
+  it('says Through Nodea, with why, when the pool is relayed', () => {
+    expect(poolLinkCopy(linked({ link: 'down', reason: 'unreachable' }, { link_mode: 'relay' }), 0))
+      .toBe("Through Nodea (the devices can't reach each other)")
+    expect(poolLinkCopy(linked({ link: 'down', reason: 'something_new' }, { link_mode: 'relay' }), 0))
+      .toBe('Through Nodea (link down (something_new))')
+    // This hop is up, but another one is not: the pool still goes through Nodea.
+    expect(poolLinkCopy(linked({}, { link_mode: 'relay' }), 0)).toBe('Through Nodea')
+    expect(poolLinkCopy(linked({}, { link_mode: 'relay', link_pinned: true }), 0))
+      .toBe('Through Nodea: a direct link kept dropping, trying again in a few minutes')
+  })
+
+  it('says nothing for a backend that sends no hops', () => {
+    expect(poolLinkCopy(pool('ready'), 0)).toBeNull()
   })
 })

@@ -46,6 +46,11 @@ pub fn node_capabilities() -> Vec<String> {
         // over sealed mDNS, probes candidates and reports links. The backend
         // sends nothing P2P to a node without it.
         "p2p_link_v1".to_string(),
+        // P2P project 1 (nodea docs/p2p-project-1-pool-links.md): applies
+        // PoolLinks, reports PoolLinkStatus, and runs a stage_transport=DIRECT
+        // pooled request member to member on pool_stage/1. The backend sends
+        // DIRECT only to a pool whose members all have it.
+        "pool_direct_v1".to_string(),
     ]
 }
 
@@ -74,6 +79,7 @@ mod tests {
             "llama_cpp_engine",
             "layer_split_v1",
             "p2p_link_v1",
+            "pool_direct_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

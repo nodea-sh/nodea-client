@@ -1319,6 +1319,9 @@ fn main() {
                 device_key.clone(),
                 ai4all_tauri::p2p::P2pOptions::default(),
             );
+            // The pool stages direct links feed (P2P project 1).
+            let stage_sessions = Arc::new(ai4all_tauri::stage::StageSessions::new());
+            p2p.serve_stages(stage_sessions.clone());
 
             // Store in app state
             app.manage(AppState {
@@ -1331,7 +1334,7 @@ fn main() {
                 model_status: Arc::new(Mutex::new(status::ModelStatus::NoModel)),
                 active_connection_cancel: Arc::new(Mutex::new(None)),
                 generations: Arc::new(ai4all_tauri::generations::Generations::new()),
-                stage_sessions: Arc::new(ai4all_tauri::stage::StageSessions::new()),
+                stage_sessions,
                 model_cache_dir: Arc::new(model_cache_dir),
                 model_switch: Arc::new(Mutex::new(())),
                 pool_part: Arc::new(Mutex::new(None)),

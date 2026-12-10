@@ -104,6 +104,10 @@ struct Inner {
     disconnected_at: Mutex<Option<Instant>>,
     test_entries: Mutex<HashMap<String, AllowGuard>>,
     test_warm: Mutex<HashMap<String, WarmGuard>>,
+    /// P2P project 1: this member's hops in each pool.
+    pool_links: crate::pool_links::PoolLinkTable,
+    /// P2P project 1: the node's stage sessions, which `pool_stage/1` feeds.
+    stage_sessions: Mutex<Option<Arc<crate::stage::StageSessions>>>,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -134,8 +138,17 @@ impl P2pRuntime {
                 disconnected_at: Mutex::new(None),
                 test_entries: Mutex::new(HashMap::new()),
                 test_warm: Mutex::new(HashMap::new()),
+                pool_links: Default::default(),
+                stage_sessions: Mutex::new(None),
             }),
         }
+    }
+
+    /// Serve `pool_stage/1` into these sessions once the link starts (P2P
+    /// project 1 §4.4). Set before the backend session, by the node that
+    /// owns them.
+    pub fn serve_stages(&self, sessions: Arc<crate::stage::StageSessions>) {
+        *self.inner.stage_sessions.lock().unwrap() = Some(sessions);
     }
 
     /// No key: the backend never sends P2P messages to such a node, and any
@@ -152,6 +165,11 @@ impl P2pRuntime {
             .await
             .as_ref()
             .map(|r| r.links.clone())
+    }
+
+    /// This member's pool hops (P2P project 1).
+    pub fn pool_links(&self) -> crate::pool_links::PoolLinkTable {
+        self.inner.pool_links.clone()
     }
 
     /// What the Node page shows: whether links run, and whether the OS
@@ -202,6 +220,7 @@ impl P2pRuntime {
                     this.inner.opts.backend_grace
                 );
                 this.inner.test_entries.lock().unwrap().clear();
+                this.inner.pool_links.clear();
                 r.links.suspend();
             }
         });
@@ -235,6 +254,17 @@ impl P2pRuntime {
                         .request_bandwidth(&probe.peer_device_id, probe.bytes as u64);
                 }
             }
+            P2pMessage::PoolLinks(msg) => {
+                let Some(links) = self.links().await else {
+                    return;
+                };
+                let (pool_id, hops) = (msg.pool_id.clone(), msg.hops.len());
+                println!("[pool-links] pool {pool_id}: {hops} hop(s)");
+                if let Some(status) = self.inner.pool_links.apply(&links, msg) {
+                    self.send(stream_events_request::Msg::PoolLinkStatus(status))
+                        .await;
+                }
+            }
             P2pMessage::TestCommand(command) => {
                 if !self.inner.opts.test_mode {
                     eprintln!("[p2p] ignoring a test command: not started with --p2p-test");
@@ -265,6 +295,7 @@ impl P2pRuntime {
                     m.set_key(None);
                 }
                 self.inner.test_entries.lock().unwrap().clear();
+                self.inner.pool_links.clear();
                 r.links.suspend();
             }
             return;
@@ -297,6 +328,15 @@ impl P2pRuntime {
         if opts.test_mode {
             links.on_stream(ECHO, PurposeLimits::default(), Echo);
         }
+        if let Some(sessions) = self.inner.stage_sessions.lock().unwrap().clone() {
+            links.on_stream(
+                crate::pool_links::POOL_STAGE,
+                PurposeLimits {
+                    max_frame: crate::direct::MAX_FRAME,
+                },
+                crate::direct::StageHandler { sessions },
+            );
+        }
         let prober = Prober::start(links.clone(), opts.prober.clone());
         let mdns = if opts.mdns {
             let (device_id, spki_sha256) = opts
@@ -325,6 +365,7 @@ impl P2pRuntime {
             if mdns.is_some() { "on" } else { "off" }
         );
         tokio::spawn(report_loop(self.clone(), prober.clone()));
+        tokio::spawn(pool_status_loop(self.clone(), links.clone()));
         tokio::spawn(interface_loop(self.clone(), links.clone(), prober.clone()));
         Ok(Running {
             links,
@@ -466,6 +507,12 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Why the peer ended an echo stream: the code it reset or stopped the stream
+/// with or, when its connection close arrived first, the code it closed with.
+fn peer_code(e: &std::io::Error) -> Option<u32> {
+    nodea_p2p::frame::stream_code(e).or_else(|| nodea_p2p::frame::close_code(e))
+}
+
 /// `echo/1` round trips for the harness: one frame per size, each echo
 /// checked, then frames every 200 ms for `hold_ms`.
 async fn test_open(links: &PeerLinks, o: crate::proto::P2pTestOpen, report: &mut P2pTestReport) {
@@ -490,14 +537,14 @@ async fn test_open(links: &PeerLinks, o: crate::proto::P2pTestOpen, report: &mut
     for size in o.frame_sizes {
         let frame = vec![0x5a; size as usize];
         if let Err(e) = s.write_frame(&frame).await {
-            fail(report, nodea_p2p::frame::stream_code(&e), e.to_string());
+            fail(report, peer_code(&e), e.to_string());
             return;
         }
         match s.read_frame().await {
             Ok(Some(echo)) if echo == frame => report.frames_echoed += 1,
             Ok(_) => return fail(report, None, "echo differs".into()),
             Err(nodea_p2p::frame::FrameError::Io(e)) => {
-                return fail(report, nodea_p2p::frame::stream_code(&e), e.to_string())
+                return fail(report, peer_code(&e), e.to_string())
             }
             Err(e) => return fail(report, None, e.to_string()),
         }
@@ -506,13 +553,13 @@ async fn test_open(links: &PeerLinks, o: crate::proto::P2pTestOpen, report: &mut
     while Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(200)).await;
         if let Err(e) = s.write_frame(b"hold").await {
-            return fail(report, nodea_p2p::frame::stream_code(&e), e.to_string());
+            return fail(report, peer_code(&e), e.to_string());
         }
         match s.read_frame().await {
             Ok(Some(_)) => {}
             Ok(None) => return fail(report, None, "closed".into()),
             Err(nodea_p2p::frame::FrameError::Io(e)) => {
-                return fail(report, nodea_p2p::frame::stream_code(&e), e.to_string())
+                return fail(report, peer_code(&e), e.to_string())
             }
             Err(e) => return fail(report, None, e.to_string()),
         }
@@ -549,6 +596,35 @@ async fn report_loop(rt: P2pRuntime, prober: Prober) {
         }
         rt.send_report(&prober).await;
         last = Instant::now();
+    }
+}
+
+/// Report each pool hop's link changes (P2P project 1 §4.2).
+async fn pool_status_loop(rt: P2pRuntime, links: PeerLinks) {
+    let mut events = links.subscribe();
+    // Also re-read each outgoing hop on the report interval: after a request
+    // fails on a hop, the backend holds it down until it is reported again,
+    // which a link that never changed state would not do (§4.7).
+    let mut every = tokio::time::interval(rt.inner.opts.report_every);
+    loop {
+        let peers = tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) => vec![event.peer],
+                // Missed events: re-read every outgoing peer's state.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    rt.inner.pool_links.outgoing_peers()
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
+            _ = every.tick() => rt.inner.pool_links.outgoing_peers(),
+        };
+        for peer in peers {
+            let state = links.link_state(&peer);
+            for status in rt.inner.pool_links.on_link_state(&peer, &state) {
+                rt.send(stream_events_request::Msg::PoolLinkStatus(status))
+                    .await;
+            }
+        }
     }
 }
 

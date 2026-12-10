@@ -4,11 +4,13 @@
 // re-exports these modules under its own crate name.
 pub mod catalogue;
 pub mod data_dir;
+pub mod direct;
 pub mod download_rate;
 pub mod generations;
 pub mod model_manager;
 pub mod node;
 pub mod p2p;
+pub mod pool_links;
 pub mod protocol;
 pub mod reconnect;
 pub mod reload;

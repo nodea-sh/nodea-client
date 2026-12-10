@@ -72,6 +72,15 @@ test.describe('Pool member phases (US-065)', () => {
     await expect(page.getByText('Sharing', { exact: true }).first()).toBeVisible()
   })
 
+  test('serving a part says how its output reaches the next device (US-069)', async ({ page }) => {
+    await gotoPhase(page, 'pool-serving')
+    await expect(page.getByText(/Layers 0–39.*Direct link to Office PC \(Ethernet, 0\.3 ms\)\.$/)).toBeVisible()
+
+    await page.goto('/node?demo=true&phase=pool-serving&link=relay')
+    await expect(page.getByText(/Layers 0–39.*Through Nodea \(the devices can't reach each other\)\.$/)).toBeVisible()
+    await expect(page.getByText(/Direct link/)).toHaveCount(0)
+  })
+
   test('a degraded pool names the device that left', async ({ page }) => {
     await gotoPhase(page, 'pool-degraded')
 

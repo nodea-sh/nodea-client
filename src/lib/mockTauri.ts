@@ -327,6 +327,11 @@ export const demoPool = (): { model_ref: string; pool: PoolView } | null => {
   }[phase] ?? 'ready'
   const status = phase === 'pool-serving' ? 'ready' : phase === 'pool-degraded' ? 'degraded' : 'forming'
   const self = phase === 'part-downloading' ? 'downloading' : phase === 'part-loading' ? 'loading' : 'ready'
+  // ?link=relay: the hops are down and the pool goes through Nodea (US-069).
+  const relayed = new URLSearchParams(window.location.search).get('link') === 'relay'
+  const hop = (from: number, to: number) => relayed
+    ? { from_position: from, to_position: to, link: 'down', medium: null, rtt_us: null, reason: 'unreachable' }
+    : { from_position: from, to_position: to, link: 'up', medium: 'ethernet', rtt_us: 300, reason: null }
   return {
     model_ref: DEMO_POOL_MODEL,
     pool: {
@@ -339,6 +344,9 @@ export const demoPool = (): { model_ref: string; pool: PoolView } | null => {
         { device_id: 'device-002', owner_id: 'demo-user-2', name: 'Office PC', position: 1, role: 'tail',
           layers: { first: 40, last: 79 }, status: officePc },
       ],
+      link_mode: phase === 'pool-serving' && !relayed ? 'direct' : 'relay',
+      link_pinned: false,
+      hops: [hop(0, 1), hop(1, 0)],
     },
   }
 }

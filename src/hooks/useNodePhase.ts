@@ -5,6 +5,7 @@ import { isDemoMode, mockInvoke, mockListen, initMockTauri } from '@/lib/mockTau
 import { useAuth } from '@/contexts/AuthContext'
 import { apiClient, type OrgModel } from '@/lib/api'
 import { modelDisplayName } from '@/lib/recommendedModels'
+import { poolLinkCopy } from '@/lib/pooling'
 
 /* Existing backend shapes — see src-tauri/src/status.rs */
 export interface ConnectionStatus {
@@ -57,6 +58,8 @@ export interface PoolInfo {
   others: string[]
   /** The other members that are not ready yet */
   waitingFor: string[]
+  /** How this part's output reaches the next one (US-069); undefined until known */
+  link?: string
 }
 
 export function poolInfo(placement: PoolPlacement | null | undefined, models: OrgModel[] | null): PoolInfo | undefined {
@@ -76,6 +79,7 @@ export function poolInfo(placement: PoolPlacement | null | undefined, models: Or
     status: pool?.status,
     others: others.map(name),
     waitingFor: others.filter((m) => m.status !== 'ready').map(name),
+    link: (pool && poolLinkCopy(pool, placement.part - 1)) ?? undefined,
   }
 }
 
