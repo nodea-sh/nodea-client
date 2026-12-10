@@ -816,4 +816,16 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "crates/nodea-node/tests/direct_stage_tests.rs",
         ],
     ),
+    // Not an engine capability: the provider runs the same generate_streaming
+    // as a dispatched request (covered by contract_chat); infer/1, leases and
+    // receipts are nodea-node's and nodea-p2p's.
+    (
+        "infer_direct_v1",
+        &[
+            "contract_chat::plain_chat_streams_and_stops",
+            "crates/nodea-p2p/src/receipt.rs unit tests (golden against the backend)",
+            "crates/nodea-node/src/leases.rs unit tests",
+            "crates/nodea-node/tests/infer_tests.rs",
+        ],
+    ),
 ];
