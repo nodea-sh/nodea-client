@@ -81,21 +81,27 @@ pub struct LeaseBook {
 }
 
 impl LeaseBook {
-    pub fn apply(&mut self, lease: Lease) {
+    /// Whether it replaced another lease for the model, which so ended.
+    pub fn apply(&mut self, lease: Lease) -> bool {
         self.withdrawn.remove(&lease.model_ref);
-        self.leases.insert(lease.model_ref.clone(), lease);
+        let id = lease.lease_id.clone();
+        self.leases
+            .insert(lease.model_ref.clone(), lease)
+            .is_some_and(|old| old.lease_id != id)
     }
 
     /// Drop the model's lease. An empty `lease_id` is a refused
-    /// `LeaseRequest`; otherwise only the lease it names goes.
-    pub fn withdraw(&mut self, msg: &LeaseWithdraw) {
+    /// `LeaseRequest`; otherwise only the lease it names goes. Whether a
+    /// lease ended.
+    pub fn withdraw(&mut self, msg: &LeaseWithdraw) -> bool {
         let current = self.leases.get(&msg.model_ref);
         if !msg.lease_id.is_empty() && current.is_some_and(|l| l.lease_id != msg.lease_id) {
-            return;
+            return false;
         }
-        self.leases.remove(&msg.model_ref);
+        let ended = self.leases.remove(&msg.model_ref).is_some();
         self.withdrawn
             .insert(msg.model_ref.clone(), msg.reason.clone());
+        ended
     }
 
     /// The model's unexpired lease, with at least one unit.
@@ -251,6 +257,27 @@ mod tests {
         book.withdraw(&withdraw("L2", "m", "no_unit"));
         assert!(book.current("m", now).is_none());
         assert_eq!(book.withdrawn("m"), Some("no_unit"));
+    }
+
+    #[test]
+    fn the_book_says_when_a_lease_ends() {
+        let now = Instant::now();
+        let mut book = LeaseBook::default();
+        assert!(!book.apply(lease("L1", "m", &["a"], now)));
+        assert!(
+            !book.apply(lease("L1", "m", &["a"], now)),
+            "the same lease again"
+        );
+        assert!(book.apply(lease("L2", "m", &["a"], now)), "replaced");
+        assert!(
+            !book.withdraw(&withdraw("L1", "m", "no_unit")),
+            "an older lease"
+        );
+        assert!(book.withdraw(&withdraw("L2", "m", "no_unit")));
+        assert!(
+            !book.withdraw(&withdraw("", "m", "off")),
+            "a refusal ends nothing"
+        );
     }
 
     #[test]

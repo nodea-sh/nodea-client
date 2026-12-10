@@ -521,6 +521,54 @@ mod runtime {
         assert_eq!(reported[0].request_id, "kept");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receipts_go_out_when_a_lease_ends_without_waiting_for_the_tick() {
+        use nodea_node::proto::{LeaseTarget, LeaseWithdraw, RouteLease, ServingUnit};
+        let mut opts = options();
+        opts.receipt_every = Duration::from_secs(3600);
+        let rt = P2pRuntime::new(R, Some(Arc::new(DeviceKey::ephemeral())), opts);
+        let (tx, mut rx) = mpsc::channel(1024);
+        let _session = rt.session(tx).await;
+        start_link(&rt).await;
+        let lease = |id: &str| {
+            P2pMessage::RouteLease(RouteLease {
+                lease_id: id.into(),
+                model_ref: MODEL.into(),
+                units: vec![ServingUnit {
+                    targets: vec![LeaseTarget {
+                        device_id: P.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                expires_at_ms: (unix_now() as i64 + 60) * 1000,
+            })
+        };
+        let keep = |id: &str| {
+            rt.receipts().push(UsageReceipt {
+                request_id: id.into(),
+                ..Default::default()
+            })
+        };
+        // The interval's first tick fires at once; let it pass.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while rx.try_recv().is_ok() {}
+
+        rt.handle(lease("L1")).await;
+        keep("on-L1");
+        rt.handle(lease("L2")).await; // L1 ended: replaced
+        assert_eq!(receipts(&mut rx).await[0].request_id, "on-L1");
+
+        keep("on-L2");
+        rt.handle(P2pMessage::LeaseWithdraw(LeaseWithdraw {
+            lease_id: "L2".into(),
+            model_ref: MODEL.into(),
+            reason: "no_unit".into(),
+        }))
+        .await;
+        assert_eq!(receipts(&mut rx).await[0].request_id, "on-L2");
+    }
+
     // The requester's route leases (§4.1): `route` asks for a lease on the
     // first request, uses the primary unit and fails over to the next.
 

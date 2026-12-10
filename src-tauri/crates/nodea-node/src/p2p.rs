@@ -358,9 +358,13 @@ impl P2pRuntime {
                 }
             }
             P2pMessage::LeaseWithdraw(w) => {
-                self.inner.leases.lock().unwrap().withdraw(&w);
+                let ended = self.inner.leases.lock().unwrap().withdraw(&w);
                 self.keep_lease_pins().await;
                 self.inner.lease_changed.notify_waiters();
+                if ended {
+                    // §8: receipts go out at lease end too.
+                    self.send_receipts().await;
+                }
             }
             P2pMessage::TestCommand(command) => {
                 if !self.inner.opts.test_mode {
@@ -631,9 +635,13 @@ impl P2pRuntime {
                 );
             }
         }
-        self.inner.leases.lock().unwrap().apply(lease);
+        let ended = self.inner.leases.lock().unwrap().apply(lease);
         self.keep_lease_pins().await;
         self.inner.lease_changed.notify_waiters();
+        if ended {
+            // §8: the lease it replaced ended; its receipts go out now.
+            self.send_receipts().await;
+        }
     }
 
     /// Drop the `Lease` candidates of devices no lease names any more.
