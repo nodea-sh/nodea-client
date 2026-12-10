@@ -678,6 +678,7 @@ async fn a_request_caused_failure_reaches_the_backend_with_its_code() {
     let (mut client, _server) = connect(backend.clone()).await;
 
     let error = nodea_node::model_manager::GenerationError::context_length_exceeded(
+        9000,
         "The prompt is 9000 tokens, which does not fit this node's 8192-token context",
     );
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(2);
@@ -702,6 +703,10 @@ async fn a_request_caused_failure_reaches_the_backend_with_its_code() {
                 Some("context_length_exceeded")
             );
             assert!(generated.error.as_deref().unwrap().contains("9000"));
+            assert_eq!(
+                generated.usage.as_ref().map(|u| u.prompt_tokens),
+                Some(9000)
+            );
             assert!(generated.last, "a failure is terminal");
         }
         other => panic!("expected GeneratedText, got {other:?}"),

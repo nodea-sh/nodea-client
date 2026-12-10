@@ -488,4 +488,5 @@ fn the_head_rejects_a_prompt_too_long_before_prefilling() {
 
     assert_eq!(error.code, Some("context_length_exceeded"), "{error}");
     assert!(error.message.contains("512"), "{error}");
+    assert!(error.prompt_tokens.is_some_and(|n| n > 512), "{error:?}");
 }

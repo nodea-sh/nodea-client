@@ -206,8 +206,13 @@ pub fn stage_result(request_id: &str, emit: StageEmit) -> StageResult {
 
 /// A `StageResult` that fails the pooled request (§12.7). `error_code` says
 /// when the request itself was the cause, as on `GeneratedText`.
+/// A prompt too long for this node's context also carries its size as
+/// `prompt_tokens`, as `GeneratedText.usage` does.
 pub fn stage_error(request_id: &str, error: &GenerationError) -> StageResult {
-    stage_error_with(request_id, &error.message, error.code)
+    StageResult {
+        prompt_tokens: error.prompt_tokens,
+        ..stage_error_with(request_id, &error.message, error.code)
+    }
 }
 
 /// The same, with the error code the backend maps (`context_length_exceeded`,
@@ -556,14 +561,15 @@ pub async fn start_stage(
             if !cancel.is_cancelled() {
                 // A link's own failure says what went wrong better than the
                 // driver's "the link is gone".
-                let (code, error) = failure.get().unwrap_or((error.code, error.message));
-                eprintln!("Stage for {request_id} failed: {error}");
-                send_stage_result(
-                    &outbox,
-                    &device_id,
-                    stage_error_with(&request_id, &error, code),
-                )
-                .await;
+                let result = match failure.get() {
+                    Some((code, message)) => stage_error_with(&request_id, &message, code),
+                    None => stage_error(&request_id, &error),
+                };
+                eprintln!(
+                    "Stage for {request_id} failed: {}",
+                    result.error.as_deref().unwrap_or_default()
+                );
+                send_stage_result(&outbox, &device_id, result).await;
             }
         }
     }))
@@ -1310,6 +1316,7 @@ mod tests {
     async fn a_request_caused_stage_failure_carries_its_code() {
         let mut h = harness(FakeEngine {
             fail_with: Some(GenerationError::context_length_exceeded(
+                9000,
                 "The prompt is 9000 tokens, which does not fit this node's 8192-token context",
             )),
             ..Default::default()
@@ -1322,6 +1329,7 @@ mod tests {
             Some("context_length_exceeded")
         );
         assert!(failure.error.as_deref().unwrap().contains("9000"));
+        assert_eq!(failure.prompt_tokens, Some(9000));
         h.until_closed("r1").await;
     }
 

@@ -84,6 +84,10 @@ fn prompt_longer_than_context_fails_cleanly() {
     );
     // The request's fault, so the backend answers 400, not 502.
     assert_eq!(run.error_code(), Some("context_length_exceeded"));
+    // Its size, so the backend can retry on a node whose context holds it.
+    let prompt_tokens = run.usage().prompt_tokens;
+    assert!(prompt_tokens > 512, "{prompt_tokens}");
+    assert!(error.contains(&prompt_tokens.to_string()), "{error}");
 }
 
 #[test]

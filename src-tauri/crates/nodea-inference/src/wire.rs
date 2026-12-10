@@ -33,13 +33,17 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
 /// shape the backend's own timeout sentinel already produces - so no new
 /// message type or correlation logic is needed. `error_code` says when the
 /// request itself was the cause (see `GenerationError`); a backend that
-/// predates it reads `error` alone.
+/// predates it reads `error` alone. A prompt too long for this node's context
+/// also carries its size as `usage.prompt_tokens`.
 pub fn generation_error(request_id: &str, error: &GenerationError) -> GeneratedText {
     GeneratedText {
         request_id: request_id.to_string(),
         text: String::new(),
         last: true,
-        usage: None,
+        usage: error.prompt_tokens.map(|prompt_tokens| Usage {
+            prompt_tokens,
+            completion_tokens: 0,
+        }),
         finish_reason: None,
         error: Some(error.message.clone()),
         error_code: error.code.map(str::to_string),
@@ -109,13 +113,14 @@ mod tests {
         assert_eq!(message.error.as_deref(), Some("boom"));
         assert_eq!(message.error_code, None);
         assert_eq!(message.finish_reason, None);
+        assert_eq!(message.usage, None);
     }
 
     #[test]
     fn a_request_error_carries_its_code() {
         let message = generation_error(
             "req",
-            &GenerationError::context_length_exceeded("The prompt is 9000 tokens"),
+            &GenerationError::context_length_exceeded(9000, "The prompt is 9000 tokens"),
         );
 
         assert_eq!(
@@ -123,8 +128,17 @@ mod tests {
             Some("context_length_exceeded")
         );
         assert_eq!(message.error.as_deref(), Some("The prompt is 9000 tokens"));
+        // The backend retries on a node whose context holds this many tokens.
+        assert_eq!(
+            message.usage,
+            Some(Usage {
+                prompt_tokens: 9000,
+                completion_tokens: 0
+            })
+        );
 
         let message = generation_error("req", &GenerationError::invalid_request("bad id"));
         assert_eq!(message.error_code.as_deref(), Some("invalid_request"));
+        assert_eq!(message.usage, None);
     }
 }

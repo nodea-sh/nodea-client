@@ -107,13 +107,17 @@ pub const ERROR_INVALID_REQUEST: &str = "invalid_request";
 pub struct GenerationError {
     pub code: Option<&'static str>,
     pub message: String,
+    /// The prompt's size in tokens, set with `context_length_exceeded` so the
+    /// backend can retry on a node whose context holds it.
+    pub prompt_tokens: Option<u32>,
 }
 
 impl GenerationError {
-    pub fn context_length_exceeded(message: impl Into<String>) -> Self {
+    pub fn context_length_exceeded(prompt_tokens: usize, message: impl Into<String>) -> Self {
         Self {
             code: Some(ERROR_CONTEXT_LENGTH_EXCEEDED),
             message: message.into(),
+            prompt_tokens: Some(u32::try_from(prompt_tokens).unwrap_or(u32::MAX)),
         }
     }
 
@@ -121,6 +125,7 @@ impl GenerationError {
         Self {
             code: Some(ERROR_INVALID_REQUEST),
             message: message.into(),
+            prompt_tokens: None,
         }
     }
 }
@@ -131,6 +136,7 @@ impl From<String> for GenerationError {
         Self {
             code: None,
             message,
+            prompt_tokens: None,
         }
     }
 }

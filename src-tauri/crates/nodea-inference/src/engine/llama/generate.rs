@@ -117,10 +117,13 @@ impl Plan {
 /// A prompt fits when it leaves room for at least one generated token.
 pub(super) fn check_fits(prompt_tokens: usize, n_ctx: u32) -> Result<(), GenerationError> {
     if prompt_tokens + 1 > n_ctx as usize {
-        return Err(GenerationError::context_length_exceeded(format!(
-            "The prompt is {prompt_tokens} tokens, which does not fit this node's \
+        return Err(GenerationError::context_length_exceeded(
+            prompt_tokens,
+            format!(
+                "The prompt is {prompt_tokens} tokens, which does not fit this node's \
              {n_ctx}-token context"
-        )));
+            ),
+        ));
     }
     Ok(())
 }
