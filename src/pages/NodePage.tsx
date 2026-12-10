@@ -12,6 +12,7 @@ import { downloadSummary, formatBytes, formatDuration, joinNames } from '@/lib/u
 import { thisDeviceNoun } from '@/lib/platform'
 import { useNodeaUsage } from '@/hooks/useNodeaUsage'
 import { useP2pStatus } from '@/hooks/useP2pStatus'
+import { useLocalApi } from '@/hooks/useLocalApi'
 import { usageRing, USAGE_TOOLTIP } from '@/lib/usageRing'
 
 export function NodePage() {
@@ -27,6 +28,7 @@ export function NodePage() {
   const ready = isReadyPhase(node.phase)
   const usage = useNodeaUsage(ready)
   const p2p = useP2pStatus()
+  const localApi = useLocalApi().view
 
   useEffect(() => {
     let cancelled = false
@@ -234,6 +236,12 @@ export function NodePage() {
       </div>
 
       {p2p?.os_denied && <LocalNetworkNotice />}
+      {localApi?.enabled && localApi.port !== null && (
+        <p data-testid="local-api-status" className="mt-4 text-[14px] leading-[1.5] text-[var(--n-text-4)]">
+          Local API on port {localApi.port} · {localApi.served_last_hour}{' '}
+          {localApi.served_last_hour === 1 ? 'request' : 'requests'} in the last hour
+        </p>
+      )}
 
       <SetupChecklist node={node} onVisibleChange={setSettingUp} />
 

@@ -3,6 +3,15 @@ import { useOutletContext } from 'react-router-dom'
 import { invoke } from '@tauri-apps/api/core'
 import { useAuth } from '@/contexts/AuthContext'
 import { AccountSection } from '@/components/account/AccountSection'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { maskToken, snippet, SNIPPET_LABELS, type SnippetKind, useLocalApi } from '@/hooks/useLocalApi'
 import { apiClient } from '@/lib/api'
 import { isDemoMode, mockInvoke } from '@/lib/mockTauri'
 import { isTauriApp } from '@/lib/platform'
@@ -48,12 +57,14 @@ export function SettingsPage() {
       <div className="flex flex-col gap-0.5">
         <NodeNameRow />
         <Row title="Share compute" description="Whenever this device is awake and plugged in."
-             control={<Switch on={node.sharing}
+             control={<Switch label="Share compute" on={node.sharing}
                               onChange={(on) => (on ? node.setSharing(true) : node.requestPause())} />} />
         <Row last title="Model cache"
              description={cache ? `${formatGB(cache.size_bytes)} in ${cache.path}` : 'Calculating…'}
              control={<GhostButton onClick={revealCache} disabled={!cache}>Reveal</GhostButton>} />
       </div>
+
+      <LocalApiSection model={node.modelName} />
 
       <AccountSection />
 
@@ -62,6 +73,101 @@ export function SettingsPage() {
         <GhostButton onClick={logout}>Sign out</GhostButton>
       </div>
     </div>
+  )
+}
+
+/* Settings › Local API (P2P project 2 §4.7, US-071): an OpenAI-compatible
+ * API on 127.0.0.1 for apps on this computer, with the local token. */
+function LocalApiSection({ model }: { model?: string }) {
+  const { view, error, setEnabled, regenerate } = useLocalApi()
+  const [shown, setShown] = useState(false)
+  const [kind, setKind] = useState<SnippetKind>('python')
+  const [confirming, setConfirming] = useState(false)
+  const [copied, setCopied] = useState<string | null>(null)
+
+  if (!view) return null
+
+  const copy = (what: string, text: string) => {
+    navigator.clipboard.writeText(text).then(() => setCopied(what)).catch(console.error)
+  }
+  const copyLabel = (what: string) => (copied === what ? 'Copied' : 'Copy')
+  const serving = view.enabled && view.url && view.token
+  const problem = error ?? view.error
+
+  return (
+    <section aria-labelledby="local-api-heading" className="mt-[26px]">
+      <h2 id="local-api-heading" className="mb-2.5 text-[15px] font-semibold leading-none text-[var(--n-text)]">
+        Local API
+      </h2>
+      <div className="flex flex-col gap-0.5">
+        <Row first last={!serving} title="Local API"
+             description={
+               <>
+                 Only apps you run on this computer can use this. For other computers, use a gateway.
+                 {problem && <span role="alert" className="mt-1.5 block text-[var(--n-text-2)]">{problem}</span>}
+               </>
+             }
+             control={<Switch label="Local API" on={view.enabled} onChange={(on) => { setShown(false); setEnabled(on) }} />} />
+        {serving && (
+          <>
+            <Row title="Base URL" description={<code data-testid="local-api-url">{view.url}</code>}
+                 control={<GhostButton onClick={() => copy('url', view.url!)}>{copyLabel('url')}</GhostButton>} />
+            <Row title="Token"
+                 description={<code data-testid="local-api-token">{shown ? view.token : maskToken(view.token!)}</code>}
+                 control={
+                   <span className="flex flex-none gap-2">
+                     <GhostButton onClick={() => setShown(!shown)}>{shown ? 'Hide' : 'Show'}</GhostButton>
+                     <GhostButton onClick={() => copy('token', view.token!)}>{copyLabel('token')}</GhostButton>
+                     <GhostButton onClick={() => setConfirming(true)}>Regenerate</GhostButton>
+                   </span>
+                 } />
+            <div className="border border-[var(--n-line)] bg-[var(--n-sidebar)] px-[18px] py-4"
+                 style={{ borderRadius: '2px 2px 10px 10px' }}>
+              <div role="tablist" aria-label="Snippets" className="mb-3 flex gap-2">
+                {(Object.keys(SNIPPET_LABELS) as SnippetKind[]).map((k) => (
+                  <button key={k} role="tab" aria-selected={kind === k} onClick={() => setKind(k)}
+                          className="rounded-[6px] px-2.5 py-1 text-[13.5px] font-semibold"
+                          style={{
+                            color: kind === k ? 'var(--n-text)' : 'var(--n-text-4)',
+                            background: kind === k ? 'var(--n-mute-4)' : 'transparent',
+                          }}>
+                    {SNIPPET_LABELS[k]}
+                  </button>
+                ))}
+              </div>
+              <pre data-testid="local-api-snippet"
+                   className="overflow-x-auto whitespace-pre rounded-[8px] bg-[var(--n-bg,transparent)] p-3 text-[13px] leading-[1.5] text-[var(--n-text-2)]">
+                {snippet(kind, view.url!, shown ? view.token! : maskToken(view.token!), model ?? 'your-model')}
+              </pre>
+              <div className="mt-3 flex justify-end">
+                <GhostButton onClick={() => copy('snippet', snippet(kind, view.url!, view.token!, model ?? 'your-model'))}>
+                  {copied === 'snippet' ? 'Copied' : 'Copy snippet'}
+                </GhostButton>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      <Dialog open={confirming} onOpenChange={setConfirming}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Regenerate the local token?</DialogTitle>
+            <DialogDescription>
+              Apps using the old token will stop working until you give them the new one.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <GhostButton onClick={() => setConfirming(false)}>Cancel</GhostButton>
+            <button type="button"
+                    onClick={() => { setConfirming(false); setCopied(null); regenerate() }}
+                    className="rounded-[8px] bg-[var(--n-danger,#b42318)] px-[13px] py-[7px] text-[14px] font-semibold leading-none text-white">
+              Regenerate token
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </section>
   )
 }
 
@@ -189,9 +295,9 @@ function Row({
   )
 }
 
-function Switch({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
+function Switch({ label, on, onChange }: { label: string; on: boolean; onChange: (v: boolean) => void }) {
   return (
-    <button role="switch" aria-checked={on} onClick={() => onChange(!on)}
+    <button role="switch" aria-label={label} aria-checked={on} onClick={() => onChange(!on)}
             className="relative inline-block h-5 w-9 flex-none rounded-[10px] transition-colors duration-[180ms]"
             style={{ background: on ? 'var(--n-accent-700)' : 'var(--n-border)' }}>
       <span className="absolute top-0.5 h-4 w-4 rounded-full transition-[left,background] duration-[180ms]"

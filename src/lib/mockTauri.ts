@@ -229,6 +229,17 @@ export const mockInvoke = async <T>(command: string, args?: any): Promise<T> => 
     case 'nodea_usage':
       return getForcedUsage() as unknown as T
 
+    case 'get_local_api':
+      return localApiView() as unknown as T
+
+    case 'set_local_api_enabled':
+      localApi.enabled = Boolean((args as { enabled?: boolean } | undefined)?.enabled)
+      return localApiView() as unknown as T
+
+    case 'regenerate_local_token':
+      localApi.token = nextLocalToken()
+      return localApiView() as unknown as T
+
     case 'reveal_model_cache':
       console.log('[Mock Tauri] reveal_model_cache')
       return undefined as unknown as T
@@ -389,6 +400,25 @@ const getForcedP2p = () => {
   const p2p = new URLSearchParams(window.location.search).get('p2p')
   return { active: p2p !== null, connected_peers: 0, os_denied: p2p === 'os_denied' }
 }
+
+/**
+ * Settings › Local API (US-071): off until switched on, or on from the start
+ * with ?localApi=on. Used by tests/local-api.spec.ts.
+ */
+let localTokens = 0
+const nextLocalToken = () => `nodea_local_demo${String(++localTokens).padStart(4, '0')}token${localTokens}f9a`
+const localApi = {
+  enabled: new URLSearchParams(window.location.search).get('localApi') === 'on',
+  token: nextLocalToken(),
+}
+const localApiView = () => ({
+  enabled: localApi.enabled,
+  url: localApi.enabled ? 'http://127.0.0.1:47615/v1' : null,
+  port: localApi.enabled ? 47615 : null,
+  token: localApi.enabled ? localApi.token : null,
+  served_last_hour: localApi.enabled ? 12 : 0,
+  error: null,
+})
 
 const applyForcedPhase = (phase: string) => {
   switch (phase) {
