@@ -344,6 +344,9 @@ struct Conn {
     peer_spki: [u8; 32],
     /// Verifier path 2: the peer's certificate, verified at the handshake.
     cert: Option<PeerCert>,
+    /// When the CA certificate we presented on this connection expires;
+    /// None if we presented a self-signed one (no trust yet).
+    presented_until_ms: Option<i64>,
     dialed_by_us: bool,
     device: Mutex<Option<DeviceId>>,
     /// Accepted streams open on it.
@@ -370,6 +373,12 @@ impl Conn {
     /// Path 2 holds now: a CA certificate still valid at `now_ms`.
     fn certified_at(&self, now_ms: i64) -> bool {
         self.cert.as_ref().is_some_and(|c| c.not_after_ms > now_ms)
+    }
+
+    /// Both ends were certified when the connection was made, and both
+    /// certificates are still valid: a grant stream can be accepted on it.
+    fn carries_grants_at(&self, now_ms: i64) -> bool {
+        self.certified_at(now_ms) && self.presented_until_ms.is_some_and(|t| t > now_ms)
     }
 }
 
@@ -518,7 +527,10 @@ impl PeerLinks {
         grant: Vec<u8>,
     ) -> Result<OpenedStream, LinkError> {
         let probe = purpose == PROBE;
-        let conn = self.inner.connection(peer, probe).await?;
+        let mut conn = self.inner.connection(peer, probe).await?;
+        if !grant.is_empty() {
+            conn = self.inner.renewed_for_grants(conn, peer).await?;
+        }
         match self
             .open_on(&conn, purpose, context.clone(), grant.clone())
             .await
@@ -1129,6 +1141,23 @@ impl Inner {
         self.connection(peer, probe).await
     }
 
+    /// A connection made before we (or the peer) had a CA certificate, or
+    /// whose certificates have since expired, can't carry a grant stream:
+    /// the peer checks the certificate it saw at the handshake. When nothing
+    /// runs on it, close it and dial a fresh one; otherwise use it as it is.
+    async fn renewed_for_grants(
+        self: &Arc<Self>,
+        conn: Arc<Conn>,
+        peer: &str,
+    ) -> Result<Arc<Conn>, LinkError> {
+        let has_trust = self.state.lock().unwrap().trust.is_some();
+        if !has_trust || conn.carries_grants_at(self.now_ms()) || conn.busy() {
+            return Ok(conn);
+        }
+        conn.conn.close(codes::varint(codes::NONE), b"renew");
+        self.connection(peer, false).await
+    }
+
     fn usable(&self, peer: &str, pin: &[u8; 32]) -> Option<Arc<Conn>> {
         let st = self.state.lock().unwrap();
         let conn = st.by_device.get(peer).and_then(|id| st.conns.get(id))?;
@@ -1342,6 +1371,7 @@ impl Inner {
                 });
             }
         }
+        let presented_until_ms = trust.as_ref().map(|t| t.own().not_after_ms);
         if offline && cert.is_none() {
             conn.close(
                 codes::varint(codes::WITHDRAWN),
@@ -1354,6 +1384,7 @@ impl Inner {
             conn,
             peer_spki,
             cert,
+            presented_until_ms,
             dialed_by_us,
             device: Mutex::new(None),
             incoming: AtomicUsize::new(0),

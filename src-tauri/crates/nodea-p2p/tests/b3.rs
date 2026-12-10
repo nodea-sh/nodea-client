@@ -174,6 +174,44 @@ async fn a_grant_opens_a_stream_without_an_allow_entry() {
 }
 
 #[tokio::test]
+async fn a_connection_made_before_the_certificates_is_renewed_for_a_grant() {
+    // Linked on path 1 before either side had a certificate, as happens
+    // between the discovery key and the first DeviceCert.
+    let ca = TestCa::new();
+    let grants = GrantKey::new();
+    let (a, a_key) = start(A);
+    let (b, b_key) = start(B);
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    b.on_stream(GRANTED, PurposeLimits::default(), GrantedEcho::default());
+    introduce(&a, &b, b.spki_sha256());
+    let _allow = b.allow_peer(AllowEntry {
+        peer_spki_sha256: a.spki_sha256(),
+        peer_device_id: A.into(),
+        purpose: ECHO.into(),
+        context_match: vec![],
+        holder: "test".into(),
+    });
+    drop(a.open_stream(B, ECHO, vec![]).await.unwrap());
+    let before = a.connection_id(B).unwrap();
+
+    let a_cert = ca.issue_now(&a_key, A, ORG);
+    a.set_trust(Some(trust_for(&ca, &grants, A, &a_key, a_cert)))
+        .unwrap();
+    let b_cert = ca.issue_now(&b_key, B, ORG);
+    b.set_trust(Some(trust_for(&ca, &grants, B, &b_key, b_cert)))
+        .unwrap();
+
+    let now = unix_now();
+    let g = grants.grant(ORG, A, B, GRANTED, now, now + 60);
+    let mut s = a
+        .open_stream_with_grant(B, GRANTED, vec![], g)
+        .await
+        .unwrap();
+    assert!(echoes(&mut s).await);
+    assert_ne!(s.connection_id, before, "a fresh, certified connection");
+}
+
+#[tokio::test]
 async fn an_entry_still_opens_a_stream_with_no_grant() {
     let w = world();
     let _allow = w.b.links.allow_peer(AllowEntry {
