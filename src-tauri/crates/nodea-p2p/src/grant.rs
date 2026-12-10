@@ -330,6 +330,67 @@ mod tests {
         );
     }
 
+    /// A trust whose corrected clock reads `server_ms` now.
+    fn world_at(server_ms: i64) -> World {
+        let ca = TestCa::new();
+        let me = DeviceKey::ephemeral();
+        let cert = ca.issue(
+            &me,
+            "dev-a",
+            42,
+            SystemTime::now() - Duration::from_secs(3600),
+            24,
+        );
+        let key = GrantKey::new();
+        let trust = Trust::new(
+            "dev-a",
+            &me,
+            cert,
+            vec![ca.root_der.clone()],
+            vec![key.entry()],
+            Clock::from_server_time(server_ms),
+        )
+        .unwrap();
+        World {
+            trust,
+            key,
+            now: server_ms / 1000,
+        }
+    }
+
+    #[test]
+    fn nbf_and_exp_use_the_corrected_clock() {
+        // The backend is 10 minutes ahead of this machine: its grants start
+        // in this machine's future, and are valid on the corrected clock.
+        let system_s = Clock::System.now_ms() / 1000;
+        let w = world_at((system_s + 600) * 1000);
+        let g = w
+            .key
+            .grant(42, "dev-b", "dev-a", "infer/1", w.now, w.now + 60);
+        assert!(check(&g, &w.trust, "dev-b", "infer/1").is_ok());
+        assert!(
+            w.now > system_s + 60,
+            "the same grant is in the system clock's future"
+        );
+    }
+
+    #[test]
+    fn a_rolled_back_local_clock_does_not_revive_a_grant() {
+        // The local clock was set back 2 minutes: on it, a grant that
+        // expired a minute ago would still be valid. The corrected clock
+        // keeps the backend's time, so it stays expired.
+        let system_s = Clock::System.now_ms() / 1000;
+        let w = world_at((system_s + 120) * 1000);
+        let g = w
+            .key
+            .grant(42, "dev-b", "dev-a", "infer/1", w.now - 120, w.now - 60);
+        assert!(system_s < w.now - 60, "valid on the rolled-back clock");
+        assert_eq!(
+            check(&g, &w.trust, "dev-b", "infer/1"),
+            Err(GrantError::Expired)
+        );
+    }
+
     #[test]
     fn a_grant_longer_than_600_s_is_refused() {
         let w = world();
