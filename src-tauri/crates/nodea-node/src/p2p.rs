@@ -269,6 +269,7 @@ impl P2pRuntime {
         let at = Instant::now();
         *self.inner.outbox.lock().unwrap() = None;
         *self.inner.disconnected_at.lock().unwrap() = Some(at);
+        self.inner.receipts.redeliver(at);
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(this.inner.opts.backend_grace).await;
@@ -820,7 +821,8 @@ impl P2pRuntime {
     }
 
     /// Report the receipts kept so far (§8). Only while the backend stream is
-    /// up, and a failed send puts them back, so none is lost to a reconnect.
+    /// up; a failed send puts them back, and those the stream may have lost
+    /// when it ends go out again (`ReceiptBox::redeliver`).
     async fn send_receipts(&self) {
         let Some(tx) = self.inner.outbox.lock().unwrap().clone() else {
             return;
@@ -829,6 +831,7 @@ impl P2pRuntime {
         if receipts.is_empty() {
             return;
         }
+        let copies = receipts.clone();
         let msg =
             stream_events_request::Msg::UsageReceipts(crate::proto::UsageReceipts { receipts });
         let sent = tx
@@ -838,10 +841,13 @@ impl P2pRuntime {
                 device_id: self.inner.device_id.clone(),
             })
             .await;
-        if let Err(e) = sent {
-            if let Some(stream_events_request::Msg::UsageReceipts(u)) = e.0.msg {
-                for r in u.receipts {
-                    self.inner.receipts.push(r);
+        match sent {
+            Ok(()) => self.inner.receipts.reported(&copies, Instant::now()),
+            Err(e) => {
+                if let Some(stream_events_request::Msg::UsageReceipts(u)) = e.0.msg {
+                    for r in u.receipts {
+                        self.inner.receipts.push(r);
+                    }
                 }
             }
         }

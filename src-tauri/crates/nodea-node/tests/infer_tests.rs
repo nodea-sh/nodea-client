@@ -522,6 +522,28 @@ mod runtime {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn receipts_reported_on_a_stream_that_then_ends_go_out_again_on_the_next() {
+        // A backend cut off silently: the report is written to a stream that
+        // never delivers it, and only the keepalive notices.
+        let rt = P2pRuntime::new(P, Some(Arc::new(DeviceKey::ephemeral())), options());
+        let (tx, mut rx) = mpsc::channel(1024);
+        let session = rt.session(tx).await;
+        start_link(&rt).await;
+        rt.receipts().push(UsageReceipt {
+            request_id: "lost".into(),
+            ..Default::default()
+        });
+        assert_eq!(receipts(&mut rx).await[0].request_id, "lost");
+        drop(session);
+
+        let (tx, mut rx) = mpsc::channel(1024);
+        let _session = rt.session(tx).await;
+        let reported = receipts(&mut rx).await;
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].request_id, "lost");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn receipts_go_out_when_a_lease_ends_without_waiting_for_the_tick() {
         use nodea_node::proto::{LeaseTarget, LeaseWithdraw, RouteLease, ServingUnit};
         let mut opts = options();

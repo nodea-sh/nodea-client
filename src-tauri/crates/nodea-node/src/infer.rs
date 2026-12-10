@@ -41,6 +41,11 @@ const MAX_REQUEST_ID: usize = 64;
 /// Receipts kept for the next `UsageReceipts` report; beyond this the oldest
 /// go (the backend then counts "one missing").
 const MAX_PENDING_RECEIPTS: usize = 4096;
+/// How long a reported receipt is kept in case its report was lost: a backend
+/// cut off silently takes up to the keepalive (30 s) to notice, and what was
+/// written to the stream meanwhile never arrived. Past the report interval
+/// and that, with room to spare.
+pub const REDELIVER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A running generation.
 pub type GenFuture<'a> = std::pin::Pin<
@@ -97,21 +102,63 @@ impl Generator for ModelGenerator {
     }
 }
 
-/// Signed receipts waiting for the next `UsageReceipts` report.
+/// Signed receipts waiting for the next `UsageReceipts` report, and those
+/// reported in the last `REDELIVER_WINDOW`, sent again on the next session
+/// when the stream they went out on ends: the protocol has no acknowledgement,
+/// and the backend counts a copy it already has as a duplicate (§8, T10).
 #[derive(Clone, Default)]
-pub struct ReceiptBox(Arc<Mutex<Vec<UsageReceipt>>>);
+pub struct ReceiptBox(Arc<Mutex<Receipts>>);
+
+#[derive(Default)]
+struct Receipts {
+    pending: Vec<UsageReceipt>,
+    reported: std::collections::VecDeque<(Instant, UsageReceipt)>,
+}
 
 impl ReceiptBox {
     pub fn push(&self, receipt: UsageReceipt) {
-        let mut v = self.0.lock().unwrap();
-        if v.len() >= MAX_PENDING_RECEIPTS {
-            v.remove(0);
+        let mut r = self.0.lock().unwrap();
+        if r.pending.len() >= MAX_PENDING_RECEIPTS {
+            r.pending.remove(0);
         }
-        v.push(receipt);
+        r.pending.push(receipt);
     }
 
     pub fn take(&self) -> Vec<UsageReceipt> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        std::mem::take(&mut self.0.lock().unwrap().pending)
+    }
+
+    /// `receipts` were written to the backend stream at `now`.
+    pub fn reported(&self, receipts: &[UsageReceipt], now: Instant) {
+        let mut r = self.0.lock().unwrap();
+        while r
+            .reported
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > REDELIVER_WINDOW)
+        {
+            r.reported.pop_front();
+        }
+        r.reported
+            .extend(receipts.iter().map(|receipt| (now, receipt.clone())));
+        while r.reported.len() > MAX_PENDING_RECEIPTS {
+            r.reported.pop_front();
+        }
+    }
+
+    /// The stream ended at `now`: what it carried in the last
+    /// `REDELIVER_WINDOW` goes out again with the next report.
+    pub fn redeliver(&self, now: Instant) {
+        let mut r = self.0.lock().unwrap();
+        let reported = std::mem::take(&mut r.reported);
+        let mut again: Vec<UsageReceipt> = reported
+            .into_iter()
+            .filter(|(at, _)| now.duration_since(*at) <= REDELIVER_WINDOW)
+            .map(|(_, receipt)| receipt)
+            .collect();
+        again.append(&mut r.pending);
+        let excess = again.len().saturating_sub(MAX_PENDING_RECEIPTS);
+        again.drain(..excess);
+        r.pending = again;
     }
 }
 
@@ -456,4 +503,43 @@ pub async fn request(
         return Ok(None);
     }
     Ok(Some(r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn receipt(id: &str) -> UsageReceipt {
+        UsageReceipt {
+            request_id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn ids(v: Vec<UsageReceipt>) -> Vec<String> {
+        v.into_iter().map(|r| r.request_id).collect()
+    }
+
+    #[test]
+    fn receipts_reported_on_a_stream_that_ended_go_out_again_before_the_new_ones() {
+        let (book, now) = (ReceiptBox::default(), Instant::now());
+        book.push(receipt("a"));
+        book.reported(&book.take(), now);
+        book.push(receipt("b"));
+        book.redeliver(now + Duration::from_secs(30));
+        assert_eq!(ids(book.take()), ["a", "b"]);
+        // Once: a second end of stream has nothing more to send again.
+        book.redeliver(now + Duration::from_secs(31));
+        assert!(book.take().is_empty());
+    }
+
+    #[test]
+    fn only_the_last_window_of_reports_is_sent_again() {
+        let (book, now) = (ReceiptBox::default(), Instant::now());
+        book.reported(&[receipt("old")], now);
+        book.reported(&[receipt("recent")], now + Duration::from_secs(50));
+        book.redeliver(now + REDELIVER_WINDOW + Duration::from_secs(1));
+        assert_eq!(ids(book.take()), ["recent"]);
+    }
 }
