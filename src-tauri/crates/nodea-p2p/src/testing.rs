@@ -187,18 +187,29 @@ impl GrantKey {
 
 /// A grant payload with scope `{model: "m-1"}`.
 pub fn payload(org: i64, from: &str, to: &str, purpose: &str, nbf: i64, exp: i64) -> Vec<u8> {
+    payload_scoped(org, from, to, purpose, nbf, exp, &[("model", "m-1")])
+}
+
+/// A grant payload with these text scope entries (project 2: model, lease).
+pub fn payload_scoped(
+    org: i64,
+    from: &str,
+    to: &str,
+    purpose: &str,
+    nbf: i64,
+    exp: i64,
+    scope: &[(&str, &str)],
+) -> Vec<u8> {
+    let scope = scope
+        .iter()
+        .map(|(k, v)| (Value::Text((*k).into()), Value::Text((*v).into())))
+        .collect();
     let map = Value::Map(vec![
         (Value::Text("org".into()), Value::Integer(org.into())),
         (Value::Text("from".into()), Value::Text(from.into())),
         (Value::Text("to".into()), Value::Text(to.into())),
         (Value::Text("purpose".into()), Value::Text(purpose.into())),
-        (
-            Value::Text("scope".into()),
-            Value::Map(vec![(
-                Value::Text("model".into()),
-                Value::Text("m-1".into()),
-            )]),
-        ),
+        (Value::Text("scope".into()), Value::Map(scope)),
         (Value::Text("nbf".into()), Value::Integer(nbf.into())),
         (Value::Text("exp".into()), Value::Integer(exp.into())),
     ]);

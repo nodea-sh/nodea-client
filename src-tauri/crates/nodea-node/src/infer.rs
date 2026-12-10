@@ -1,0 +1,459 @@
+//! The `infer/1` purpose (P2P project 2 §4.2): a request served device to
+//! device on a route lease's grant, with no content through the backend.
+//!
+//! Requester → provider: `ChatCompletionRequest`, then optionally
+//! `CancelGeneration`. Provider → requester: `GeneratedText` until `last`,
+//! then a `UsageReceipt` signed by the provider (§8), then FIN. The requester
+//! countersigns the receipt; both report their copy in `UsageReceipts`.
+//!
+//! The provider runs the same generation code as a dispatched request
+//! (`Generator` for the model manager), refuses with `overloaded` while it is
+//! busy so the requester fails over (§4.1), and accepts only a grant whose
+//! scope names the model it has loaded and the stream's lease. There is no
+//! token budget (M2 decision).
+
+use crate::generations::Generations;
+use crate::model_manager::{ChatTurn, GenerationOptions, SharedModelManager};
+use crate::openai_request::{chat_turns, generation_options};
+use crate::proto::{
+    CancelGeneration, ChatCompletionRequest, GeneratedText, InferContext, Path, UsageReceipt,
+};
+use nodea_inference::types::{GenerationOutcome, TokenUpdate};
+use nodea_inference::wire;
+use nodea_p2p::grant::Grant;
+use nodea_p2p::keystore::DeviceKey;
+use nodea_p2p::links::{BoxFuture, PeerStream};
+use nodea_p2p::{codes, frame, receipt, AllowEntry, LinkError, PeerLinks, StreamHandler};
+use nodea_proto::StreamHeader;
+use prost::Message;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
+
+pub const PURPOSE: &str = "infer/1";
+/// Largest frame either side accepts: a long conversation in one request.
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+const MAX_REQUEST_ID: usize = 64;
+/// Receipts kept for the next `UsageReceipts` report; beyond this the oldest
+/// go (the backend then counts "one missing").
+const MAX_PENDING_RECEIPTS: usize = 4096;
+
+/// A running generation.
+pub type GenFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<GenerationOutcome, String>> + Send + 'a>,
+>;
+
+/// What a provider generates with. The model manager in production; a fake
+/// in tests (`cargo test` on macOS can't create a Metal device).
+pub trait Generator: Send + Sync + 'static {
+    /// Whether a generation is running (a dispatched one or another
+    /// `infer/1`): the provider then refuses with `overloaded`.
+    fn busy(&self) -> bool;
+    /// The registry key of the whole model loaded now, if any.
+    fn loaded_model_ref(&self) -> Option<String>;
+    fn generate<'a>(
+        &'a self,
+        turns: Vec<ChatTurn>,
+        options: GenerationOptions,
+        cancel: CancellationToken,
+        on_update: Box<dyn FnMut(TokenUpdate) -> Result<(), String> + Send + 'a>,
+    ) -> GenFuture<'a>;
+}
+
+/// The model manager as a `Generator`: the same lock and generation code as
+/// a request the backend dispatches.
+pub struct ModelGenerator {
+    pub model_manager: SharedModelManager,
+    pub cache_dir: PathBuf,
+}
+
+impl Generator for ModelGenerator {
+    fn busy(&self) -> bool {
+        self.model_manager.try_lock().is_err()
+    }
+
+    fn loaded_model_ref(&self) -> Option<String> {
+        let mm = self.model_manager.try_lock().ok()?;
+        let name = mm.loaded_model_path()?.file_name()?.to_str()?.to_string();
+        crate::catalogue::registry_key(&self.cache_dir, &name)
+    }
+
+    fn generate<'a>(
+        &'a self,
+        turns: Vec<ChatTurn>,
+        options: GenerationOptions,
+        cancel: CancellationToken,
+        on_update: Box<dyn FnMut(TokenUpdate) -> Result<(), String> + Send + 'a>,
+    ) -> GenFuture<'a> {
+        Box::pin(async move {
+            let mm = self.model_manager.lock().await;
+            mm.generate_streaming(&turns, &options, &cancel, on_update)
+                .await
+        })
+    }
+}
+
+/// Signed receipts waiting for the next `UsageReceipts` report.
+#[derive(Clone, Default)]
+pub struct ReceiptBox(Arc<Mutex<Vec<UsageReceipt>>>);
+
+impl ReceiptBox {
+    pub fn push(&self, receipt: UsageReceipt) {
+        let mut v = self.0.lock().unwrap();
+        if v.len() >= MAX_PENDING_RECEIPTS {
+            v.remove(0);
+        }
+        v.push(receipt);
+    }
+
+    pub fn take(&self) -> Vec<UsageReceipt> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+/// The provider side: registered on `PeerLinks` for `infer/1`.
+pub struct InferHandler {
+    pub generator: Arc<dyn Generator>,
+    pub generations: Arc<Generations>,
+    pub key: Arc<DeviceKey>,
+    pub device_id: String,
+    pub receipts: ReceiptBox,
+    in_flight: Arc<AtomicUsize>,
+    /// (lease, request id) already accepted, until the grant's exp: no replay.
+    seen: Mutex<HashMap<(String, String), i64>>,
+}
+
+impl InferHandler {
+    pub fn new(
+        generator: Arc<dyn Generator>,
+        generations: Arc<Generations>,
+        key: Arc<DeviceKey>,
+        device_id: &str,
+        receipts: ReceiptBox,
+    ) -> Self {
+        Self {
+            generator,
+            generations,
+            key,
+            device_id: device_id.to_string(),
+            receipts,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn serve_stream(&self, stream: &mut PeerStream) {
+        let _slot = Slot::take(&self.in_flight);
+        let Ok(ctx) = InferContext::decode(stream.context.as_slice()) else {
+            return;
+        };
+        let started = Instant::now();
+        let request = match frame::read_link_frame(&mut stream.recv, MAX_FRAME).await {
+            Ok(Some(bytes)) => ChatCompletionRequest::decode(bytes.as_slice()).ok(),
+            _ => return,
+        };
+        let mut usage = (0u32, 0u32);
+        let mut sent_last = false;
+        let failure = match request {
+            None => Some((
+                "The request is not a ChatCompletionRequest",
+                "invalid_request",
+            )),
+            Some(request) => {
+                let turns = chat_turns(&request);
+                if turns.is_empty() {
+                    Some(("No messages in chat request", "invalid_request"))
+                } else {
+                    let options = generation_options(&request);
+                    match self.generate(stream, &ctx, turns, options).await {
+                        Ok((u, last)) => {
+                            usage = u;
+                            sent_last = last;
+                            None
+                        }
+                        Err(e) => {
+                            eprintln!("[infer] request {}: {e}", ctx.request_id);
+                            Some(("Generation failed on the provider", "provider_error"))
+                        }
+                    }
+                }
+            }
+        };
+        if !sent_last {
+            let mut end = wire::generation_error(
+                &ctx.request_id,
+                failure.map(|f| f.0).unwrap_or("Generation ended"),
+            );
+            end.error_code = failure.map(|f| f.1.to_string());
+            let _ = stream.write_frame(&end.encode_to_vec()).await;
+        }
+        let mut r = UsageReceipt {
+            request_id: ctx.request_id.clone(),
+            lease_id: ctx.lease_id.clone(),
+            prompt_tokens: usage.0,
+            completion_tokens: usage.1,
+            duration_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            path: path_to(stream.remote.ip()) as i32,
+            provider_device_id: self.device_id.clone(),
+            model_ref: ctx.model_ref.clone(),
+            ..Default::default()
+        };
+        if receipt::sign_as_provider(&mut r, &self.key).is_err() {
+            return;
+        }
+        let _ = stream.write_frame(&r.encode_to_vec()).await;
+        let _ = stream.send.finish();
+        self.receipts.push(r);
+    }
+
+    /// Run the generation, streaming its frames; a frame from the requester
+    /// (`CancelGeneration`) or its reset stops it. Returns the usage and
+    /// whether the `last` frame went out.
+    async fn generate(
+        &self,
+        stream: &mut PeerStream,
+        ctx: &InferContext,
+        turns: Vec<ChatTurn>,
+        options: GenerationOptions,
+    ) -> Result<((u32, u32), bool), String> {
+        let gen_id = format!("infer:{}:{}", ctx.lease_id, ctx.request_id);
+        let Some(cancel) = self.generations.begin(&gen_id).await else {
+            return Err("the node is switching models".into());
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<GeneratedText>();
+        let request_id = ctx.request_id.clone();
+        let generation = self.generator.generate(
+            turns,
+            options,
+            cancel.clone(),
+            Box::new(move |update| {
+                tx.send(wire::generated_text(&request_id, &update))
+                    .map_err(|_| "the requester went away".to_string())
+            }),
+        );
+        let (send, recv) = (&mut stream.send, &mut stream.recv);
+        let writer = async {
+            let (mut usage, mut last) = ((0, 0), false);
+            while let Some(text) = rx.recv().await {
+                if let Some(u) = &text.usage {
+                    usage = (u.prompt_tokens, u.completion_tokens);
+                }
+                last |= text.last;
+                if frame::write_frame(send, &text.encode_to_vec())
+                    .await
+                    .is_err()
+                {
+                    cancel.cancel();
+                }
+            }
+            (usage, last)
+        };
+        let reader = async {
+            loop {
+                match frame::read_link_frame(recv, MAX_FRAME).await {
+                    Ok(Some(_)) => cancel.cancel(),                 // CancelGeneration
+                    Ok(None) => std::future::pending::<()>().await, // FIN: keep going
+                    Err(_) => {
+                        cancel.cancel();
+                        std::future::pending::<()>().await
+                    }
+                }
+            }
+        };
+        let (outcome, written) = tokio::select! {
+            done = async { tokio::join!(generation, writer) } => done,
+            _ = reader => unreachable!("the reader never ends"),
+        };
+        self.generations.finish(&gen_id).await;
+        outcome.map(|_| written)
+    }
+}
+
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Slot(counter.clone())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// The receipt's path: a peer on a private, link-local or loopback address
+/// is on the LAN (M2 has nothing else); anything else is direct over WAN.
+fn path_to(ip: IpAddr) -> Path {
+    let lan = match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_private() || v4.is_loopback())
+        }
+    };
+    if lan {
+        Path::DirectLan
+    } else {
+        Path::DirectWan
+    }
+}
+
+impl StreamHandler for InferHandler {
+    /// `infer/1` takes grants only, never an allow entry.
+    fn check(&self, _entry: Option<&AllowEntry>, _header: &StreamHeader) -> Result<(), u32> {
+        Err(codes::NOT_ALLOWED)
+    }
+
+    fn check_grant(&self, grant: &Grant, header: &StreamHeader) -> Result<(), u32> {
+        let ctx =
+            InferContext::decode(header.context.as_slice()).map_err(|_| codes::SCOPE_REFUSED)?;
+        if ctx.request_id.is_empty() || ctx.request_id.len() > MAX_REQUEST_ID {
+            return Err(codes::SCOPE_REFUSED);
+        }
+        if grant.scope_text("model") != Some(ctx.model_ref.as_str())
+            || grant.scope_text("lease") != Some(ctx.lease_id.as_str())
+        {
+            return Err(codes::SCOPE_REFUSED);
+        }
+        if self.in_flight.load(Ordering::SeqCst) > 0 || self.generator.busy() {
+            return Err(codes::OVERLOADED);
+        }
+        if self.generator.loaded_model_ref().as_deref() != Some(ctx.model_ref.as_str()) {
+            return Err(codes::SCOPE_REFUSED);
+        }
+        let mut seen = self.seen.lock().unwrap();
+        let now = unix_now();
+        seen.retain(|_, exp| *exp >= now);
+        let key = (ctx.lease_id, ctx.request_id);
+        if seen.contains_key(&key) {
+            return Err(codes::SCOPE_REFUSED);
+        }
+        seen.insert(key, grant.exp);
+        Ok(())
+    }
+
+    fn serve<'a>(&'a self, stream: &'a mut PeerStream) -> BoxFuture<'a> {
+        Box::pin(self.serve_stream(stream))
+    }
+}
+
+/// Why a direct request did not complete; the requester then tries the
+/// next unit (§4.1) or falls back (§4.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InferError {
+    /// The provider refused with `overloaded`: try the next unit.
+    Busy,
+    /// No connection: try the next unit.
+    Unreachable(String),
+    /// The provider refused the grant or its scope (code).
+    Refused(u32),
+    /// The stream broke after it was accepted: an error to the caller, never
+    /// a silent resend (§4.5).
+    Broken(String),
+}
+
+impl InferError {
+    /// Whether the next unit may be tried for the same request.
+    pub fn try_next(&self) -> bool {
+        !matches!(self, InferError::Broken(_))
+    }
+
+    /// The fallback reason reported for it (§4.5).
+    pub fn reason(&self) -> &'static str {
+        match self {
+            InferError::Busy => "primary_busy",
+            InferError::Unreachable(_) => "connect_failed",
+            InferError::Refused(_) => "refused",
+            InferError::Broken(_) => "provider_failed",
+        }
+    }
+}
+
+fn link_error(e: LinkError) -> InferError {
+    match e {
+        LinkError::Refused { code, .. } if code == codes::OVERLOADED => InferError::Busy,
+        LinkError::Refused { code, .. } => InferError::Refused(code),
+        other => InferError::Unreachable(other.to_string()),
+    }
+}
+
+/// The requester side: send one request to `provider` on its lease grant,
+/// calling `on_text` with every `GeneratedText` (the last has `last` set).
+/// Returns the provider's receipt, countersigned, when it arrives intact.
+#[allow(clippy::too_many_arguments)]
+pub async fn request(
+    links: &PeerLinks,
+    key: &DeviceKey,
+    provider: &str,
+    grant: Vec<u8>,
+    ctx: InferContext,
+    chat: &ChatCompletionRequest,
+    mut on_text: impl FnMut(GeneratedText),
+    cancel: CancellationToken,
+) -> Result<Option<UsageReceipt>, InferError> {
+    let mut s = links
+        .open_stream_with_grant(provider, PURPOSE, ctx.encode_to_vec(), grant)
+        .await
+        .map_err(link_error)?;
+    s.write_frame(&chat.encode_to_vec())
+        .await
+        .map_err(|e| InferError::Broken(e.to_string()))?;
+    let mut cancel_sent = false;
+    loop {
+        let next = tokio::select! {
+            _ = cancel.cancelled(), if !cancel_sent => {
+                cancel_sent = true;
+                let _ = s.write_frame(&CancelGeneration {}.encode_to_vec()).await;
+                continue;
+            }
+            next = s.read_frame() => next,
+        };
+        let bytes = match next {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(InferError::Broken("the provider closed early".into())),
+            Err(e) => return Err(InferError::Broken(e.to_string())),
+        };
+        let text = GeneratedText::decode(bytes.as_slice())
+            .map_err(|_| InferError::Broken("not a GeneratedText".into()))?;
+        let last = text.last;
+        on_text(text);
+        if last {
+            break;
+        }
+    }
+    let _ = s.send.finish();
+    let receipt = match s.read_frame().await {
+        Ok(Some(bytes)) => UsageReceipt::decode(bytes.as_slice()).ok(),
+        _ => None,
+    };
+    let Some(mut r) = receipt.filter(|r| {
+        r.request_id == ctx.request_id
+            && r.lease_id == ctx.lease_id
+            && r.model_ref == ctx.model_ref
+            && r.provider_device_id == provider
+    }) else {
+        return Ok(None);
+    };
+    if receipt::countersign(&mut r, key).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(r))
+}
