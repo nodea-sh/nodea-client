@@ -61,6 +61,13 @@ impl NodeCore {
 
     pub fn with_p2p(mut self, p2p: crate::p2p::P2pRuntime) -> Self {
         p2p.serve_stages(self.stage_sessions.clone());
+        p2p.serve_inference(
+            Arc::new(crate::infer::ModelGenerator {
+                model_manager: self.model_manager.clone(),
+                cache_dir: (*self.model_cache_dir).clone(),
+            }),
+            self.generations.clone(),
+        );
         self.p2p = p2p;
         self
     }

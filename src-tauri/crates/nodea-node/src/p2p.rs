@@ -62,6 +62,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// What `infer/1` serves from: the generator and the node's generations.
+type Inference = (
+    Arc<dyn crate::infer::Generator>,
+    Arc<crate::generations::Generations>,
+);
+
 /// How the node runs the P2P base. The test fields exist for the network
 /// e2e harness and are set only by `nodea-node --p2p-test`; the desktop app
 /// has no way to set them.
@@ -82,6 +88,8 @@ pub struct P2pOptions {
     pub no_clock_offset: bool,
     pub report_every: Duration,
     pub report_min_gap: Duration,
+    /// How often signed receipts are reported (P2P project 2 §8).
+    pub receipt_every: Duration,
     pub prober: ProberConfig,
 }
 
@@ -96,6 +104,7 @@ impl Default for P2pOptions {
             no_clock_offset: false,
             report_every: Duration::from_secs(30),
             report_min_gap: Duration::from_secs(5),
+            receipt_every: Duration::from_secs(10),
             prober: ProberConfig::default(),
         }
     }
@@ -126,6 +135,10 @@ struct Inner {
     /// B3: bumped on every new certificate, so only the latest renewal timer
     /// fires.
     cert_generation: std::sync::atomic::AtomicU64,
+    /// P2P project 2: what `infer/1` serves from, set by the node.
+    inference: Mutex<Option<Inference>>,
+    /// P2P project 2 §8: signed receipts waiting for the next report.
+    receipts: crate::infer::ReceiptBox,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -160,6 +173,8 @@ impl P2pRuntime {
                 stage_sessions: Mutex::new(None),
                 revocations: Mutex::new(Vec::new()),
                 cert_generation: std::sync::atomic::AtomicU64::new(0),
+                inference: Mutex::new(None),
+                receipts: Default::default(),
             }),
         }
     }
@@ -169,6 +184,21 @@ impl P2pRuntime {
     /// owns them.
     pub fn serve_stages(&self, sessions: Arc<crate::stage::StageSessions>) {
         *self.inner.stage_sessions.lock().unwrap() = Some(sessions);
+    }
+
+    /// Serve `infer/1` from this generator once the link starts (P2P project
+    /// 2 §4.2). Set before the backend session, by the node that owns it.
+    pub fn serve_inference(
+        &self,
+        generator: Arc<dyn crate::infer::Generator>,
+        generations: Arc<crate::generations::Generations>,
+    ) {
+        *self.inner.inference.lock().unwrap() = Some((generator, generations));
+    }
+
+    /// Receipts waiting for the next `UsageReceipts` report (§8).
+    pub fn receipts(&self) -> crate::infer::ReceiptBox {
+        self.inner.receipts.clone()
     }
 
     /// No key: the backend never sends P2P messages to such a node, and any
@@ -480,6 +510,21 @@ impl P2pRuntime {
                 crate::direct::StageHandler { sessions },
             );
         }
+        if let Some((generator, generations)) = self.inner.inference.lock().unwrap().clone() {
+            links.on_stream(
+                crate::infer::PURPOSE,
+                PurposeLimits {
+                    max_frame: crate::infer::MAX_FRAME,
+                },
+                crate::infer::InferHandler::new(
+                    generator,
+                    generations,
+                    key.clone(),
+                    &self.inner.device_id,
+                    self.inner.receipts.clone(),
+                ),
+            );
+        }
         let prober = Prober::start(links.clone(), opts.prober.clone());
         let mdns = if opts.mdns {
             let (device_id, spki_sha256) = opts
@@ -511,6 +556,7 @@ impl P2pRuntime {
             links.set_revocations(self.inner.revocations.lock().unwrap().clone());
         }
         tokio::spawn(report_loop(self.clone(), prober.clone()));
+        tokio::spawn(receipt_loop(self.clone(), links.clone()));
         tokio::spawn(pool_status_loop(self.clone(), links.clone()));
         tokio::spawn(interface_loop(self.clone(), links.clone(), prober.clone()));
         Ok(Running {
@@ -530,6 +576,34 @@ impl P2pRuntime {
                     device_id: self.inner.device_id.clone(),
                 })
                 .await;
+        }
+    }
+
+    /// Report the receipts kept so far (§8). Only while the backend stream is
+    /// up, and a failed send puts them back, so none is lost to a reconnect.
+    async fn send_receipts(&self) {
+        let Some(tx) = self.inner.outbox.lock().unwrap().clone() else {
+            return;
+        };
+        let receipts = self.inner.receipts.take();
+        if receipts.is_empty() {
+            return;
+        }
+        let msg =
+            stream_events_request::Msg::UsageReceipts(crate::proto::UsageReceipts { receipts });
+        let sent = tx
+            .send(StreamEventsRequest {
+                msg: Some(msg),
+                user_id: String::new(),
+                device_id: self.inner.device_id.clone(),
+            })
+            .await;
+        if let Err(e) = sent {
+            if let Some(stream_events_request::Msg::UsageReceipts(u)) = e.0.msg {
+                for r in u.receipts {
+                    self.inner.receipts.push(r);
+                }
+            }
         }
     }
 
@@ -782,6 +856,22 @@ async fn report_loop(rt: P2pRuntime, prober: Prober) {
             rt.send_cert_report(&links).await;
         }
         last = Instant::now();
+    }
+}
+
+/// Send the kept receipts every `receipt_every` (§8), until the link stops.
+async fn receipt_loop(rt: P2pRuntime, links: PeerLinks) {
+    let mut events = links.subscribe();
+    let mut every = tokio::time::interval(rt.inner.opts.receipt_every);
+    loop {
+        tokio::select! {
+            _ = every.tick() => rt.send_receipts().await,
+            e = events.recv() => {
+                if let Err(tokio::sync::broadcast::error::RecvError::Closed) = e {
+                    return;
+                }
+            }
+        }
     }
 }
 

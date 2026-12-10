@@ -390,3 +390,134 @@ async fn an_allow_entry_cannot_open_infer() {
         Err(nodea_p2p::LinkError::Refused { code, .. }) if code == codes::NOT_ALLOWED
     ));
 }
+
+// The runtime (`P2pRuntime`): a node that serves inference registers infer/1
+// when its link starts and reports its receipts to the backend (§8).
+
+mod runtime {
+    use super::*;
+    use nodea_node::p2p::{P2pOptions, P2pRuntime};
+    use nodea_node::proto::{
+        stream_events_request::Msg, DeviceCert, DiscoveryKey, GrantKey as GrantKeyMsg,
+        StreamEventsRequest, UsageReceipt,
+    };
+    use nodea_node::protocol::P2pMessage;
+    use tokio::sync::mpsc;
+
+    fn options() -> P2pOptions {
+        let mut opts = P2pOptions {
+            mdns: false,
+            ..P2pOptions::default()
+        };
+        opts.receipt_every = Duration::from_millis(100);
+        opts
+    }
+
+    async fn receipts(rx: &mut mpsc::Receiver<StreamEventsRequest>) -> Vec<UsageReceipt> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let m = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for UsageReceipts")
+                .expect("outbox closed");
+            if let Some(Msg::UsageReceipts(u)) = m.msg {
+                return u.receipts;
+            }
+        }
+    }
+
+    async fn start_link(rt: &P2pRuntime) {
+        rt.handle(P2pMessage::DiscoveryKey(DiscoveryKey {
+            key: vec![3; 32],
+            key_id: 1,
+        }))
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_serving_runtime_answers_infer_and_reports_the_receipt() {
+        let (ca, grants) = (TestCa::new(), GrantKey::new());
+        let key = Arc::new(DeviceKey::ephemeral());
+        let rt = P2pRuntime::new(P, Some(key.clone()), options());
+        rt.serve_inference(
+            Arc::new(FakeGen {
+                tokens: vec!["hi"],
+                loaded: Mutex::new(Some(MODEL.into())),
+                ..Default::default()
+            }),
+            Arc::new(Generations::new()),
+        );
+        let (tx, mut rx) = mpsc::channel(1024);
+        let _session = rt.session(tx).await;
+        start_link(&rt).await;
+        let (kid, spki_der) = grants.entry();
+        rt.handle(P2pMessage::DeviceCert(DeviceCert {
+            cert_der: ca.issue_now(&key, P, ORG),
+            ca_roots_der: vec![ca.root_der.clone()],
+            grant_keys: vec![GrantKeyMsg { kid, spki_der }],
+            server_time_ms: unix_now() * 1000,
+            extra_signatures: vec![],
+            error: String::new(),
+        }))
+        .await;
+
+        let (requester, requester_key) = start(R, &ca, &grants);
+        let port = rt.links().await.unwrap().local_addr().unwrap().port();
+        requester.add_candidates(
+            P,
+            CandidateSource::Lease,
+            vec![([127, 0, 0, 1], port).into()],
+            key.spki_sha256(),
+        );
+        let now = unix_now();
+        let grant = grants.sign_payload(payload_scoped(
+            ORG,
+            R,
+            P,
+            infer::PURPOSE,
+            now - 1,
+            now + 60,
+            &[("model", MODEL), ("lease", LEASE)],
+        ));
+        let mut text = String::new();
+        let got = infer::request(
+            &requester,
+            &requester_key,
+            P,
+            grant,
+            ctx("req-1"),
+            &chat(),
+            |t| text.push_str(&t.text),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(text, "hi");
+
+        let reported = receipts(&mut rx).await;
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].request_id, got.request_id);
+        assert!(receipt::provider_signed(&reported[0], key.spki_der()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receipts_kept_without_the_backend_go_out_with_the_next_session() {
+        let rt = P2pRuntime::new(P, Some(Arc::new(DeviceKey::ephemeral())), options());
+        let (tx, _rx) = mpsc::channel(1024);
+        let session = rt.session(tx).await;
+        start_link(&rt).await;
+        drop(session);
+        rt.receipts().push(UsageReceipt {
+            request_id: "kept".into(),
+            ..Default::default()
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (tx, mut rx) = mpsc::channel(1024);
+        let _session = rt.session(tx).await;
+        let reported = receipts(&mut rx).await;
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].request_id, "kept");
+    }
+}
