@@ -98,8 +98,10 @@ it, and the backend sends allow entries for it only when `P2P_TEST_PURPOSES=1`
   is refused.
 - B3: a grant is accepted only from a peer on path 2 whose certificate names
   the grant's `from`; a pinned key with a grant is refused. Grants can't be
-  revoked before `exp`, so they stay short. The corrected clock runs on a
-  monotonic timer, so rolling the wall clock back can't revive a grant or a
+  revoked before `exp`, so they stay short. The corrected clock adds the
+  larger of the monotonic and the wall-clock time since the backend's
+  `server_time_ms`, so neither rolling the wall clock back nor a sleep (which
+  stops the monotonic clock) can make it run behind and revive a grant or a
   certificate.
 - Logs carry device ids, purposes, codes and key-hash prefixes (§13), never
   keys, proofs, announcement contents or allow-entry contexts.

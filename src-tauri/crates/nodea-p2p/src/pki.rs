@@ -6,9 +6,12 @@
 //! - **Verifier path 2:** a peer's certificate passes when it chains to a
 //!   trusted root, is valid on the corrected clock and names the same
 //!   organization; the caller also checks revocation.
-//! - **Clock:** `DeviceCert.server_time_ms` anchors a monotonic clock, so a
-//!   device whose wall clock is wrong (or is rolled back) still checks
-//!   certificates and grants against the backend's time.
+//! - **Clock:** `DeviceCert.server_time_ms` anchors the clock, so a device
+//!   whose wall clock is wrong (or is rolled back) still checks certificates
+//!   and grants against the backend's time. Time since the anchor is the
+//!   larger of the monotonic and the wall-clock elapsed time: the monotonic
+//!   clock stops while the machine sleeps, and the wall clock can be set
+//!   back, but neither can make the clock run behind.
 //! - **Org Lock hook** (project 3): a list of required extra signers per
 //!   organization, always empty in this project.
 
@@ -47,9 +50,15 @@ impl std::error::Error for PkiError {}
 /// (appendix A), else the system clock.
 #[derive(Clone, Debug)]
 pub enum Clock {
-    /// `server_ms` was the backend's time at `at`; now is that plus the
-    /// monotonic time since, which a wall-clock rollback can't change.
-    Corrected { server_ms: i64, at: Instant },
+    /// `server_ms` was the backend's time at `at` (monotonic) and at
+    /// `wall_at_ms` (this machine's wall clock). Now is `server_ms` plus the
+    /// larger of the two elapsed times: a wall-clock rollback can't move it
+    /// back, and a sleep (when the monotonic clock stops) can't hold it back.
+    Corrected {
+        server_ms: i64,
+        at: Instant,
+        wall_at_ms: i64,
+    },
     /// The system clock: before any `DeviceCert`, and only for the test-only
     /// switch that disables the offset (`--p2p-test-no-clock-offset`).
     System,
@@ -60,16 +69,22 @@ impl Clock {
         Clock::Corrected {
             server_ms,
             at: Instant::now(),
+            wall_at_ms: wall_ms(),
         }
     }
 
     pub fn now_ms(&self) -> i64 {
         match self {
-            Clock::Corrected { server_ms, at } => *server_ms + at.elapsed().as_millis() as i64,
-            Clock::System => SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0),
+            Clock::Corrected {
+                server_ms,
+                at,
+                wall_at_ms,
+            } => {
+                let monotonic = at.elapsed().as_millis() as i64;
+                let wall = wall_ms() - wall_at_ms;
+                server_ms + monotonic.max(wall)
+            }
+            Clock::System => wall_ms(),
         }
     }
 
@@ -82,6 +97,13 @@ impl Clock {
     pub fn offset_ms(&self) -> i64 {
         self.now_ms() - Clock::System.now_ms()
     }
+}
+
+fn wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// What a verified certificate says (path 2).
@@ -467,13 +489,33 @@ mod tests {
 
     #[test]
     fn a_rolled_back_wall_clock_does_not_move_the_corrected_clock() {
-        // The corrected clock is anchored to a monotonic Instant: only the
-        // server time and elapsed time matter.
-        let clock = Clock::from_server_time(1_000_000);
+        // Anchored when the wall clock read an hour later than it does now
+        // (it has since been set back an hour): the monotonic time counts.
+        let clock = Clock::Corrected {
+            server_ms: 1_000_000,
+            at: Instant::now(),
+            wall_at_ms: wall_ms() + 3_600_000,
+        };
         let a = clock.now_ms();
         std::thread::sleep(Duration::from_millis(5));
         let b = clock.now_ms();
         assert!(a >= 1_000_000 && b > a && b < 1_000_000 + 5_000);
+    }
+
+    #[test]
+    fn a_sleep_does_not_hold_the_corrected_clock_back() {
+        // Anchored an hour ago by the wall clock while the monotonic clock
+        // saw almost nothing of it (the machine slept): the wall time counts.
+        let clock = Clock::Corrected {
+            server_ms: 1_000_000,
+            at: Instant::now(),
+            wall_at_ms: wall_ms() - 3_600_000,
+        };
+        let now = clock.now_ms();
+        assert!(
+            (1_000_000 + 3_600_000..1_000_000 + 3_610_000).contains(&now),
+            "{now}"
+        );
     }
 
     /// The backend's own output (nodea backend/tests/fixtures/make_b3_golden.py):
