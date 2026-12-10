@@ -9,6 +9,7 @@ pub mod download_rate;
 pub mod generations;
 pub mod infer;
 pub mod leases;
+pub mod local_token;
 pub mod model_manager;
 pub mod node;
 pub mod p2p;
