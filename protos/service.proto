@@ -228,7 +228,10 @@ message StreamEventsRequest {
     // P2P project 1 (docs/p2p-project-1-pool-links.md §6).
     PoolLinkStatus pool_link_status = 11;
     StageLinkStats stage_link_stats = 12;
-    // 13-15: P2P project 2.
+    // P2P project 2 (docs/p2p-project-2-private-data-plane.md §9).
+    LeaseInterest lease_interest = 13;
+    LeaseRequest lease_request = 14;
+    UsageReceipts usage_receipts = 15;
     // Base B3 (appendix A, revision 3.2).
     DeviceCertRequest device_cert_request = 16;
     // P2P project 2 §6 (base revision 3.2).
@@ -263,7 +266,9 @@ message StreamEventsResponse {
     // Base B3 (appendix A, revision 3.2).
     PeerRevocations peer_revocations = 11;
     DeviceCert device_cert = 18;
-    // 14-17, 19-20: P2P project 2.
+    // P2P project 2 (§9). 16-17, 19-20 follow in later milestones.
+    RouteLease route_lease = 14;
+    LeaseWithdraw lease_withdraw = 15;
     // Test only (Revision 3.1): sent only with P2P_TEST_PURPOSES=1, to a node
     // started with --p2p-test.
     P2PTestCommand p2p_test_command = 99;
@@ -620,6 +625,90 @@ message SeenCertificate {
   string device_id = 2;                // the certificate's CN
   bytes  cert_sha256 = 3;
   int64  seen_at_ms = 4;
+}
+
+// ---------------------------------------------------------------------------
+// P2P project 2 (docs/p2p-project-2-private-data-plane.md §4, §8, §9): route
+// leases, the infer/1 purpose and usage receipts. Sent only to sessions with
+// infer_direct_v1 while PRIVATE_DATA_PLANE_ENABLED is on.
+// ---------------------------------------------------------------------------
+
+// node -> backend (= 13): the models this node still requests (§4.1). A model
+// drops out after 15 minutes without a request; its lease is not renewed.
+message LeaseInterest {
+  repeated string model_refs = 1;
+}
+
+// node -> backend (= 14): ask for a lease now. Answered within 1 s.
+message LeaseRequest {
+  string model_ref = 1;
+  // first_request | expired | primary_busy | primary_unreachable | budget_exhausted
+  string reason = 2;
+}
+
+// node -> backend (= 15): receipts this node signed or countersigned, every
+// 10 s and at lease end (§8).
+message UsageReceipts {
+  repeated UsageReceipt receipts = 1;
+}
+
+// backend -> node (= 14): where to send requests for one model (§4.1).
+message RouteLease {
+  string lease_id = 1;
+  string model_ref = 2;                // registry key
+  repeated ServingUnit units = 3;      // ranked, primary first
+  int64  expires_at_ms = 4;
+}
+
+message ServingUnit {
+  repeated LeaseTarget targets = 1;    // one device, or a pool's head and tail
+  uint64 token_budget = 2;             // this unit's budget, also in its grants' scope
+}
+
+message LeaseTarget {
+  string device_id = 1;
+  optional PoolPlacement placement = 2; // set for pool head and tail
+  repeated Candidate candidates = 3;
+  bytes  spki_sha256 = 4;              // pinned when dialing (base §4.2)
+  bytes  grant = 5;                    // infer/1 grant to this device (base appendix A)
+}
+
+// backend -> node (= 15): drop a lease; the next request asks again.
+message LeaseWithdraw {
+  string lease_id = 1;
+  string reason = 2;                   // no_unit | quota | policy | off
+}
+
+enum Path {
+  PATH_UNKNOWN = 0;
+  DIRECT_LAN = 1;
+  DIRECT_WAN = 2;
+  BLIND_RELAY = 3;
+}
+
+// The last frame of an infer/1 stream, signed by the provider and
+// countersigned by the requester with their device keys (§8). Both
+// signatures cover this message with fields 7 and 8 empty; the requester's
+// also covers provider_sig.
+message UsageReceipt {
+  string request_id = 1;
+  string lease_id = 2;
+  uint32 prompt_tokens = 3;
+  uint32 completion_tokens = 4;
+  uint32 duration_ms = 5;
+  Path   path = 6;
+  bytes  provider_sig = 7;             // ES256 (DER) by the provider's device key
+  bytes  requester_sig = 8;            // ES256 (DER) by the requester's device key
+  optional int64 api_key_id = 9;       // gateway requests (reserved: no gateway yet)
+  string provider_device_id = 10;      // whose key provider_sig is checked with
+  string model_ref = 11;
+}
+
+// In StreamHeader.context of an infer/1 stream (§4.2).
+message InferContext {
+  string request_id = 1;               // requester-generated, unique per grant
+  string lease_id = 2;
+  string model_ref = 3;
 }
 
 // ---------------------------------------------------------------------------

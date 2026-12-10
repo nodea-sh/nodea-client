@@ -300,6 +300,8 @@ impl P2pRuntime {
                     links.set_revocations(list.serials);
                 }
             }
+            // Project 2 M2: applied by the lease cache (§4.1), added next.
+            P2pMessage::RouteLease(_) | P2pMessage::LeaseWithdraw(_) => {}
             P2pMessage::TestCommand(command) => {
                 if !self.inner.opts.test_mode {
                     eprintln!("[p2p] ignoring a test command: not started with --p2p-test");

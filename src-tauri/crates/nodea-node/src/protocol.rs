@@ -13,9 +13,9 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, DeviceCert, DiscoveryKey, LoadShard, P2pTestCommand, PeerCandidates,
-    PeerRevocations, PoolLinks, PoolPlacement, PoolRole, ProbeRequest, StageForward,
-    StageTransport, StreamEventsResponse,
+    stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, P2pTestCommand,
+    PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole, ProbeRequest, RouteLease,
+    StageForward, StageTransport, StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -130,6 +130,12 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::PeerRevocations(revocations)) => {
             ServerAction::P2p(P2pMessage::PeerRevocations(revocations))
         }
+        Some(stream_events_response::Msg::RouteLease(lease)) => {
+            ServerAction::P2p(P2pMessage::RouteLease(lease))
+        }
+        Some(stream_events_response::Msg::LeaseWithdraw(withdraw)) => {
+            ServerAction::P2p(P2pMessage::LeaseWithdraw(withdraw))
+        }
         Some(stream_events_response::Msg::P2pTestCommand(command)) => {
             ServerAction::P2p(P2pMessage::TestCommand(command))
         }
@@ -150,6 +156,10 @@ pub enum P2pMessage {
     /// verify peers with, and the org's revoked serials.
     DeviceCert(DeviceCert),
     PeerRevocations(PeerRevocations),
+    /// P2P project 2 (its spec §4.1): where to send requests for a model,
+    /// and the end of such a lease.
+    RouteLease(RouteLease),
+    LeaseWithdraw(LeaseWithdraw),
     TestCommand(P2pTestCommand),
 }
 

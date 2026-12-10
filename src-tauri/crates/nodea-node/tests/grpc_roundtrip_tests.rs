@@ -490,6 +490,62 @@ async fn pool_links_are_recognised_over_the_wire() {
 }
 
 #[tokio::test]
+async fn route_leases_and_withdrawals_are_recognised_over_the_wire() {
+    // P2P project 2 §9: responses 14 and 15.
+    use nodea_node::proto::{Candidate, LeaseTarget, LeaseWithdraw, RouteLease, ServingUnit};
+    use nodea_node::protocol::P2pMessage;
+    let lease = RouteLease {
+        lease_id: "lease-1".to_string(),
+        model_ref: "m-1".to_string(),
+        expires_at_ms: 1_765_000_000_000,
+        units: vec![ServingUnit {
+            token_budget: 4096,
+            targets: vec![LeaseTarget {
+                device_id: "provider".to_string(),
+                placement: None,
+                candidates: vec![Candidate {
+                    ip: "192.168.1.20".to_string(),
+                    port: 4433,
+                    prefix_len: 24,
+                    kind: 0,
+                }],
+                spki_sha256: vec![7; 32],
+                grant: vec![1, 2, 3],
+            }],
+        }],
+    };
+    let withdraw = LeaseWithdraw {
+        lease_id: "lease-1".to_string(),
+        reason: "no_unit".to_string(),
+    };
+    let backend = MockBackend::default();
+    for msg in [
+        stream_events_response::Msg::RouteLease(lease.clone()),
+        stream_events_response::Msg::LeaseWithdraw(withdraw.clone()),
+    ] {
+        backend.to_send.lock().await.push(StreamEventsResponse {
+            request_id: String::new(),
+            msg: Some(msg),
+        });
+    }
+    let (mut client, _server) = connect(backend).await;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(1);
+    let mut inbound = client
+        .stream_events(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::P2p(P2pMessage::RouteLease(lease))
+    );
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::P2p(P2pMessage::LeaseWithdraw(withdraw))
+    );
+}
+
+#[tokio::test]
 async fn the_device_identity_handshake_carries_capabilities_version_and_memory() {
     // B1: capability strings are the feature-gating mechanism, because every
     // build reports app_version 0.1.0 and a version compare is a no-op. If
