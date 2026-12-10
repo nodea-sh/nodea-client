@@ -185,6 +185,32 @@ async fn mdns_pins_are_not_used_for_purpose_streams() {
 }
 
 #[tokio::test]
+async fn lease_pins_open_purpose_streams() {
+    // Base revision 3.3: route lease targets (project 2) are backend-issued.
+    let a = start(config(A));
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let _allow = b.allow_peer(entry(&a, b""));
+    a.add_candidates(B, CandidateSource::Lease, vec![addr(&b)], b.spki_sha256());
+    assert!(a.open_stream(B, ECHO, vec![]).await.is_ok());
+}
+
+#[tokio::test]
+async fn clearing_project_candidates_keeps_a_leases() {
+    // Pool links clear their Project candidates when a pool ends; a lease
+    // for the same peer must survive that.
+    let a = start(config(A));
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let _allow = b.allow_peer(entry(&a, b""));
+    a.add_candidates(B, CandidateSource::Lease, vec![addr(&b)], b.spki_sha256());
+    a.add_candidates(B, CandidateSource::Project, vec![addr(&b)], b.spki_sha256());
+    a.add_candidates(B, CandidateSource::Project, vec![], [0; 32]);
+    a.retain_candidates(CandidateSource::Project, &[]);
+    assert!(a.open_stream(B, ECHO, vec![]).await.is_ok());
+}
+
+#[tokio::test]
 async fn no_candidates() {
     let a = start(config(A));
     assert_eq!(

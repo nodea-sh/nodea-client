@@ -82,6 +82,9 @@ pub enum CandidateSource {
     Backend,
     /// A project message such as project 1's `PoolLinks`.
     Project,
+    /// A route lease target (project 2 §4.1; base revision 3.3): kept apart
+    /// from `Project` so pool links clearing theirs never clears a lease's.
+    Lease,
     /// A sealed mDNS announcement (§6.4).
     Mdns,
 }
@@ -1111,6 +1114,7 @@ impl Inner {
         let order = [
             CandidateSource::Backend,
             CandidateSource::Project,
+            CandidateSource::Lease,
             CandidateSource::Mdns,
         ];
         let pin_source = order
@@ -1437,6 +1441,7 @@ impl Inner {
                     let backend_pin = st.candidates.get(peer).and_then(|s| {
                         s.get(&CandidateSource::Backend)
                             .or_else(|| s.get(&CandidateSource::Project))
+                            .or_else(|| s.get(&CandidateSource::Lease))
                             .map(|(_, p)| *p)
                     });
                     if backend_pin == Some(conn.peer_spki) {
