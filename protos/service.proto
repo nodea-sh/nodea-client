@@ -228,12 +228,15 @@ message StreamEventsRequest {
     // P2P project 1 (docs/p2p-project-1-pool-links.md §6).
     PoolLinkStatus pool_link_status = 11;
     StageLinkStats stage_link_stats = 12;
-    // 13-15: P2P project 2. 16: base B3 (DeviceCertRequest).
+    // 13-15: P2P project 2.
+    // Base B3 (appendix A, revision 3.2).
+    DeviceCertRequest device_cert_request = 16;
+    // P2P project 2 §6 (base revision 3.2).
+    CertificateReport certificate_report = 17;
     // Test only (Revision 3.1 of the base): sent only by a node started with
     // --p2p-test, accepted only with P2P_TEST_PURPOSES=1.
     P2PTestReport p2p_test_report = 99;
   }
-  reserved 16;
 
   string user_id = 3;
   string device_id = 4;
@@ -257,12 +260,14 @@ message StreamEventsResponse {
     ProbeRequest probe_request = 12;
     // P2P project 1 (docs/p2p-project-1-pool-links.md §6).
     PoolLinks pool_links = 13;
-    // 14-17: P2P project 2. 11, 18: base B3 (PeerRevocations, DeviceCert).
+    // Base B3 (appendix A, revision 3.2).
+    PeerRevocations peer_revocations = 11;
+    DeviceCert device_cert = 18;
+    // 14-17, 19-20: P2P project 2.
     // Test only (Revision 3.1): sent only with P2P_TEST_PURPOSES=1, to a node
     // started with --p2p-test.
     P2PTestCommand p2p_test_command = 99;
   }
-  reserved 11, 18;
 }
 
 // Stop generating for the request_id on the envelope. Empty by design: the
@@ -568,6 +573,56 @@ message StreamAccept {
 }
 
 // ---------------------------------------------------------------------------
+// Base B3 (docs/p2p-shared-base.md appendix A, revision 3.2): device CA
+// certificates for the same device key, signed grants, revocation lists and
+// the clock offset. Sent only to sessions with p2p_cert_v1 in P2P-active orgs.
+// ---------------------------------------------------------------------------
+
+// node -> backend (= 16): ask for a certificate for the key this session
+// reported in DeviceKey. Sent after DeviceKey and at half the certificate's
+// lifetime.
+message DeviceCertRequest {
+  bytes spki_der = 1;                  // must equal the session's DeviceKey
+}
+
+// backend -> node (= 18): a certificate for this device's key, and what the
+// node needs to verify its peers' certificates and grants without the backend.
+message DeviceCert {
+  bytes  cert_der = 1;                 // empty when refused (see error)
+  repeated bytes ca_roots_der = 2;     // trusted roots; two during rotation
+  repeated GrantKey grant_keys = 3;    // keys that sign grants, by kid
+  int64  server_time_ms = 4;           // for the clock offset
+  // Org Lock hook (project 3): other signers' signatures over cert_der.
+  // Always empty until then.
+  repeated bytes extra_signatures = 5;
+  string error = 6;                    // key_mismatch | not_bound | no_key
+}
+
+message GrantKey {
+  bytes kid = 1;
+  bytes spki_der = 2;                  // P-256 SubjectPublicKeyInfo
+}
+
+// backend -> node (= 11): the whole current list of revoked certificate
+// serials of this device's org, on session open and on every change.
+message PeerRevocations {
+  repeated bytes serials = 1;          // big-endian serial numbers
+}
+
+// node -> backend (= 17), P2P project 2 §6: certificates of peers this node
+// saw on its links, so the backend can flag any its audit log lacks.
+message CertificateReport {
+  repeated SeenCertificate certificates = 1;
+}
+
+message SeenCertificate {
+  bytes  serial = 1;
+  string device_id = 2;                // the certificate's CN
+  bytes  cert_sha256 = 3;
+  int64  seen_at_ms = 4;
+}
+
+// ---------------------------------------------------------------------------
 // Test only (base Revision 3.1). Drives the `echo/1` test purpose on nodes
 // started with --p2p-test, from the network e2e harness through the backend's
 // test route, which exists only with P2P_TEST_PURPOSES=1 (refused in
@@ -609,6 +664,9 @@ message P2PTestOpen {
   // pin already known for the peer.
   bytes  peer_spki_sha256 = 5;
   repeated Candidate candidates = 6;
+  // Base B3: send this grant in StreamHeader.grant. With a grant and no
+  // pin, the dial accepts a certified peer (verifier path 2).
+  bytes  grant = 7;
 }
 
 message P2PTestKeepWarm {
@@ -629,5 +687,9 @@ message P2PTestReport {
   uint64 connection_id = 6;            // stable id of the connection used
   uint32 connections = 7;              // open connections on this node
   uint32 allow_entries = 8;
+  // Base B3: whether this node holds a certificate, and its serial.
+  bytes  cert_serial = 9;
+  // Connections up to a peer whose certificate passed path 2.
+  uint32 certified_connections = 10;
 }
 

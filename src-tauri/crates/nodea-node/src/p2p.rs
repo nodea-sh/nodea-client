@@ -265,6 +265,8 @@ impl P2pRuntime {
                         .await;
                 }
             }
+            // Base B3: applied once the node has p2p_cert_v1 (next step).
+            P2pMessage::DeviceCert(_) | P2pMessage::PeerRevocations(_) => {}
             P2pMessage::TestCommand(command) => {
                 if !self.inner.opts.test_mode {
                     eprintln!("[p2p] ignoring a test command: not started with --p2p-test");

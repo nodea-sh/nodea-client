@@ -13,7 +13,7 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, DiscoveryKey, LoadShard, P2pTestCommand, PeerCandidates, PoolLinks,
+    stream_events_response, DeviceCert, DiscoveryKey, LoadShard, PeerRevocations, P2pTestCommand, PeerCandidates, PoolLinks,
     PoolPlacement, PoolRole, ProbeRequest, StageForward, StageTransport, StreamEventsResponse,
 };
 
@@ -123,6 +123,12 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::PoolLinks(links)) => {
             ServerAction::P2p(P2pMessage::PoolLinks(links))
         }
+        Some(stream_events_response::Msg::DeviceCert(cert)) => {
+            ServerAction::P2p(P2pMessage::DeviceCert(cert))
+        }
+        Some(stream_events_response::Msg::PeerRevocations(revocations)) => {
+            ServerAction::P2p(P2pMessage::PeerRevocations(revocations))
+        }
         Some(stream_events_response::Msg::P2pTestCommand(command)) => {
             ServerAction::P2p(P2pMessage::TestCommand(command))
         }
@@ -139,6 +145,10 @@ pub enum P2pMessage {
     ProbeRequest(ProbeRequest),
     /// P2P project 1: this member's hops in a pool (its spec §4.2).
     PoolLinks(PoolLinks),
+    /// Base B3 (appendix A): this device's certificate and the trust to
+    /// verify peers with, and the org's revoked serials.
+    DeviceCert(DeviceCert),
+    PeerRevocations(PeerRevocations),
     TestCommand(P2pTestCommand),
 }
 
