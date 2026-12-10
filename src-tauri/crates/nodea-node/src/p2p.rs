@@ -139,6 +139,10 @@ struct Inner {
     inference: Mutex<Option<Inference>>,
     /// P2P project 2 §8: signed receipts waiting for the next report.
     receipts: crate::infer::ReceiptBox,
+    /// P2P project 2 §4.1: this device's route leases, as a requester.
+    leases: Mutex<crate::leases::LeaseBook>,
+    /// Woken on every `RouteLease` and `LeaseWithdraw`.
+    lease_changed: tokio::sync::Notify,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -175,6 +179,8 @@ impl P2pRuntime {
                 cert_generation: std::sync::atomic::AtomicU64::new(0),
                 inference: Mutex::new(None),
                 receipts: Default::default(),
+                leases: Default::default(),
+                lease_changed: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -239,6 +245,8 @@ impl P2pRuntime {
     pub async fn connected(&self, tx: Outbox) {
         *self.inner.outbox.lock().unwrap() = Some(tx);
         *self.inner.disconnected_at.lock().unwrap() = None;
+        // A new backend session knows none of this device's interest.
+        self.inner.leases.lock().unwrap().resend_interest();
         // A full report on session open (§7.2). The advert follows the
         // DiscoveryKey the backend sends on open.
         if let Some(r) = self.inner.running.lock().await.as_ref() {
@@ -331,7 +339,12 @@ impl P2pRuntime {
                 }
             }
             // Project 2 M2: applied by the lease cache (§4.1), added next.
-            P2pMessage::RouteLease(_) | P2pMessage::LeaseWithdraw(_) => {}
+            P2pMessage::RouteLease(lease) => self.on_route_lease(lease).await,
+            P2pMessage::LeaseWithdraw(w) => {
+                self.inner.leases.lock().unwrap().withdraw(&w);
+                self.keep_lease_pins().await;
+                self.inner.lease_changed.notify_waiters();
+            }
             P2pMessage::TestCommand(command) => {
                 if !self.inner.opts.test_mode {
                     eprintln!("[p2p] ignoring a test command: not started with --p2p-test");
@@ -576,6 +589,173 @@ impl P2pRuntime {
                     device_id: self.inner.device_id.clone(),
                 })
                 .await;
+        }
+    }
+
+    /// A lease from nodea (§4.1): its devices' pins become `Lease`
+    /// candidates, so the link can dial them.
+    async fn on_route_lease(&self, msg: crate::proto::RouteLease) {
+        let links = self.links().await;
+        let now_ms = links
+            .as_ref()
+            .and_then(|l| l.trust())
+            .map(|t| t.now_ms())
+            .unwrap_or_else(|| Clock::System.now_ms());
+        let remaining =
+            Duration::from_millis(msg.expires_at_ms.saturating_sub(now_ms).max(0) as u64);
+        let lease = crate::leases::Lease::from_msg(msg, remaining, Instant::now(), addrs);
+        if let Some(links) = &links {
+            for u in &lease.units {
+                links.add_candidates(
+                    &u.device_id,
+                    CandidateSource::Lease,
+                    u.addrs.clone(),
+                    u.spki_sha256,
+                );
+            }
+        }
+        self.inner.leases.lock().unwrap().apply(lease);
+        self.keep_lease_pins().await;
+        self.inner.lease_changed.notify_waiters();
+    }
+
+    /// Drop the `Lease` candidates of devices no lease names any more.
+    async fn keep_lease_pins(&self) {
+        let devices = self.inner.leases.lock().unwrap().devices();
+        if let Some(links) = self.links().await {
+            links.retain_candidates(CandidateSource::Lease, &devices);
+        }
+    }
+
+    /// The model's lease: the one held, or a new one asked for with
+    /// `LeaseRequest` and awaited for up to `FIRST_WAIT` (§4.1). Otherwise
+    /// the fallback reason.
+    async fn lease_for(&self, model_ref: &str) -> Result<crate::leases::Lease, String> {
+        let now = Instant::now();
+        let reason = {
+            let mut book = self.inner.leases.lock().unwrap();
+            book.touch(model_ref, now);
+            if let Some(l) = book.current(model_ref, now) {
+                return Ok(l.clone());
+            }
+            if book.expired(model_ref, now) {
+                "expired"
+            } else {
+                "first_request"
+            }
+        };
+        if self.inner.outbox.lock().unwrap().is_none() {
+            return Err("no_lease".into());
+        }
+        let changed = self.inner.lease_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        self.send(stream_events_request::Msg::LeaseRequest(
+            crate::proto::LeaseRequest {
+                model_ref: model_ref.to_string(),
+                reason: reason.into(),
+            },
+        ))
+        .await;
+        let deadline = tokio::time::Instant::now() + crate::leases::FIRST_WAIT;
+        loop {
+            {
+                let book = self.inner.leases.lock().unwrap();
+                if let Some(l) = book.current(model_ref, Instant::now()) {
+                    return Ok(l.clone());
+                }
+                if let Some(reason) = book.withdrawn(model_ref) {
+                    return Err(reason.to_string());
+                }
+            }
+            if tokio::time::timeout_at(deadline, changed.as_mut())
+                .await
+                .is_err()
+            {
+                return Err("no_lease".into());
+            }
+            changed.set(self.inner.lease_changed.notified());
+            changed.as_mut().enable();
+        }
+    }
+
+    /// Serve a request over a route lease (§4.1, §4.2): the primary unit,
+    /// then the next ones if it is busy, unreachable or refuses, reporting
+    /// the switch in a `LeaseRequest`. `Fallback` means nothing streamed and
+    /// the caller may use the public path (§4.5).
+    pub async fn route(
+        &self,
+        model_ref: &str,
+        chat: &crate::proto::ChatCompletionRequest,
+        mut on_text: impl FnMut(crate::proto::GeneratedText) + Send,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Routed {
+        let (Some(links), Some(key)) = (self.links().await, self.inner.key.clone()) else {
+            return Routed::Fallback("p2p_off".into());
+        };
+        let lease = match self.lease_for(model_ref).await {
+            Ok(l) => l,
+            Err(reason) => return Routed::Fallback(reason),
+        };
+        let mut last = "no_unit";
+        for (i, unit) in lease.units.iter().enumerate() {
+            let ctx = crate::proto::InferContext {
+                request_id: request_id(),
+                lease_id: lease.lease_id.clone(),
+                model_ref: model_ref.to_string(),
+            };
+            let out = crate::infer::request(
+                &links,
+                &key,
+                &unit.device_id,
+                unit.grant.clone(),
+                ctx,
+                chat,
+                &mut on_text,
+                cancel.clone(),
+            )
+            .await;
+            match out {
+                Ok(receipt) => {
+                    if let Some(r) = &receipt {
+                        self.inner.receipts.push(r.clone());
+                    }
+                    return Routed::Served {
+                        provider: unit.device_id.clone(),
+                        receipt,
+                    };
+                }
+                Err(e) if e.try_next() => {
+                    if i == 0 {
+                        let reason = match e {
+                            crate::infer::InferError::Busy => "primary_busy",
+                            _ => "primary_unreachable",
+                        };
+                        self.send(stream_events_request::Msg::LeaseRequest(
+                            crate::proto::LeaseRequest {
+                                model_ref: model_ref.to_string(),
+                                reason: reason.into(),
+                            },
+                        ))
+                        .await;
+                    }
+                    last = e.reason();
+                }
+                Err(e) => return Routed::Failed(e.reason().into()),
+            }
+        }
+        Routed::Fallback(last.into())
+    }
+
+    /// Send `LeaseInterest` when the models in use change (§4.1).
+    async fn send_interest(&self) {
+        let changed = self.inner.leases.lock().unwrap().interest(Instant::now());
+        if let Some(model_refs) = changed {
+            self.send(stream_events_request::Msg::LeaseInterest(
+                crate::proto::LeaseInterest { model_refs },
+            ))
+            .await;
+            self.keep_lease_pins().await;
         }
     }
 
@@ -859,13 +1039,42 @@ async fn report_loop(rt: P2pRuntime, prober: Prober) {
     }
 }
 
-/// Send the kept receipts every `receipt_every` (§8), until the link stops.
+/// How a request went over a route lease.
+#[derive(Debug)]
+pub enum Routed {
+    /// Served by `provider`; the receipt, countersigned, if it came intact.
+    Served {
+        provider: String,
+        receipt: Option<crate::proto::UsageReceipt>,
+    },
+    /// Nothing was sent to any provider, or every unit refused before
+    /// streaming: the reason, for the public path (§4.5).
+    Fallback(String),
+    /// The provider failed mid-request: an error to the caller, no resend.
+    Failed(String),
+}
+
+/// A request id no one can guess (§4.2: the provider refuses a replay).
+fn request_id() -> String {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .expect("system randomness");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Every `receipt_every`, until the link stops: send `LeaseInterest` if the
+/// models in use changed (§4.1) and the kept receipts (§8).
 async fn receipt_loop(rt: P2pRuntime, links: PeerLinks) {
     let mut events = links.subscribe();
     let mut every = tokio::time::interval(rt.inner.opts.receipt_every);
     loop {
         tokio::select! {
-            _ = every.tick() => rt.send_receipts().await,
+            _ = every.tick() => {
+                rt.send_interest().await;
+                rt.send_receipts().await;
+            }
             e = events.recv() => {
                 if let Err(tokio::sync::broadcast::error::RecvError::Closed) = e {
                     return;

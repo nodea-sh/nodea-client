@@ -520,4 +520,244 @@ mod runtime {
         assert_eq!(reported.len(), 1);
         assert_eq!(reported[0].request_id, "kept");
     }
+
+    // The requester's route leases (§4.1): `route` asks for a lease on the
+    // first request, uses the primary unit and fails over to the next.
+
+    struct Rt {
+        rt: P2pRuntime,
+        key: Arc<DeviceKey>,
+        rx: mpsc::Receiver<StreamEventsRequest>,
+        _session: nodea_node::p2p::SessionGuard,
+    }
+
+    async fn certified(id: &str, ca: &TestCa, grants: &GrantKey, gen: Option<FakeGen>) -> Rt {
+        let key = Arc::new(DeviceKey::ephemeral());
+        let rt = P2pRuntime::new(id, Some(key.clone()), options());
+        if let Some(gen) = gen {
+            gen.loaded
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| MODEL.into());
+            rt.serve_inference(Arc::new(gen), Arc::new(Generations::new()));
+        }
+        let (tx, rx) = mpsc::channel(1024);
+        let session = rt.session(tx).await;
+        start_link(&rt).await;
+        let (kid, spki_der) = grants.entry();
+        rt.handle(P2pMessage::DeviceCert(DeviceCert {
+            cert_der: ca.issue_now(&key, id, ORG),
+            ca_roots_der: vec![ca.root_der.clone()],
+            grant_keys: vec![GrantKeyMsg { kid, spki_der }],
+            server_time_ms: unix_now() * 1000,
+            extra_signatures: vec![],
+            error: String::new(),
+        }))
+        .await;
+        Rt {
+            rt,
+            key,
+            rx,
+            _session: session,
+        }
+    }
+
+    /// The lease nodea would send `R` for these providers, in rank order.
+    async fn route_lease(grants: &GrantKey, providers: &[&Rt], ids: &[&str]) -> P2pMessage {
+        let now = unix_now();
+        let mut units = Vec::new();
+        for (p, id) in providers.iter().zip(ids) {
+            let port = p.rt.links().await.unwrap().local_addr().unwrap().port();
+            units.push(nodea_node::proto::ServingUnit {
+                targets: vec![nodea_node::proto::LeaseTarget {
+                    device_id: id.to_string(),
+                    candidates: vec![nodea_node::proto::Candidate {
+                        ip: "127.0.0.1".into(),
+                        port: port as u32,
+                        prefix_len: 8,
+                        kind: 0,
+                    }],
+                    spki_sha256: p.key.spki_sha256().to_vec(),
+                    grant: grants.sign_payload(payload_scoped(
+                        ORG,
+                        R,
+                        id,
+                        infer::PURPOSE,
+                        now - 1,
+                        now + 60,
+                        &[("model", MODEL), ("lease", LEASE)],
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        P2pMessage::RouteLease(nodea_node::proto::RouteLease {
+            lease_id: LEASE.into(),
+            model_ref: MODEL.into(),
+            units,
+            expires_at_ms: (now + 60) * 1000,
+        })
+    }
+
+    async fn next_msg<T>(
+        rx: &mut mpsc::Receiver<StreamEventsRequest>,
+        mut pick: impl FnMut(Msg) -> Option<T>,
+    ) -> T {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let m = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for a message")
+                .expect("outbox closed");
+            if let Some(found) = m.msg.and_then(&mut pick) {
+                return found;
+            }
+        }
+    }
+
+    fn lease_request(m: Msg) -> Option<nodea_node::proto::LeaseRequest> {
+        match m {
+            Msg::LeaseRequest(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn spawn_route(rt: &P2pRuntime) -> tokio::task::JoinHandle<(nodea_node::p2p::Routed, String)> {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            let mut text = String::new();
+            let routed = rt
+                .route(
+                    MODEL,
+                    &chat(),
+                    |t| text.push_str(&t.text),
+                    CancellationToken::new(),
+                )
+                .await;
+            (routed, text)
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_request_asks_for_a_lease_and_is_served_by_its_primary() {
+        let (ca, grants) = (TestCa::new(), GrantKey::new());
+        let mut p = certified(P, &ca, &grants, Some(tokens(&["Hel", "lo"]))).await;
+        let mut r = certified(R, &ca, &grants, None).await;
+
+        let routing = spawn_route(&r.rt);
+        let asked = next_msg(&mut r.rx, lease_request).await;
+        assert_eq!(
+            (asked.model_ref.as_str(), asked.reason.as_str()),
+            (MODEL, "first_request")
+        );
+        r.rt.handle(route_lease(&grants, &[&p], &[P]).await).await;
+
+        let (routed, text) = routing.await.unwrap();
+        assert_eq!(text, "Hello");
+        let nodea_node::p2p::Routed::Served { provider, receipt } = routed else {
+            panic!("expected Served, got {routed:?}");
+        };
+        assert_eq!(provider, P);
+        assert!(receipt::requester_signed(
+            &receipt.unwrap(),
+            r.key.spki_der()
+        ));
+
+        let interest = next_msg(&mut r.rx, |m| match m {
+            Msg::LeaseInterest(i) => Some(i.model_refs),
+            _ => None,
+        })
+        .await;
+        assert_eq!(interest, [MODEL]);
+        let theirs = receipts(&mut r.rx).await;
+        assert!(receipt::requester_signed(&theirs[0], r.key.spki_der()));
+        let ours = receipts(&mut p.rx).await;
+        assert_eq!(ours[0].request_id, theirs[0].request_id);
+
+        // The lease is held now: the next request does not ask again.
+        let (again, _) = spawn_route(&r.rt).await.unwrap();
+        assert!(matches!(again, nodea_node::p2p::Routed::Served { .. }));
+        let asked_again = tokio::time::timeout(Duration::from_millis(300), async {
+            next_msg(&mut r.rx, lease_request).await
+        })
+        .await;
+        assert!(
+            asked_again.is_err(),
+            "no LeaseRequest while the lease holds"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_primary_fails_over_to_the_next_unit_and_says_so() {
+        const P2: &str = "dev-provider-2";
+        let (ca, grants) = (TestCa::new(), GrantKey::new());
+        let busy = tokens(&["no"]);
+        busy.busy.store(true, Ordering::SeqCst);
+        let p = certified(P, &ca, &grants, Some(busy)).await;
+        let p2 = certified(P2, &ca, &grants, Some(tokens(&["yes"]))).await;
+        let mut r = certified(R, &ca, &grants, None).await;
+
+        let routing = spawn_route(&r.rt);
+        next_msg(&mut r.rx, lease_request).await;
+        r.rt.handle(route_lease(&grants, &[&p, &p2], &[P, P2]).await)
+            .await;
+
+        let (routed, text) = routing.await.unwrap();
+        assert_eq!(text, "yes");
+        assert!(
+            matches!(routed, nodea_node::p2p::Routed::Served { ref provider, .. } if provider == P2)
+        );
+        let switch = next_msg(&mut r.rx, lease_request).await;
+        assert_eq!(switch.reason, "primary_busy");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_unit_busy_falls_back_without_streaming() {
+        let (ca, grants) = (TestCa::new(), GrantKey::new());
+        let busy = tokens(&["no"]);
+        busy.busy.store(true, Ordering::SeqCst);
+        let p = certified(P, &ca, &grants, Some(busy)).await;
+        let mut r = certified(R, &ca, &grants, None).await;
+
+        let routing = spawn_route(&r.rt);
+        next_msg(&mut r.rx, lease_request).await;
+        r.rt.handle(route_lease(&grants, &[&p], &[P]).await).await;
+        let (routed, text) = routing.await.unwrap();
+        assert!(text.is_empty());
+        assert!(
+            matches!(routed, nodea_node::p2p::Routed::Fallback(ref why) if why == "primary_busy")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_lease_falls_back_at_once_with_its_reason() {
+        let (ca, grants) = (TestCa::new(), GrantKey::new());
+        let mut r = certified(R, &ca, &grants, None).await;
+        let routing = spawn_route(&r.rt);
+        next_msg(&mut r.rx, lease_request).await;
+        let at = std::time::Instant::now();
+        r.rt.handle(P2pMessage::LeaseWithdraw(
+            nodea_node::proto::LeaseWithdraw {
+                lease_id: String::new(),
+                reason: "off".into(),
+                model_ref: MODEL.into(),
+            },
+        ))
+        .await;
+        let (routed, _) = routing.await.unwrap();
+        assert!(matches!(routed, nodea_node::p2p::Routed::Fallback(ref why) if why == "off"));
+        assert!(at.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_lease_within_a_second_falls_back() {
+        let (ca, grants) = (TestCa::new(), GrantKey::new());
+        let r = certified(R, &ca, &grants, None).await;
+        let at = std::time::Instant::now();
+        let (routed, _) = spawn_route(&r.rt).await.unwrap();
+        assert!(matches!(routed, nodea_node::p2p::Routed::Fallback(ref why) if why == "no_lease"));
+        assert!(at.elapsed() >= Duration::from_millis(900));
+        assert!(at.elapsed() < Duration::from_secs(3));
+    }
 }
