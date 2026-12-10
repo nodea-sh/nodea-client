@@ -4,8 +4,10 @@
 //!   cargo run -p nodea-node -- \
 //!     --backend http://localhost:50051 --cache-dir /tmp/node-a [--data-dir /tmp/node-a-data] \
 //!     [--device-id node-a] [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N] \
-//!     [--quic-port N] [--mdns on|off] [--p2p-test [--p2p-test-announce-fake-key]
+//!     [--quic-port N] [--mdns on|off] [--local-endpoint-port N]
+//!     [--p2p-test [--p2p-test-announce-fake-key]
 //!      [--p2p-test-announce-as <device-id>] [--p2p-test-no-clock-offset]]
+//!   cargo run -p nodea-node -- --show-local-token [--data-dir <dir>] [--local-endpoint-port N]
 //!
 //! Every message from the backend goes to `node::handle_message`, the same
 //! code the app runs: LoadModel (a whole model, downloaded into the cache dir)
@@ -20,6 +22,7 @@
 use futures::stream::{self, StreamExt};
 use nodea_node::catalogue;
 use nodea_node::data_dir;
+use nodea_node::local_endpoint;
 use nodea_node::model_manager::DownloadProgress;
 use nodea_node::node::{self, NodeCore, NodeEvents, PoolPart};
 use nodea_node::proto::ai4_all_service_client::Ai4AllServiceClient;
@@ -35,9 +38,10 @@ use tonic::Request;
 
 const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [--data-dir <dir>]
                   [--device-id <id>] [--token <jwt>] [--memory-mb N]
-                  [--quic-port N] [--mdns on|off]
+                  [--quic-port N] [--mdns on|off] [--local-endpoint-port N]
                   [--p2p-test [--p2p-test-announce-fake-key] [--p2p-test-announce-as <id>]
                               [--p2p-test-no-clock-offset]]
+       nodea-node --show-local-token [--data-dir <dir>] [--local-endpoint-port N]
 
   --backend    the backend's gRPC endpoint, e.g. http://localhost:50051
   --cache-dir  where models and parts are downloaded or cut to (and found again)
@@ -47,6 +51,13 @@ const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [-
   --memory-mb  total memory to report instead of the probed amount
   --quic-port  UDP port for P2P links (default: chosen by the OS)
   --mdns       announce and browse over mDNS when P2P is active (default on)
+  --local-endpoint-port
+               serve the Local API, OpenAI-compatible, on 127.0.0.1 at this
+               port (0: chosen by the OS); apps call it with the local token
+  --show-local-token
+               print the Local API's URL and the local token, creating the
+               token on first use, and exit. The token is kept in
+               <data-dir>/local_token, readable by its owner only
 
 Test only (the network e2e harness; never used by the desktop app):
   --p2p-test   register the echo/1 test purpose and obey the backend's
@@ -66,15 +77,25 @@ struct Args {
     token: String,
     memory_mb: Option<u32>,
     p2p: nodea_node::p2p::P2pOptions,
+    local_endpoint_port: Option<u16>,
 }
 
-fn parse_args() -> Result<Args, String> {
+enum Mode {
+    Run(Box<Args>),
+    ShowLocalToken {
+        data_dir: PathBuf,
+        port: Option<u16>,
+    },
+}
+
+fn parse_args() -> Result<Mode, String> {
     let (mut backend, mut device_id, mut cache_dir) = (None, None, None);
     let mut data_dir = None;
     let mut token = std::env::var("NODEA_ACCESS_TOKEN").ok();
     let mut memory_mb = None;
     let mut p2p = nodea_node::p2p::P2pOptions::default();
     let (mut fake_key, mut announce_as) = (false, None);
+    let (mut local_endpoint_port, mut show_local_token) = (None, false);
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
@@ -97,6 +118,14 @@ fn parse_args() -> Result<Args, String> {
                     other => return Err(format!("--mdns: expected on or off, got {other:?}")),
                 }
             }
+            "--local-endpoint-port" => {
+                local_endpoint_port = Some(
+                    value()?
+                        .parse()
+                        .map_err(|e| format!("--local-endpoint-port: {e}"))?,
+                )
+            }
+            "--show-local-token" => show_local_token = true,
             "--p2p-test" => p2p.test_mode = true,
             "--p2p-test-announce-fake-key" => fake_key = true,
             "--p2p-test-announce-as" => announce_as = Some(value()?),
@@ -110,6 +139,12 @@ fn parse_args() -> Result<Args, String> {
         None => return Err("--data-dir is required: no home directory".into()),
     };
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
+    if show_local_token {
+        return Ok(Mode::ShowLocalToken {
+            data_dir,
+            port: local_endpoint_port,
+        });
+    }
     // An explicit --device-id wins (the e2e harness names its nodes); the
     // stored one otherwise, so the id is not something to pass around.
     let device_id = match device_id {
@@ -126,7 +161,7 @@ fn parse_args() -> Result<Args, String> {
         let fake = nodea_p2p::keystore::DeviceKey::ephemeral().spki_sha256();
         p2p.announce_as = Some((announce_as.unwrap_or_else(|| device_id.clone()), fake));
     }
-    Ok(Args {
+    Ok(Mode::Run(Box::new(Args {
         backend: backend.ok_or("--backend is required")?,
         device_id,
         cache_dir: cache_dir.ok_or("--cache-dir is required")?,
@@ -134,7 +169,54 @@ fn parse_args() -> Result<Args, String> {
         token: token.ok_or("--token or NODEA_ACCESS_TOKEN is required")?,
         memory_mb,
         p2p,
-    })
+        local_endpoint_port,
+    })))
+}
+
+fn local_token(data_dir: &std::path::Path) -> nodea_node::local_token::LocalToken {
+    nodea_node::local_token::LocalToken::new(nodea_p2p::secret::SecretStore::File(
+        data_dir.join(nodea_node::local_token::SECRET_NAME),
+    ))
+}
+
+/// `--show-local-token`: what an app on this machine needs, on stdout only.
+fn show_local_token(data_dir: &std::path::Path, port: Option<u16>) -> ! {
+    match local_token(data_dir).get_or_create() {
+        Ok(token) => {
+            match port {
+                Some(port) => println!("url: http://127.0.0.1:{port}/v1"),
+                None => println!("url: http://127.0.0.1:<--local-endpoint-port>/v1"),
+            }
+            println!("token: {token}");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("nodea-node: local token in {}: {e}", data_dir.display());
+            std::process::exit(1)
+        }
+    }
+}
+
+/// `--local-endpoint-port`: the Local API, for as long as the process runs.
+fn start_local_endpoint(args: &Args, p2p: &nodea_node::p2p::P2pRuntime) -> Result<(), String> {
+    let Some(port) = args.local_endpoint_port else {
+        return Ok(());
+    };
+    let token = local_token(&args.data_dir)
+        .get_or_create()
+        .map_err(|e| format!("local token in {}: {e}", args.data_dir.display()))?;
+    let listener = local_endpoint::bind(port)
+        .map_err(|e| format!("local endpoint on 127.0.0.1:{port}: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let api = local_endpoint::LocalApi::new(p2p.clone(), token, port);
+    tokio::spawn(async move {
+        if let Err(e) = local_endpoint::serve(listener, api, std::future::pending()).await {
+            eprintln!("nodea-node: local endpoint: {e}");
+        }
+    });
+    // Never the token itself.
+    println!("local API on http://127.0.0.1:{port}/v1 (token: nodea-node --show-local-token)");
+    Ok(())
 }
 
 /// The headless node shows what it does on stdout.
@@ -166,7 +248,8 @@ impl NodeEvents for Console {
 #[tokio::main]
 async fn main() {
     let args = match parse_args() {
-        Ok(args) => args,
+        Ok(Mode::Run(args)) => *args,
+        Ok(Mode::ShowLocalToken { data_dir, port }) => show_local_token(&data_dir, port),
         Err(error) => {
             if !error.is_empty() {
                 eprintln!("{error}\n");
@@ -202,6 +285,10 @@ async fn main() {
     );
     // Outlives every connection, so a reconnect finds the model still loaded.
     let core = NodeCore::new(args.cache_dir.clone()).with_p2p(p2p);
+    if let Err(e) = start_local_endpoint(&args, &core.p2p) {
+        eprintln!("nodea-node: {e}");
+        std::process::exit(1);
+    }
     let mut attempt = 0;
     loop {
         match run(&args, &core, &device_key).await {
