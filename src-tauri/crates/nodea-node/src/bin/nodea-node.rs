@@ -5,7 +5,7 @@
 //!     --backend http://localhost:50051 --cache-dir /tmp/node-a [--data-dir /tmp/node-a-data] \
 //!     [--device-id node-a] [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N] \
 //!     [--quic-port N] [--mdns on|off] [--p2p-test [--p2p-test-announce-fake-key]
-//!      [--p2p-test-announce-as <device-id>]]
+//!      [--p2p-test-announce-as <device-id>] [--p2p-test-no-clock-offset]]
 //!
 //! Every message from the backend goes to `node::handle_message`, the same
 //! code the app runs: LoadModel (a whole model, downloaded into the cache dir)
@@ -36,7 +36,8 @@ use tonic::Request;
 const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [--data-dir <dir>]
                   [--device-id <id>] [--token <jwt>] [--memory-mb N]
                   [--quic-port N] [--mdns on|off]
-                  [--p2p-test [--p2p-test-announce-fake-key] [--p2p-test-announce-as <id>]]
+                  [--p2p-test [--p2p-test-announce-fake-key] [--p2p-test-announce-as <id>]
+                              [--p2p-test-no-clock-offset]]
 
   --backend    the backend's gRPC endpoint, e.g. http://localhost:50051
   --cache-dir  where models and parts are downloaded or cut to (and found again)
@@ -51,7 +52,9 @@ Test only (the network e2e harness; never used by the desktop app):
   --p2p-test   register the echo/1 test purpose and obey the backend's
                P2PTestCommand, which it sends only with P2P_TEST_PURPOSES=1
   --p2p-test-announce-fake-key   announce a key that is not this device's
-  --p2p-test-announce-as <id>    announce another device's id, with a fake key";
+  --p2p-test-announce-as <id>    announce another device's id, with a fake key
+  --p2p-test-no-clock-offset     check certificates and grants on the system
+                                 clock, ignoring the backend's time";
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -97,6 +100,7 @@ fn parse_args() -> Result<Args, String> {
             "--p2p-test" => p2p.test_mode = true,
             "--p2p-test-announce-fake-key" => fake_key = true,
             "--p2p-test-announce-as" => announce_as = Some(value()?),
+            "--p2p-test-no-clock-offset" => p2p.no_clock_offset = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -114,6 +118,9 @@ fn parse_args() -> Result<Args, String> {
     };
     if (fake_key || announce_as.is_some()) && !p2p.test_mode {
         return Err("--p2p-test-announce-* need --p2p-test".into());
+    }
+    if p2p.no_clock_offset && !p2p.test_mode {
+        return Err("--p2p-test-no-clock-offset needs --p2p-test".into());
     }
     if fake_key || announce_as.is_some() {
         let fake = nodea_p2p::keystore::DeviceKey::ephemeral().spki_sha256();

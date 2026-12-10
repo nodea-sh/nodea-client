@@ -1,6 +1,6 @@
 //! The node's P2P glue on the backend stream (p2p shared base §4.2, §11).
 
-use nodea_node::p2p::{hello, P2P_CAPABILITY};
+use nodea_node::p2p::{hello, CERT_CAPABILITY, P2P_CAPABILITY};
 use nodea_node::proto::{stream_events_request::Msg, DeviceIdentity};
 use nodea_p2p::keystore::{sha256, DeviceKey};
 
@@ -38,6 +38,13 @@ fn no_device_key_without_the_capability() {
 fn no_device_key_without_a_key() {
     let messages = hello("dev-1", identity(&[P2P_CAPABILITY]), None);
     assert_eq!(messages.len(), 1);
+}
+
+#[test]
+fn this_build_advertises_p2p_cert_v1() {
+    assert!(nodea_node::node_capabilities()
+        .iter()
+        .any(|c| c == CERT_CAPABILITY));
 }
 
 #[test]

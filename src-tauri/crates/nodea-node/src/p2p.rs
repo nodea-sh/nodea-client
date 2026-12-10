@@ -8,6 +8,10 @@ use nodea_p2p::keystore::DeviceKey;
 /// The capability that says this build has the P2P link (base §9).
 pub const P2P_CAPABILITY: &str = "p2p_link_v1";
 
+/// The capability that says this build takes B3 certificates, revocations
+/// and verifier path 2 (base appendix A, revision 3.2).
+pub const CERT_CAPABILITY: &str = "p2p_cert_v1";
+
 /// What a node sends first on every stream: its `DeviceIdentity` and, right
 /// after it, its `DeviceKey` when it has one (base §4.2).
 pub fn hello(
@@ -37,18 +41,22 @@ pub fn hello(
 
 use crate::node::Outbox;
 use crate::proto::{
-    p2p_test_command, Candidate as CandidateMsg, P2pTestCommand, P2pTestReport, PeerAdvert,
-    PeerLinkReport,
+    p2p_test_command, Candidate as CandidateMsg, CertificateReport, DeviceCertRequest,
+    P2pTestCommand, P2pTestReport, PeerAdvert, PeerLinkReport, SeenCertificate as SeenMsg,
 };
 use crate::protocol::P2pMessage;
 use nodea_p2p::echo::{Echo, PURPOSE as ECHO};
+use nodea_p2p::grant::Grant;
+use nodea_p2p::links::{BoxFuture, PeerStream};
 use nodea_p2p::mdns::{Identity, Mdns};
+use nodea_p2p::pki::{Clock, Trust};
 use nodea_p2p::prober::{Prober, ProberConfig};
 use nodea_p2p::seal::DiscoveryKey as OrgKey;
 use nodea_p2p::{
     codes, netinfo, AllowEntry, AllowGuard, CandidateSource, Config, LinkError, PeerLinks,
-    PurposeLimits, WarmGuard,
+    PurposeLimits, StreamHandler, WarmGuard,
 };
+use nodea_proto::StreamHeader;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -66,8 +74,12 @@ pub struct P2pOptions {
     pub test_mode: bool,
     /// Test only: announce this identity over mDNS instead of our own.
     pub announce_as: Option<(String, [u8; 32])>,
-    /// Without the backend this long, drop every entry and link (§5.1).
+    /// Without the backend this long, drop every entry and link (§5.1);
+    /// with B3 trust, only path 1 (revision 3.2).
     pub backend_grace: Duration,
+    /// Test only (`--p2p-test-no-clock-offset`): check certificates and
+    /// grants on the system clock instead of the backend's (scenario N12).
+    pub no_clock_offset: bool,
     pub report_every: Duration,
     pub report_min_gap: Duration,
     pub prober: ProberConfig,
@@ -81,6 +93,7 @@ impl Default for P2pOptions {
             test_mode: false,
             announce_as: None,
             backend_grace: Duration::from_secs(60),
+            no_clock_offset: false,
             report_every: Duration::from_secs(30),
             report_min_gap: Duration::from_secs(5),
             prober: ProberConfig::default(),
@@ -108,6 +121,11 @@ struct Inner {
     pool_links: crate::pool_links::PoolLinkTable,
     /// P2P project 1: the node's stage sessions, which `pool_stage/1` feeds.
     stage_sessions: Mutex<Option<Arc<crate::stage::StageSessions>>>,
+    /// B3: the org's last revocation list, applied whenever the links run.
+    revocations: Mutex<Vec<Vec<u8>>>,
+    /// B3: bumped on every new certificate, so only the latest renewal timer
+    /// fires.
+    cert_generation: std::sync::atomic::AtomicU64,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -140,6 +158,8 @@ impl P2pRuntime {
                 test_warm: Mutex::new(HashMap::new()),
                 pool_links: Default::default(),
                 stage_sessions: Mutex::new(None),
+                revocations: Mutex::new(Vec::new()),
+                cert_generation: std::sync::atomic::AtomicU64::new(0),
             }),
         }
     }
@@ -215,13 +235,21 @@ impl P2pRuntime {
                 return;
             }
             if let Some(r) = this.inner.running.lock().await.as_ref() {
-                eprintln!(
-                    "[p2p] backend unreachable for {:?}: dropping every link",
-                    this.inner.opts.backend_grace
-                );
                 this.inner.test_entries.lock().unwrap().clear();
                 this.inner.pool_links.clear();
-                r.links.suspend();
+                if r.links.trust().is_some() {
+                    eprintln!(
+                        "[p2p] backend unreachable for {:?}: dropping pinned links, keeping certified ones",
+                        this.inner.opts.backend_grace
+                    );
+                    r.links.go_offline();
+                } else {
+                    eprintln!(
+                        "[p2p] backend unreachable for {:?}: dropping every link",
+                        this.inner.opts.backend_grace
+                    );
+                    r.links.suspend();
+                }
             }
         });
     }
@@ -265,8 +293,13 @@ impl P2pRuntime {
                         .await;
                 }
             }
-            // Base B3: applied once the node has p2p_cert_v1 (next step).
-            P2pMessage::DeviceCert(_) | P2pMessage::PeerRevocations(_) => {}
+            P2pMessage::DeviceCert(cert) => self.on_device_cert(cert).await,
+            P2pMessage::PeerRevocations(list) => {
+                *self.inner.revocations.lock().unwrap() = list.serials.clone();
+                if let Some(links) = self.links().await {
+                    links.set_revocations(list.serials);
+                }
+            }
             P2pMessage::TestCommand(command) => {
                 if !self.inner.opts.test_mode {
                     eprintln!("[p2p] ignoring a test command: not started with --p2p-test");
@@ -320,6 +353,112 @@ impl P2pRuntime {
         let links = r.links.clone();
         drop(running);
         self.send_advert(&links).await;
+        self.request_cert().await;
+    }
+
+    /// Ask the backend for a certificate for our key (B3).
+    async fn request_cert(&self) {
+        let Some(key) = self.inner.key.as_ref() else {
+            return;
+        };
+        self.send(stream_events_request::Msg::DeviceCertRequest(
+            DeviceCertRequest {
+                spki_der: key.spki_der().to_vec(),
+            },
+        ))
+        .await;
+    }
+
+    /// Apply a `DeviceCert` (B3): trust its roots and grant keys on the
+    /// backend's clock, present the certificate, renew at half life.
+    async fn on_device_cert(&self, msg: crate::proto::DeviceCert) {
+        let Some(key) = self.inner.key.clone() else {
+            return;
+        };
+        let Some(links) = self.links().await else {
+            return;
+        };
+        if !msg.error.is_empty() {
+            eprintln!("[p2p] no device certificate: {}", msg.error);
+            return;
+        }
+        let clock = if self.inner.opts.no_clock_offset {
+            Clock::System
+        } else {
+            Clock::from_server_time(msg.server_time_ms)
+        };
+        let grant_keys = msg
+            .grant_keys
+            .into_iter()
+            .map(|k| (k.kid, k.spki_der))
+            .collect();
+        let trust = match Trust::new(
+            &self.inner.device_id,
+            &key,
+            msg.cert_der,
+            msg.ca_roots_der,
+            grant_keys,
+            clock,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[p2p] refusing the device certificate: {e}");
+                return;
+            }
+        };
+        let renew_in =
+            Duration::from_millis((trust.renew_at_ms() - trust.now_ms()).max(1000) as u64);
+        let offset_s = trust.clock().offset_ms() / 1000;
+        if let Err(e) = links.set_trust(Some(trust)) {
+            eprintln!("[p2p] could not present the device certificate: {e}");
+            return;
+        }
+        links.set_revocations(self.inner.revocations.lock().unwrap().clone());
+        println!(
+            "[p2p] device certificate applied (clock offset {offset_s} s, renewal in {} s)",
+            renew_in.as_secs()
+        );
+        let generation = self
+            .inner
+            .cert_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(renew_in).await;
+            if this
+                .inner
+                .cert_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == generation
+            {
+                this.request_cert().await;
+            }
+        });
+    }
+
+    /// Report the peer certificates seen since the last report (project 2
+    /// §6), only while the backend session is up so none are lost.
+    async fn send_cert_report(&self, links: &PeerLinks) {
+        if self.inner.outbox.lock().unwrap().is_none() {
+            return;
+        }
+        let certificates: Vec<SeenMsg> = links
+            .take_seen_certificates()
+            .into_iter()
+            .map(|c| SeenMsg {
+                serial: c.serial,
+                device_id: c.device_id,
+                cert_sha256: c.cert_sha256.to_vec(),
+                seen_at_ms: c.seen_at_ms,
+            })
+            .collect();
+        if !certificates.is_empty() {
+            self.send(stream_events_request::Msg::CertificateReport(
+                CertificateReport { certificates },
+            ))
+            .await;
+        }
     }
 
     fn start(&self, key: Arc<DeviceKey>) -> std::io::Result<Running> {
@@ -328,7 +467,7 @@ impl P2pRuntime {
         cfg.bind = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), opts.quic_port);
         let links = PeerLinks::start(cfg, key.clone())?;
         if opts.test_mode {
-            links.on_stream(ECHO, PurposeLimits::default(), Echo);
+            links.on_stream(ECHO, PurposeLimits::default(), TestEcho);
         }
         if let Some(sessions) = self.inner.stage_sessions.lock().unwrap().clone() {
             links.on_stream(
@@ -366,6 +505,9 @@ impl P2pRuntime {
             links.local_addr().map(|a| a.port()).unwrap_or(0),
             if mdns.is_some() { "on" } else { "off" }
         );
+        if !self.inner.revocations.lock().unwrap().is_empty() {
+            links.set_revocations(self.inner.revocations.lock().unwrap().clone());
+        }
         tokio::spawn(report_loop(self.clone(), prober.clone()));
         tokio::spawn(pool_status_loop(self.clone(), links.clone()));
         tokio::spawn(interface_loop(self.clone(), links.clone(), prober.clone()));
@@ -496,6 +638,10 @@ impl P2pRuntime {
         }
         report.connections = links.connections() as u32;
         report.allow_entries = links.allow_entries() as u32;
+        report.certified_connections = links.certified_connections() as u32;
+        if let Some(t) = links.trust() {
+            report.cert_serial = t.own().serial.clone();
+        }
         report
     }
 }
@@ -518,13 +664,17 @@ fn peer_code(e: &std::io::Error) -> Option<u32> {
 /// `echo/1` round trips for the harness: one frame per size, each echo
 /// checked, then frames every 200 ms for `hold_ms`.
 async fn test_open(links: &PeerLinks, o: crate::proto::P2pTestOpen, report: &mut P2pTestReport) {
-    let mut s = match links.open_stream(&o.peer_device_id, ECHO, o.context).await {
+    let opened = links
+        .open_stream_with_grant(&o.peer_device_id, ECHO, o.context, o.grant)
+        .await;
+    let mut s = match opened {
         Ok(s) => s,
         Err(e) => {
             report.error = match &e {
                 LinkError::Refused { code, .. } => *code,
                 LinkError::Withdrawn => codes::WITHDRAWN,
                 LinkError::TimedOut => codes::TIMEOUT,
+                LinkError::PinMismatch => codes::NOT_ALLOWED,
                 _ => 0,
             };
             report.message = e.to_string();
@@ -569,6 +719,25 @@ async fn test_open(links: &PeerLinks, o: crate::proto::P2pTestOpen, report: &mut
     report.ok = true;
 }
 
+/// `echo/1` under `--p2p-test`: the base's echo, also accepting B3 grants
+/// (any scope) so the harness can test grant streams without a product
+/// purpose.
+struct TestEcho;
+
+impl StreamHandler for TestEcho {
+    fn check(&self, entry: Option<&AllowEntry>, header: &StreamHeader) -> Result<(), u32> {
+        Echo.check(entry, header)
+    }
+
+    fn check_grant(&self, _grant: &Grant, _header: &StreamHeader) -> Result<(), u32> {
+        Ok(())
+    }
+
+    fn serve<'a>(&'a self, stream: &'a mut PeerStream) -> BoxFuture<'a> {
+        Echo.serve(stream)
+    }
+}
+
 fn addrs(candidates: &[CandidateMsg]) -> Vec<SocketAddr> {
     candidates
         .iter()
@@ -597,6 +766,9 @@ async fn report_loop(rt: P2pRuntime, prober: Prober) {
             }
         }
         rt.send_report(&prober).await;
+        if let Some(links) = rt.links().await {
+            rt.send_cert_report(&links).await;
+        }
         last = Instant::now();
     }
 }

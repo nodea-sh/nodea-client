@@ -795,6 +795,15 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "crates/nodea-node/tests/p2p_runtime_tests.rs",
         ],
     ),
+    // Not an engine capability: B3 lives in crates/nodea-p2p (pki, grant,
+    // links) and its node glue in crates/nodea-node, tested there.
+    (
+        "p2p_cert_v1",
+        &[
+            "crates/nodea-p2p tests (pki, grant, tls, tests/b3.rs)",
+            "crates/nodea-node/tests/b3_tests.rs",
+        ],
+    ),
     // Not an engine capability either: the engine's part is the link's
     // message limit (contract_slice::the_head_chunks_by_its_links_message_limit);
     // the direct transport is nodea-node's.

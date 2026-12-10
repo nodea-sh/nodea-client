@@ -30,3 +30,10 @@ fn announce_overrides_need_the_test_flag() {
         assert!(stderr.contains("need --p2p-test"), "{flags:?}: {stderr}");
     }
 }
+
+#[test]
+fn the_clock_offset_switch_needs_the_test_flag() {
+    let (ok, stderr) = run(&["--p2p-test-no-clock-offset"]);
+    assert!(!ok);
+    assert!(stderr.contains("needs --p2p-test"), "{stderr}");
+}

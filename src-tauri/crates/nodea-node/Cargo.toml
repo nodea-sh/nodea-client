@@ -34,6 +34,8 @@ nodea-inference = { path = "../nodea-inference", features = ["metal"] }
 
 [dev-dependencies]
 tempfile = "3.8"
+# B3 test CA and grant signer (tests/b3_tests.rs).
+nodea-p2p = { path = "../nodea-p2p", features = ["testing"] }
 # `net` is for TcpListenerStream, used by the gRPC round-trip tests to serve
 # a mock backend on an ephemeral port.
 tokio-stream = { version = "0.1", features = ["sync", "net"] }

@@ -13,8 +13,9 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, DeviceCert, DiscoveryKey, LoadShard, PeerRevocations, P2pTestCommand, PeerCandidates, PoolLinks,
-    PoolPlacement, PoolRole, ProbeRequest, StageForward, StageTransport, StreamEventsResponse,
+    stream_events_response, DeviceCert, DiscoveryKey, LoadShard, P2pTestCommand, PeerCandidates,
+    PeerRevocations, PoolLinks, PoolPlacement, PoolRole, ProbeRequest, StageForward,
+    StageTransport, StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
