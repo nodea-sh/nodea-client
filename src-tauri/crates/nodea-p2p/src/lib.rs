@@ -13,6 +13,7 @@ pub mod netinfo;
 pub mod pki;
 pub mod prober;
 pub mod proof;
+pub mod receipt;
 pub mod seal;
 pub mod secret;
 pub mod tls;
