@@ -334,6 +334,7 @@ dependencies = [
  "rustversion",
  "serde",
  "sync_wrapper 0.1.2",
+ "tokio",
  "tower 0.4.13",
  "tower-layer",
  "tower-service",
@@ -2783,12 +2784,14 @@ dependencies = [
 name = "nodea-node"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "futures",
  "nodea-inference",
  "nodea-p2p",
  "nodea-proto",
  "prost",
  "quinn",
+ "reqwest 0.11.27",
  "ring",
  "serde",
  "serde_json",

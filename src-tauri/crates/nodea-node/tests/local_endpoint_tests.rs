@@ -1,0 +1,383 @@
+//! The local endpoint over real HTTP on loopback (P2P project 2 §4.4, §4.7):
+//! the token first, then Host and Origin, then the public API's checks; a
+//! request with no direct route goes through nodea on the node's stream, whose
+//! side the test plays through the runtime's outbox.
+
+use nodea_node::local_endpoint::{self, LocalApi};
+use nodea_node::p2p::{P2pOptions, P2pRuntime, SessionGuard};
+use nodea_node::proto::{
+    local_chat_event::Event, stream_events_request::Msg, GeneratedText, LocalChatAccepted,
+    LocalChatEnd, LocalChatEvent, LocalChatRefused, StreamEventsRequest, Usage,
+};
+use nodea_node::protocol::P2pMessage;
+use nodea_p2p::keystore::DeviceKey;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const TOKEN: &str = "nodea_local_test-token-0000000000000000000000000000000";
+
+struct Local {
+    url: String,
+    rt: P2pRuntime,
+    rx: mpsc::Receiver<StreamEventsRequest>,
+    _session: Option<SessionGuard>,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+async fn local(with_backend: bool) -> Local {
+    let rt = P2pRuntime::new(
+        "dev-a",
+        Some(Arc::new(DeviceKey::ephemeral())),
+        P2pOptions {
+            mdns: false,
+            ..P2pOptions::default()
+        },
+    );
+    let (tx, rx) = mpsc::channel(256);
+    let session = if with_backend {
+        Some(rt.session(tx).await)
+    } else {
+        None
+    };
+    let listener = local_endpoint::bind(0).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let api = LocalApi::new(rt.clone(), TOKEN.into(), port);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    tokio::spawn(local_endpoint::serve(listener, api, async {
+        let _ = stopped.await;
+    }));
+    Local {
+        url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        rt,
+        rx,
+        _session: session,
+        _stop: stop,
+    }
+}
+
+fn body(extra: Value) -> Value {
+    let mut b = json!({"model": "llama-3.2-1b", "messages": [{"role": "user", "content": "hi"}]});
+    b.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    b
+}
+
+fn post(url: &str, token: Option<&str>) -> reqwest::RequestBuilder {
+    let r = reqwest::Client::new().post(url);
+    match token {
+        Some(t) => r.bearer_auth(t),
+        None => r,
+    }
+}
+
+async fn error_of(r: reqwest::Response) -> (u16, Value) {
+    (
+        r.status().as_u16(),
+        r.json::<Value>().await.unwrap()["error"].clone(),
+    )
+}
+
+/// Play nodea: take the next LocalChatRequest and answer it with `events`.
+async fn nodea_answers(l: &mut Local, events: Vec<Event>) -> nodea_node::proto::LocalChatRequest {
+    let req = loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), l.rx.recv())
+            .await
+            .expect("a LocalChatRequest")
+            .unwrap();
+        if let Some(Msg::LocalChatRequest(r)) = m.msg {
+            break r;
+        }
+    };
+    for event in events {
+        l.rt.handle(P2pMessage::LocalChatEvent(LocalChatEvent {
+            request_id: req.request_id.clone(),
+            event: Some(event),
+        }))
+        .await;
+    }
+    req
+}
+
+fn served(text: &[&str]) -> Vec<Event> {
+    let mut events = vec![Event::Accepted(LocalChatAccepted {
+        completion_id: "chatcmpl-fromnodea".into(),
+        created: 1234,
+        ignored_params: vec!["user".into()],
+    })];
+    for t in text {
+        events.push(Event::Token(GeneratedText {
+            text: t.to_string(),
+            ..Default::default()
+        }));
+    }
+    events.push(Event::Token(GeneratedText {
+        last: true,
+        finish_reason: Some("stop".into()),
+        ..Default::default()
+    }));
+    events.push(Event::End(LocalChatEnd {
+        usage: Some(Usage {
+            prompt_tokens: 5,
+            completion_tokens: text.len() as u32,
+        }),
+    }));
+    events
+}
+
+#[tokio::test]
+async fn the_token_is_checked_first() {
+    let l = local(true).await;
+    let (status, e) = error_of(
+        post(&l.url, None)
+            .json(&body(json!({})))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, e["code"].as_str()),
+        (401, Some("invalid_local_token"))
+    );
+    assert_eq!(
+        e["message"],
+        "Use the token from nodea › Settings › Local API."
+    );
+    let wrong = "nodea_local_wrong-token-00000000000000000000000000000000";
+    let (status, e) = error_of(
+        post(&l.url, Some(wrong))
+            .json(&body(json!({})))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, e["code"].as_str()),
+        (401, Some("invalid_local_token"))
+    );
+    let org_key = "aB3_-aB3_-aB3_-aB3_-aB3_-aB3_-aB3_-aB3_-aB3";
+    let (status, e) = error_of(
+        post(&l.url, Some(org_key))
+            .json(&body(json!({})))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, e["code"].as_str()),
+        (401, Some("org_api_key_not_accepted"))
+    );
+    // Even a malformed body is refused for the token, not the body.
+    let (status, _) = error_of(post(&l.url, None).body("{not json").send().await.unwrap()).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn a_foreign_host_or_origin_is_refused() {
+    let l = local(true).await;
+    let r = post(&l.url, Some(TOKEN))
+        .header("Host", "evil.example:80")
+        .json(&body(json!({})))
+        .send()
+        .await
+        .unwrap();
+    let (status, e) = error_of(r).await;
+    assert_eq!(
+        (status, e["code"].as_str()),
+        (403, Some("forbidden_origin"))
+    );
+    for origin in [
+        "http://evil.example",
+        "null",
+        "http://127.0.0.1.evil.example",
+    ] {
+        let r = post(&l.url, Some(TOKEN))
+            .header("Origin", origin)
+            .json(&body(json!({})))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(error_of(r).await.0, 403, "{origin}");
+    }
+    // A loopback origin goes on to the body check.
+    let r = post(&l.url, Some(TOKEN))
+        .header("Origin", "http://localhost:3000")
+        .json(&body(json!({"temperature": 5})))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(error_of(r).await.0, 400);
+}
+
+#[tokio::test]
+async fn a_body_the_public_api_refuses_is_refused_here_the_same_way() {
+    let l = local(true).await;
+    let r = post(&l.url, Some(TOKEN))
+        .json(&body(json!({"temperature": 5})))
+        .send()
+        .await
+        .unwrap();
+    let (status, e) = error_of(r).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        e["message"],
+        "'temperature' must be a number between 0 and 2"
+    );
+    assert_eq!(e["type"], "invalid_request_error");
+    assert_eq!(e["code"], "invalid_value");
+}
+
+#[tokio::test]
+async fn without_a_route_a_request_goes_through_nodea() {
+    let mut l = local(true).await;
+    let url = l.url.clone();
+    let call = tokio::spawn(async move {
+        post(&url, Some(TOKEN))
+            .json(&body(json!({"user": "u"})))
+            .send()
+            .await
+            .unwrap()
+    });
+    let req = nodea_answers(&mut l, served(&["Hel", "lo"])).await;
+    assert_eq!(req.fallback_reason, "p2p_off");
+    let sent: Value = serde_json::from_slice(&req.body).unwrap();
+    assert_eq!(sent["messages"][0]["content"], "hi");
+
+    let r = call.await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-nodea-ignored-params"], "user");
+    let answer: Value = r.json().await.unwrap();
+    assert_eq!(answer["id"], "chatcmpl-fromnodea");
+    assert_eq!(answer["created"], 1234);
+    assert_eq!(answer["model"], "llama-3.2-1b");
+    assert_eq!(answer["choices"][0]["message"]["content"], "Hello");
+    assert_eq!(answer["choices"][0]["finish_reason"], "stop");
+    assert_eq!(answer["usage"]["total_tokens"], 7);
+}
+
+#[tokio::test]
+async fn a_streamed_answer_through_nodea_ends_with_usage_and_done() {
+    let mut l = local(true).await;
+    let url = l.url.clone();
+    let call = tokio::spawn(async move {
+        let b = body(json!({"stream": true, "stream_options": {"include_usage": true}}));
+        let r = post(&url, Some(TOKEN)).json(&b).send().await.unwrap();
+        (
+            r.status().as_u16(),
+            r.headers()["content-type"].clone(),
+            r.text().await.unwrap(),
+        )
+    });
+    nodea_answers(&mut l, served(&["a", "b"])).await;
+    let (status, content_type, text) = call.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(content_type, "text/event-stream");
+    let chunks: Vec<&str> = text.split("\n\n").filter(|c| !c.is_empty()).collect();
+    assert_eq!(*chunks.last().unwrap(), "data: [DONE]");
+    let data: Vec<Value> = chunks[..chunks.len() - 1]
+        .iter()
+        .map(|c| serde_json::from_str(c.strip_prefix("data: ").unwrap()).unwrap())
+        .collect();
+    assert_eq!(data[0]["choices"][0]["delta"]["role"], "assistant");
+    let content: String = data
+        .iter()
+        .filter_map(|d| d["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(content, "ab");
+    assert_eq!(data.last().unwrap()["usage"]["total_tokens"], 7);
+    assert!(data.iter().all(|d| d["id"] == "chatcmpl-fromnodea"));
+}
+
+#[tokio::test]
+async fn a_refusal_from_nodea_keeps_its_status() {
+    let mut l = local(true).await;
+    let url = l.url.clone();
+    let call = tokio::spawn(async move {
+        post(&url, Some(TOKEN))
+            .json(&body(json!({})))
+            .send()
+            .await
+            .unwrap()
+    });
+    nodea_answers(
+        &mut l,
+        vec![Event::Refused(LocalChatRefused {
+            status: 404,
+            message: "The model 'x' does not exist or you do not have access to it.".into(),
+            param: Some("model".into()),
+            code: Some("model_not_found".into()),
+            error_type: "invalid_request_error".into(),
+            retry_after: String::new(),
+        })],
+    )
+    .await;
+    let (status, e) = error_of(call.await.unwrap()).await;
+    assert_eq!(
+        (status, e["code"].as_str(), e["param"].as_str()),
+        (404, Some("model_not_found"), Some("model"))
+    );
+}
+
+#[tokio::test]
+async fn a_failure_mid_stream_truncates_the_stream() {
+    let mut l = local(true).await;
+    let url = l.url.clone();
+    let call = tokio::spawn(async move {
+        let r = post(&url, Some(TOKEN))
+            .json(&body(json!({"stream": true})))
+            .send()
+            .await
+            .unwrap();
+        r.text().await.unwrap()
+    });
+    nodea_answers(
+        &mut l,
+        vec![
+            Event::Accepted(LocalChatAccepted::default()),
+            Event::Token(GeneratedText {
+                text: "par".into(),
+                ..Default::default()
+            }),
+            Event::Token(GeneratedText {
+                error: Some("the node went away".into()),
+                ..Default::default()
+            }),
+        ],
+    )
+    .await;
+    let text = call.await.unwrap();
+    assert!(text.contains("\"node_error\""));
+    assert!(!text.contains("[DONE]"));
+}
+
+#[tokio::test]
+async fn without_nodea_and_without_a_route_the_answer_is_503() {
+    let l = local(false).await;
+    let r = post(&l.url, Some(TOKEN))
+        .json(&body(json!({})))
+        .send()
+        .await
+        .unwrap();
+    let (status, e) = error_of(r).await;
+    assert_eq!((status, e["code"].as_str()), (503, Some("no_route")));
+}
+
+#[tokio::test]
+async fn other_paths_answer_404_behind_the_token() {
+    let l = local(true).await;
+    let models = l.url.replace("/chat/completions", "/models");
+    let r = reqwest::Client::new().get(&models).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let r = reqwest::Client::new()
+        .get(&models)
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+}

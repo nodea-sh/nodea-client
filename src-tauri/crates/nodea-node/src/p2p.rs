@@ -1160,6 +1160,11 @@ impl Drop for Relayed {
 
 /// A request id no one can guess (§4.2: the provider refuses a replay).
 fn request_id() -> String {
+    new_request_id()
+}
+
+/// 32 random hex digits.
+pub fn new_request_id() -> String {
     use ring::rand::SecureRandom;
     let mut b = [0u8; 16];
     ring::rand::SystemRandom::new()

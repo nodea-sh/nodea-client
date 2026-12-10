@@ -27,6 +27,9 @@ futures = "0.3"
 # protobuf, and a stream reset needs quinn's VarInt.
 prost = "0.12"
 quinn = { version = "0.11", default-features = false }
+# The local endpoint (P2P project 2 §4.4): already in the tree through
+# tonic, at the same version and features.
+axum = { version = "0.6", default-features = false, features = ["tokio", "http1"] }
 
 # llama.cpp on Apple's GPU, as in the app.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -40,3 +43,5 @@ nodea-p2p = { path = "../nodea-p2p", features = ["testing"] }
 # a mock backend on an ephemeral port.
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
 tokio = { version = "1", features = ["test-util"] }
+# HTTP client for the local endpoint tests; already in the tree.
+reqwest = { version = "0.11", default-features = false, features = ["json", "stream"] }
