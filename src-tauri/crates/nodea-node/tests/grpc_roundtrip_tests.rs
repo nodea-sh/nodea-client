@@ -517,6 +517,7 @@ async fn route_leases_and_withdrawals_are_recognised_over_the_wire() {
     let withdraw = LeaseWithdraw {
         lease_id: "lease-1".to_string(),
         reason: "no_unit".to_string(),
+        model_ref: "m-1".to_string(),
     };
     let backend = MockBackend::default();
     for msg in [

@@ -674,9 +674,12 @@ message LeaseTarget {
 }
 
 // backend -> node (= 15): drop a lease; the next request asks again.
+// Also the answer to a LeaseRequest that gets no lease (empty lease_id), so
+// the requester falls back at once instead of waiting.
 message LeaseWithdraw {
   string lease_id = 1;
-  string reason = 2;                   // no_unit | quota | policy | off
+  string reason = 2;                   // no_unit | policy | off
+  string model_ref = 3;
 }
 
 enum Path {
