@@ -236,6 +236,9 @@ message StreamEventsRequest {
     DeviceCertRequest device_cert_request = 16;
     // P2P project 2 §6 (base revision 3.2).
     CertificateReport certificate_report = 17;
+    // P2P project 2 §4.5 (18-20 stay reserved for P2.7).
+    LocalChatRequest local_chat_request = 21;
+    LocalChatCancel local_chat_cancel = 22;
     // Test only (Revision 3.1 of the base): sent only by a node started with
     // --p2p-test, accepted only with P2P_TEST_PURPOSES=1.
     P2PTestReport p2p_test_report = 99;
@@ -269,6 +272,8 @@ message StreamEventsResponse {
     // P2P project 2 (§9). 16-17, 19-20 follow in later milestones.
     RouteLease route_lease = 14;
     LeaseWithdraw lease_withdraw = 15;
+    // P2P project 2 §4.5.
+    LocalChatEvent local_chat_event = 21;
     // Test only (Revision 3.1): sent only with P2P_TEST_PURPOSES=1, to a node
     // started with --p2p-test.
     P2PTestCommand p2p_test_command = 99;
@@ -676,6 +681,55 @@ message LeaseTarget {
 // backend -> node (= 15): drop a lease; the next request asks again.
 // Also the answer to a LeaseRequest that gets no lease (empty lease_id), so
 // the requester falls back at once instead of waiting.
+// node -> backend (= 21): a request to the node's local endpoint that goes
+// through nodea instead of direct (§4.5): no lease, every unit busy or
+// unreachable, or routing off. Nodea checks and dispatches it as the public API
+// does, for the device's signed-in user and organization, and answers with
+// LocalChatEvent on the same stream.
+message LocalChatRequest {
+  string request_id = 1;      // node-chosen; on every LocalChatEvent
+  bytes  body = 2;            // the chat completions JSON body, as the app sent it
+  string fallback_reason = 3; // why not direct, e.g. no_lease, primary_busy, routing_off
+}
+
+// node -> backend (= 22): the app went away; stop the request.
+message LocalChatCancel {
+  string request_id = 1;
+}
+
+// backend -> node (= 21): the answer to a LocalChatRequest. Either `refused`,
+// or `accepted`, then the serving node's output as tokens (an error token ends
+// it), then `end`.
+message LocalChatEvent {
+  string request_id = 1;
+  oneof event {
+    LocalChatRefused refused = 2;
+    LocalChatAccepted accepted = 3;
+    GeneratedText token = 4;   // as the serving node sent it; an error ends the request
+    LocalChatEnd end = 5;      // the request finished normally
+  }
+}
+
+message LocalChatEnd {
+  optional Usage usage = 1;   // when the serving node reported it
+}
+
+// The public API's error response: status and OpenAI's envelope fields.
+message LocalChatRefused {
+  uint32 status = 1;
+  string message = 2;
+  optional string param = 3;
+  optional string code = 4;
+  string error_type = 5;
+  string retry_after = 6;     // empty: none
+}
+
+message LocalChatAccepted {
+  string completion_id = 1;   // chatcmpl-...
+  int64  created = 2;
+  repeated string ignored_params = 3;
+}
+
 message LeaseWithdraw {
   string lease_id = 1;
   string reason = 2;                   // no_unit | policy | off

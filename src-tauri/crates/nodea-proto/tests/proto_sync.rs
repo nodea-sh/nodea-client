@@ -5,7 +5,7 @@
 
 use sha2::{Digest, Sha256};
 
-const PROTO_SHA256: &str = "cba466154d904d500c2bc3d478ccd6118dff307100ed42bd5291abfc0acbb469";
+const PROTO_SHA256: &str = "404d6f8754f96012aaf89b3e8f4b13612c2e0fc4a813225a6751f15477df6ec3";
 
 #[test]
 fn proto_matches_the_hash_pinned_in_both_repos() {

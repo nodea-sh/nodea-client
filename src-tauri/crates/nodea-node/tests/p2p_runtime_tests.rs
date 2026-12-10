@@ -375,3 +375,90 @@ fn runtime_defaults_follow_the_spec() {
     assert_eq!(o.report_min_gap, Duration::from_secs(5));
     assert!(o.mdns && !o.test_mode && o.announce_as.is_none());
 }
+
+// P2P project 2 §4.5: local endpoint requests through nodea on this stream.
+
+fn relayed_event(
+    request_id: &str,
+    event: nodea_node::proto::local_chat_event::Event,
+) -> P2pMessage {
+    P2pMessage::LocalChatEvent(nodea_node::proto::LocalChatEvent {
+        request_id: request_id.into(),
+        event: Some(event),
+    })
+}
+
+#[tokio::test]
+async fn a_request_through_nodea_goes_out_and_its_events_come_back() {
+    use nodea_node::proto::local_chat_event::Event;
+    let mut a = node("dev-a", options(false)).await;
+    let mut relayed =
+        a.rt.through_nodea(b"{\"model\":\"m\"}".to_vec(), "no_lease")
+            .unwrap();
+    let sent = next(&mut a.rx, |m| match m {
+        Msg::LocalChatRequest(r) => Some(r),
+        _ => None,
+    })
+    .await;
+    assert_eq!(sent.body, b"{\"model\":\"m\"}");
+    assert_eq!(sent.fallback_reason, "no_lease");
+
+    let accepted = nodea_node::proto::LocalChatAccepted {
+        completion_id: "chatcmpl-1".into(),
+        ..Default::default()
+    };
+    a.rt.handle(relayed_event(
+        &sent.request_id,
+        Event::Accepted(accepted.clone()),
+    ))
+    .await;
+    a.rt.handle(relayed_event(
+        "someone-else",
+        Event::End(Default::default()),
+    ))
+    .await;
+    a.rt.handle(relayed_event(
+        &sent.request_id,
+        Event::End(Default::default()),
+    ))
+    .await;
+    assert_eq!(relayed.next().await, Some(Event::Accepted(accepted)));
+    assert_eq!(relayed.next().await, Some(Event::End(Default::default())));
+    drop(relayed);
+    let cancelled = tokio::time::timeout(Duration::from_millis(200), async {
+        next(&mut a.rx, |m| {
+            matches!(m, Msg::LocalChatCancel(_)).then_some(())
+        })
+        .await
+    })
+    .await;
+    assert!(cancelled.is_err(), "an ended request is not cancelled");
+}
+
+#[tokio::test]
+async fn dropping_a_request_through_nodea_before_it_ends_cancels_it() {
+    let mut a = node("dev-a", options(false)).await;
+    let relayed = a.rt.through_nodea(b"{}".to_vec(), "routing_off").unwrap();
+    let sent = next(&mut a.rx, |m| match m {
+        Msg::LocalChatRequest(r) => Some(r),
+        _ => None,
+    })
+    .await;
+    drop(relayed);
+    let cancel = next(&mut a.rx, |m| match m {
+        Msg::LocalChatCancel(c) => Some(c),
+        _ => None,
+    })
+    .await;
+    assert_eq!(cancel.request_id, sent.request_id);
+}
+
+#[tokio::test]
+async fn without_a_backend_stream_nothing_goes_through_nodea() {
+    let rt = P2pRuntime::new(
+        "dev-a",
+        Some(Arc::new(DeviceKey::ephemeral())),
+        options(false),
+    );
+    assert!(rt.through_nodea(b"{}".to_vec(), "no_lease").is_none());
+}

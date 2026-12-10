@@ -71,6 +71,13 @@ fn classify(t: &GeneratedText) -> Failure {
             message: or("The node serving this model cannot serve this request."),
             code: None,
         },
+        // Only from nodea (a request relayed for the local endpoint): it
+        // timed out waiting for the node serving it.
+        Some("timeout") => Failure {
+            kind: "timeout",
+            message: or("Timed out waiting for the node serving this model."),
+            code: None,
+        },
         Some(code) if POOL_ERROR_KINDS.contains(&code) => Failure {
             kind: "pool",
             message: or("The devices serving this model could not finish the request."),
@@ -592,6 +599,7 @@ mod tests {
         assert_eq!(status(err(Some("context_length_exceeded"))), 400);
         assert_eq!(status(err(Some("invalid_request"))), 400);
         assert_eq!(status(err(Some("pool_member_lost"))), 503);
+        assert_eq!(status(err(Some("timeout"))), 504);
         assert_eq!(status(err(Some("something_new"))), 502);
         assert_eq!(status(err(None)), 502);
         let f = classify(&err(Some("pool_link_failed")));

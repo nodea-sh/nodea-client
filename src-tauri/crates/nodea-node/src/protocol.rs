@@ -13,9 +13,9 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, P2pTestCommand,
-    PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole, ProbeRequest, RouteLease,
-    StageForward, StageTransport, StreamEventsResponse,
+    stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, LocalChatEvent,
+    P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole,
+    ProbeRequest, RouteLease, StageForward, StageTransport, StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -136,6 +136,9 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::LeaseWithdraw(withdraw)) => {
             ServerAction::P2p(P2pMessage::LeaseWithdraw(withdraw))
         }
+        Some(stream_events_response::Msg::LocalChatEvent(event)) => {
+            ServerAction::P2p(P2pMessage::LocalChatEvent(event))
+        }
         Some(stream_events_response::Msg::P2pTestCommand(command)) => {
             ServerAction::P2p(P2pMessage::TestCommand(command))
         }
@@ -160,6 +163,9 @@ pub enum P2pMessage {
     /// and the end of such a lease.
     RouteLease(RouteLease),
     LeaseWithdraw(LeaseWithdraw),
+    /// P2P project 2 §4.5: nodea's answer to a local endpoint request it
+    /// serves.
+    LocalChatEvent(LocalChatEvent),
     TestCommand(P2pTestCommand),
 }
 

@@ -143,6 +143,8 @@ struct Inner {
     leases: Mutex<crate::leases::LeaseBook>,
     /// Woken on every `RouteLease` and `LeaseWithdraw`.
     lease_changed: tokio::sync::Notify,
+    /// P2P project 2 §4.5: local endpoint requests nodea is serving, by id.
+    relayed: Mutex<HashMap<String, tokio::sync::mpsc::Sender<crate::proto::LocalChatEvent>>>,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -181,6 +183,7 @@ impl P2pRuntime {
                 receipts: Default::default(),
                 leases: Default::default(),
                 lease_changed: tokio::sync::Notify::new(),
+                relayed: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -340,6 +343,20 @@ impl P2pRuntime {
             }
             // Project 2 M2: applied by the lease cache (§4.1), added next.
             P2pMessage::RouteLease(lease) => self.on_route_lease(lease).await,
+            P2pMessage::LocalChatEvent(event) => {
+                let tx = self
+                    .inner
+                    .relayed
+                    .lock()
+                    .unwrap()
+                    .get(&event.request_id)
+                    .cloned();
+                if let Some(tx) = tx {
+                    // A full buffer means the app stopped reading; nodea is
+                    // told by the cancel when its request drops.
+                    let _ = tx.try_send(event);
+                }
+            }
             P2pMessage::LeaseWithdraw(w) => {
                 self.inner.leases.lock().unwrap().withdraw(&w);
                 self.keep_lease_pins().await;
@@ -747,6 +764,41 @@ impl P2pRuntime {
         Routed::Fallback(last.into())
     }
 
+    /// Send a local endpoint request through nodea (§4.5). The events come
+    /// on the returned receiver; dropping the guard forgets the request and,
+    /// unless it ended, cancels it at nodea. None without a backend stream.
+    pub fn through_nodea(&self, body: Vec<u8>, fallback_reason: &str) -> Option<Relayed> {
+        let tx = self.inner.outbox.lock().unwrap().clone()?;
+        let request_id = request_id();
+        let (events_tx, events) = tokio::sync::mpsc::channel(RELAY_BUFFER);
+        self.inner
+            .relayed
+            .lock()
+            .unwrap()
+            .insert(request_id.clone(), events_tx);
+        let msg = stream_events_request::Msg::LocalChatRequest(crate::proto::LocalChatRequest {
+            request_id: request_id.clone(),
+            body,
+            fallback_reason: fallback_reason.to_string(),
+        });
+        let device_id = self.inner.device_id.clone();
+        let sent = tx.try_send(StreamEventsRequest {
+            msg: Some(msg),
+            user_id: String::new(),
+            device_id,
+        });
+        if sent.is_err() {
+            self.inner.relayed.lock().unwrap().remove(&request_id);
+            return None;
+        }
+        Some(Relayed {
+            rt: self.clone(),
+            request_id,
+            events,
+            ended: false,
+        })
+    }
+
     /// Send `LeaseInterest` when the models in use change (§4.1).
     async fn send_interest(&self) {
         let changed = self.inner.leases.lock().unwrap().interest(Instant::now());
@@ -1052,6 +1104,58 @@ pub enum Routed {
     Fallback(String),
     /// The provider failed mid-request: an error to the caller, no resend.
     Failed(String),
+}
+
+/// Events buffered per relayed request before the app reads them.
+const RELAY_BUFFER: usize = 1024;
+
+/// A local endpoint request nodea is serving (§4.5).
+pub struct Relayed {
+    rt: P2pRuntime,
+    request_id: String,
+    events: tokio::sync::mpsc::Receiver<crate::proto::LocalChatEvent>,
+    ended: bool,
+}
+
+impl Relayed {
+    /// The next event; None if the backend stream went away first.
+    pub async fn next(&mut self) -> Option<crate::proto::local_chat_event::Event> {
+        use crate::proto::local_chat_event::Event;
+        let event = self.events.recv().await?.event?;
+        let finished = match &event {
+            Event::Refused(_) | Event::End(_) => true,
+            Event::Token(t) => t.error.is_some(),
+            Event::Accepted(_) => false,
+        };
+        self.ended |= finished;
+        Some(event)
+    }
+}
+
+impl Drop for Relayed {
+    fn drop(&mut self) {
+        self.rt
+            .inner
+            .relayed
+            .lock()
+            .unwrap()
+            .remove(&self.request_id);
+        if self.ended {
+            return;
+        }
+        let tx = self.rt.inner.outbox.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let _ = tx.try_send(StreamEventsRequest {
+                msg: Some(stream_events_request::Msg::LocalChatCancel(
+                    crate::proto::LocalChatCancel {
+                        request_id: self.request_id.clone(),
+                    },
+                )),
+                user_id: String::new(),
+                device_id: self.rt.inner.device_id.clone(),
+            });
+        }
+    }
 }
 
 /// A request id no one can guess (§4.2: the provider refuses a replay).
