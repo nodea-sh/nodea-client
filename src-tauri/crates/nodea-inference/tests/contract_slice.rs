@@ -16,8 +16,10 @@
 
 mod support;
 
-use nodea_inference::slice::{LayerRange, ModelSlice, SliceError, StageRole};
-use nodea_inference::LoadOptions;
+use nodea_inference::slice::{
+    run_head, LayerRange, ModelSlice, SliceError, StageEmit, StageInput, StageLink, StageRole,
+};
+use nodea_inference::{ContextSize, LoadOptions};
 use support::{
     assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, relayed_run,
     relayed_run_limited, req, rt, run, split_run, FIXTURE_LOAD,
@@ -439,11 +441,52 @@ fn splittable_models_load_as_slices() {
                 &path,
                 LayerRange::all(),
                 LoadOptions {
-                    n_ctx: 2048,
+                    n_ctx: ContextSize::Fixed(2048),
                     n_gpu_layers: 0,
                 },
             ))
             .unwrap_or_else(|e| panic!("{name} should load as a slice: {e}"));
         assert!(slice.info().n_layer > 0, "{name}");
     }
+}
+
+/// A link the head must never use: it fails any test that reaches it.
+struct UnusedLink;
+
+impl StageLink for UnusedLink {
+    fn recv(&mut self) -> Result<Option<StageInput>, String> {
+        panic!("the head read from the pool");
+    }
+    fn send(&mut self, _: StageEmit) -> Result<(), String> {
+        panic!("the head sent hidden states");
+    }
+}
+
+#[test]
+fn the_head_rejects_a_prompt_too_long_before_prefilling() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let Some(n_layer) = n_layer("smoke") else {
+        return;
+    };
+    let range = LayerRange {
+        start: 0,
+        end: n_layer / 2,
+    };
+    let head = rt()
+        .block_on(ModelSlice::load(&path, range, FIXTURE_LOAD))
+        .unwrap();
+    let request = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"{}"}}],"max_tokens":8}}"#,
+        "word ".repeat(2000)
+    ));
+    let turns = nodea_inference::request::chat_turns(&request);
+    let options = nodea_inference::request::generation_options(&request);
+
+    let error = run_head(&head, &turns, &options, 512, &mut UnusedLink).unwrap_err();
+
+    assert_eq!(error.code, Some("context_length_exceeded"), "{error}");
+    assert!(error.message.contains("512"), "{error}");
+    assert!(error.prompt_tokens.is_some_and(|n| n > 512), "{error:?}");
 }

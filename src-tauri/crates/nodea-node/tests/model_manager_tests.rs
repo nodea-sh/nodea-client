@@ -70,7 +70,7 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("not loaded"));
+        assert!(result.unwrap_err().message.contains("not loaded"));
     }
 
     // Integration test (requires actual GGUF model file)
@@ -217,5 +217,92 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// nodea #359 on the model manager, with the pinned smoke model: a whole
+/// model's context depends on the memory budget, a pool part keeps the fixed
+/// pool context and reports none. Skips when the model is not fetched, unless
+/// NODEA_REQUIRE_TEST_MODELS=1.
+mod context {
+    use nodea_inference::slice::LayerRange;
+    use nodea_inference::{test_models, MIN_CONTEXT};
+    use nodea_node::model_manager::ModelManager;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    fn smoke(test: &str) -> Option<PathBuf> {
+        let path = test_models::get("smoke").unwrap().path();
+        if path.exists() {
+            return Some(path);
+        }
+        if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+            panic!("smoke model missing at {}", path.display());
+        }
+        eprintln!("SKIP {test}: smoke model not fetched");
+        None
+    }
+
+    fn n_ctx_train(path: &Path) -> u32 {
+        let header = nodea_inference::partial::gguf::read_header(path).unwrap();
+        let arch = header.arch().unwrap().to_string();
+        header.get_u32(&format!("{arch}.context_length")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_whole_model_without_memory_to_spare_loads_with_the_floor() {
+        let Some(path) = smoke("a_whole_model_without_memory_to_spare_loads_with_the_floor") else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.set_budget_mb(1);
+
+        manager.load_model(&path).await.unwrap();
+
+        assert_eq!(
+            manager.loaded_n_ctx(),
+            Some(MIN_CONTEXT.min(n_ctx_train(&path)))
+        );
+        manager.unload();
+        assert_eq!(manager.loaded_n_ctx(), None);
+    }
+
+    #[tokio::test]
+    async fn a_whole_model_with_memory_loads_up_to_its_trained_context() {
+        let Some(path) = smoke("a_whole_model_with_memory_loads_up_to_its_trained_context") else {
+            return;
+        };
+        let trained = n_ctx_train(&path);
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        // Far more than a 135M model's weights and full KV cache need.
+        manager.set_budget_mb(4096);
+
+        manager.load_model(&path).await.unwrap();
+
+        let n_ctx = manager.loaded_n_ctx().unwrap();
+        assert!(
+            (MIN_CONTEXT.min(trained)..=trained).contains(&n_ctx),
+            "{n_ctx} of {trained}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pool_part_reports_no_context_of_its_own() {
+        let Some(path) = smoke("a_pool_part_reports_no_context_of_its_own") else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+
+        manager
+            .load_part(&path, LayerRange { start: 0, end: 15 })
+            .await
+            .unwrap();
+
+        assert!(manager.loaded_part().is_some());
+        // The backend counts a pool at its fixed POOL_N_CTX.
+        assert_eq!(manager.loaded_n_ctx(), None);
     }
 }

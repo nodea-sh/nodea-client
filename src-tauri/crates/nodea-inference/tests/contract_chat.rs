@@ -3,7 +3,7 @@
 
 mod support;
 
-use nodea_inference::{LoadOptions, Model, DEFAULT_SYSTEM_PROMPT};
+use nodea_inference::{ContextSize, LoadOptions, Model, DEFAULT_SYSTEM_PROMPT};
 use support::{assert_invariants, model, model_path, render, req, rt, run, FIXTURE_LOAD};
 
 #[test]
@@ -120,7 +120,7 @@ fn unset_max_tokens_runs_until_the_context_is_full() {
         .block_on(Model::load(
             &path,
             LoadOptions {
-                n_ctx,
+                n_ctx: ContextSize::Fixed(n_ctx),
                 ..FIXTURE_LOAD
             },
         ))
@@ -245,6 +245,7 @@ fn out_of_vocab_logit_bias_is_an_error() {
 
     assert_invariants(&request, &run);
     assert!(run.error().is_some(), "{:#?}", run.messages);
+    assert_eq!(run.error_code(), Some("invalid_request"));
 }
 
 #[test]

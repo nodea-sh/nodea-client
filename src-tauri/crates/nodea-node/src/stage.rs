@@ -29,7 +29,7 @@ use crate::proto::{
 use crate::protocol::ServerAction;
 use futures::future::BoxFuture;
 use nodea_inference::slice::{self, Hidden, StageEmit, StageInput, StageLink};
-use nodea_inference::{wire, ChatTurn, GenerationOptions};
+use nodea_inference::{wire, ChatTurn, GenerationError, GenerationOptions};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -204,13 +204,20 @@ pub fn stage_result(request_id: &str, emit: StageEmit) -> StageResult {
     }
 }
 
-/// A `StageResult` that fails the pooled request (§12.7).
-pub fn stage_error(request_id: &str, error: &str) -> StageResult {
-    stage_error_with(request_id, error, None)
+/// A `StageResult` that fails the pooled request (§12.7). `error_code` says
+/// when the request itself was the cause, as on `GeneratedText`.
+/// A prompt too long for this node's context also carries its size as
+/// `prompt_tokens`, as `GeneratedText.usage` does.
+pub fn stage_error(request_id: &str, error: &GenerationError) -> StageResult {
+    StageResult {
+        prompt_tokens: error.prompt_tokens,
+        ..stage_error_with(request_id, &error.message, error.code)
+    }
 }
 
-/// The same, with the error code the backend maps (`pool_link_failed`,
-/// `pool_backpressure`); None is a node failure.
+/// The same, with the error code the backend maps (`context_length_exceeded`,
+/// `invalid_request`, `pool_link_failed`, `pool_backpressure`); None is a node
+/// failure.
 pub fn stage_error_with(request_id: &str, error: &str, code: Option<&str>) -> StageResult {
     StageResult {
         request_id: request_id.to_string(),
@@ -293,7 +300,7 @@ pub trait StageEngine: Send + Sync {
         link: Box<dyn StageLink + Send>,
         outbox: Outbox,
         cancel: CancellationToken,
-    ) -> BoxFuture<'static, Result<(), String>>;
+    ) -> BoxFuture<'static, Result<(), GenerationError>>;
 }
 
 /// A DIRECT session's place in its pool (P2P project 1 §4.4): what the
@@ -554,14 +561,15 @@ pub async fn start_stage(
             if !cancel.is_cancelled() {
                 // A link's own failure says what went wrong better than the
                 // driver's "the link is gone".
-                let (code, error) = failure.get().unwrap_or((None, error));
-                eprintln!("Stage for {request_id} failed: {error}");
-                send_stage_result(
-                    &outbox,
-                    &device_id,
-                    stage_error_with(&request_id, &error, code),
-                )
-                .await;
+                let result = match failure.get() {
+                    Some((code, message)) => stage_error_with(&request_id, &message, code),
+                    None => stage_error(&request_id, &error),
+                };
+                eprintln!(
+                    "Stage for {request_id} failed: {}",
+                    result.error.as_deref().unwrap_or_default()
+                );
+                send_stage_result(&outbox, &device_id, result).await;
             }
         }
     }))
@@ -769,7 +777,7 @@ impl StageEngine for SliceEngine {
         mut link: Box<dyn StageLink + Send>,
         outbox: Outbox,
         cancel: CancellationToken,
-    ) -> BoxFuture<'static, Result<(), String>> {
+    ) -> BoxFuture<'static, Result<(), GenerationError>> {
         let model_manager = self.model_manager.clone();
         Box::pin(async move {
             // Held only to take the slice: a stage lives for the whole request
@@ -779,18 +787,18 @@ impl StageEngine for SliceEngine {
                 .await
                 .loaded_part()
                 .ok_or("No pool part is loaded on this node")?;
-            let n_ctx = nodea_inference::LoadOptions::default().n_ctx;
+            let n_ctx = nodea_inference::POOL_CONTEXT;
             match job.role {
                 PoolRole::Head => tokio::task::spawn_blocking(move || {
                     slice::run_head(&slice, &job.turns, &job.options, n_ctx, &mut link)
                 })
                 .await
                 .map_err(|e| format!("The head stage panicked: {e}"))?,
-                PoolRole::Middle => {
-                    tokio::task::spawn_blocking(move || slice::run_middle(&slice, n_ctx, &mut link))
-                        .await
-                        .map_err(|e| format!("The middle stage panicked: {e}"))?
-                }
+                PoolRole::Middle => Ok(tokio::task::spawn_blocking(move || {
+                    slice::run_middle(&slice, n_ctx, &mut link)
+                })
+                .await
+                .map_err(|e| format!("The middle stage panicked: {e}"))??),
                 PoolRole::Tail => {
                     let request_id = job.request_id.clone();
                     let device_id = job.device_id.clone();
@@ -955,7 +963,7 @@ mod tests {
         received: Arc<Mutex<Vec<(String, StageInput)>>>,
         roles: Arc<Mutex<Vec<(String, PoolRole, String)>>>,
         cancelled: Arc<Mutex<Vec<String>>>,
-        fail_with: Option<String>,
+        fail_with: Option<GenerationError>,
     }
 
     impl StageEngine for FakeEngine {
@@ -965,7 +973,7 @@ mod tests {
             mut link: Box<dyn StageLink + Send>,
             _outbox: Outbox,
             cancel: CancellationToken,
-        ) -> BoxFuture<'static, Result<(), String>> {
+        ) -> BoxFuture<'static, Result<(), GenerationError>> {
             let received = self.received.clone();
             let cancelled = self.cancelled.clone();
             let fail_with = self.fail_with.clone();
@@ -994,10 +1002,11 @@ mod tests {
                     if cancel.is_cancelled() {
                         cancelled.lock().unwrap().push(job.request_id.clone());
                     }
-                    Ok(())
+                    Ok::<(), String>(())
                 })
                 .await
                 .unwrap()
+                .map_err(GenerationError::from)
             })
         }
     }
@@ -1298,6 +1307,29 @@ mod tests {
             failure.error.as_deref(),
             Some("No pool part is loaded on this node")
         );
+        // The node's own failure: no code, so the backend answers 502.
+        assert_eq!(failure.error_code, None);
+        h.until_closed("r1").await;
+    }
+
+    #[tokio::test]
+    async fn a_request_caused_stage_failure_carries_its_code() {
+        let mut h = harness(FakeEngine {
+            fail_with: Some(GenerationError::context_length_exceeded(
+                9000,
+                "The prompt is 9000 tokens, which does not fit this node's 8192-token context",
+            )),
+            ..Default::default()
+        });
+        h.deliver(chat("r1", Some(placement(PoolRole::Head)))).await;
+
+        let failure = h.next_result().await;
+        assert_eq!(
+            failure.error_code.as_deref(),
+            Some("context_length_exceeded")
+        );
+        assert!(failure.error.as_deref().unwrap().contains("9000"));
+        assert_eq!(failure.prompt_tokens, Some(9000));
         h.until_closed("r1").await;
     }
 

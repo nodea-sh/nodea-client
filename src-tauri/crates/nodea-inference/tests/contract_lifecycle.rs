@@ -2,7 +2,7 @@
 
 mod support;
 
-use nodea_inference::{GenerationOutcome, LoadOptions, Model};
+use nodea_inference::{ContextSize, GenerationOutcome, LoadOptions, Model};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::{assert_invariants, model, model_path, req, rt, run, run_with, FIXTURE_LOAD};
@@ -62,7 +62,7 @@ fn prompt_longer_than_context_fails_cleanly() {
         .block_on(Model::load(
             &path,
             LoadOptions {
-                n_ctx: 512,
+                n_ctx: ContextSize::Fixed(512),
                 ..FIXTURE_LOAD
             },
         ))
@@ -82,6 +82,12 @@ fn prompt_longer_than_context_fails_cleanly() {
         error.chars().filter(char::is_ascii_digit).count() > 3,
         "{error}"
     );
+    // The request's fault, so the backend answers 400, not 502.
+    assert_eq!(run.error_code(), Some("context_length_exceeded"));
+    // Its size, so the backend can retry on a node whose context holds it.
+    let prompt_tokens = run.usage().prompt_tokens;
+    assert!(prompt_tokens > 512, "{prompt_tokens}");
+    assert!(error.contains(&prompt_tokens.to_string()), "{error}");
 }
 
 #[test]

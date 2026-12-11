@@ -23,7 +23,7 @@
 
 use nodea_inference::proto::GeneratedText;
 use nodea_inference::{
-    request, test_models, wire, ChatTurn, GenerationOptions, LoadOptions, Model,
+    request, test_models, wire, ChatTurn, ContextSize, GenerationOptions, LoadOptions, Model,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -81,7 +81,7 @@ fn parse_args() -> Result<Args, String> {
         repeats: 3,
         warmup: 1,
         load: LoadOptions {
-            n_ctx: 8192,
+            n_ctx: ContextSize::Fixed(8192),
             ..LoadOptions::default()
         },
         label: String::new(),
@@ -98,7 +98,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--repeats" => args.repeats = number(value()?)?,
             "--warmup" => args.warmup = number(value()?)?,
-            "--n-ctx" => args.load.n_ctx = number(value()?)? as u32,
+            "--n-ctx" => args.load.n_ctx = ContextSize::Fixed(number(value()?)? as u32),
             "--gpu-layers" => args.load.n_gpu_layers = number(value()?)? as u32,
             "--label" => args.label = value()?,
             "--out" => args.out = Some(PathBuf::from(value()?)),
@@ -443,7 +443,7 @@ async fn run_request(model: &Model, request: &Value) -> (RequestRecord, Duration
         })
         .await;
     if let Err(error) = outcome {
-        record.error = Some(error);
+        record.error = Some(error.message);
     }
     (record, start.elapsed())
 }
@@ -541,7 +541,7 @@ async fn main() {
 async fn run(args: Args) -> Result<(), String> {
     let path = model_path(&args.model)?;
     let memory = MemorySampler::start();
-    let (n_ctx, n_gpu_layers) = (args.load.n_ctx, args.load.n_gpu_layers);
+    let (n_ctx, n_gpu_layers) = (args.load.n_ctx.floor(), args.load.n_gpu_layers);
 
     let load_start = Instant::now();
     let model = Model::load(&path, args.load).await?;

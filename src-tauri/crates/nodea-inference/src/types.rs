@@ -92,6 +92,69 @@ pub fn describe_prompt(prompt: &str, max_tokens: usize) -> String {
     )
 }
 
+/// The prompt does not fit the model's context window.
+pub const ERROR_CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+/// Something in the request the node cannot serve, e.g. a `logit_bias` id
+/// outside this model's vocabulary.
+pub const ERROR_INVALID_REQUEST: &str = "invalid_request";
+
+/// Why a generation failed.
+///
+/// `code` is set when the request itself was the cause, so the backend can
+/// answer with a 400 its client can act on instead of a 502 it would retry.
+/// It travels as `GeneratedText.error_code`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenerationError {
+    pub code: Option<&'static str>,
+    pub message: String,
+    /// The prompt's size in tokens, set with `context_length_exceeded` so the
+    /// backend can retry on a node whose context holds it.
+    pub prompt_tokens: Option<u32>,
+}
+
+impl GenerationError {
+    pub fn context_length_exceeded(prompt_tokens: usize, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(ERROR_CONTEXT_LENGTH_EXCEEDED),
+            message: message.into(),
+            prompt_tokens: Some(u32::try_from(prompt_tokens).unwrap_or(u32::MAX)),
+        }
+    }
+
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self {
+            code: Some(ERROR_INVALID_REQUEST),
+            message: message.into(),
+            prompt_tokens: None,
+        }
+    }
+}
+
+/// An error with no code: the node's own failure, not the request's.
+impl From<String> for GenerationError {
+    fn from(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+            prompt_tokens: None,
+        }
+    }
+}
+
+impl From<&str> for GenerationError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for GenerationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GenerationError {}
+
 /// How a generation ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GenerationOutcome {
@@ -135,11 +198,44 @@ pub struct TokenUpdate {
     pub logprobs: Option<String>,
 }
 
+/// The smallest context a node serves a model with (nodea #359, R10): what
+/// every node had before contexts were fitted, and the floor the backend's
+/// memory estimate reserves room for.
+pub const MIN_CONTEXT: u32 = 8192;
+
+/// The context a pool part runs with. Pools are not fitted (nodea #359 leaves
+/// them at the old fixed size); the backend plans pools with the same number.
+pub const POOL_CONTEXT: u32 = 8192;
+
+/// How large a context window to load a model with. Either way it is never
+/// larger than the context the model was trained for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContextSize {
+    /// Exactly this many tokens.
+    Fixed(u32),
+    /// As large as fits, up to the model's trained context: within the
+    /// device's free memory (llama.cpp's estimate, 1 GiB margin) and within
+    /// `budget_mb` for weights + KV cache + compute buffers, when given. Never
+    /// less than `min`, which also stands when the estimate fails.
+    Fit { min: u32, budget_mb: Option<u32> },
+}
+
+impl ContextSize {
+    /// The context when there is nothing to fit against: `Fixed` as is, `Fit`
+    /// at its floor. A pool part loads this way.
+    pub fn floor(self) -> u32 {
+        match self {
+            Self::Fixed(n) => n,
+            Self::Fit { min, .. } => min,
+        }
+    }
+}
+
 /// How to load a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoadOptions {
-    /// Context window, clamped to the model's trained context.
-    pub n_ctx: u32,
+    /// Context window, never more than the model's trained context.
+    pub n_ctx: ContextSize,
     /// Layers to offload to the GPU. `u32::MAX` is all of them; 0 forces CPU.
     pub n_gpu_layers: u32,
 }
@@ -147,7 +243,10 @@ pub struct LoadOptions {
 impl Default for LoadOptions {
     fn default() -> Self {
         Self {
-            n_ctx: 8192,
+            n_ctx: ContextSize::Fit {
+                min: MIN_CONTEXT,
+                budget_mb: None,
+            },
             n_gpu_layers: u32::MAX,
         }
     }

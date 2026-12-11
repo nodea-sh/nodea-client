@@ -111,6 +111,15 @@ jobs:
           NODEA_REQUIRE_TEST_MODELS: '1'
         run: cargo test -p nodea-inference
 
+      # The node's tests that load a real model (LoadModel, the context it
+      # reports, refusing a prompt longer than it) skip in the rust job, which
+      # fetches no models. They need only the smoke model, fetched above.
+      - name: cargo test -p nodea-node (real models)
+        working-directory: src-tauri
+        env:
+          NODEA_REQUIRE_TEST_MODELS: '1'
+        run: cargo test -p nodea-node --test node_tests --test model_manager_tests
+
       # The harness bench_compare.py drives: one short run proves it still
       # builds against the crate's API and writes the JSON the script reads.
       # Only `decode`: this is a debug build on the CPU, where the long-prompt
@@ -464,6 +473,11 @@ jobs:
   #   cd ../nodea && . backend/.venv/bin/activate && \
   #     SUPABASE_JWT_SECRET=super-secret-jwt-token-with-at-least-32-characters-long \
   #     MODEL_POOLING_ENABLED=true python -m pytest backend/tests/integration/test_pool_e2e_real_node.py -v
+  #
+  # It also runs Claude Code against one real node (nodea #359,
+  # test_claude_code_real_node.py): the node's context is listed, the `claude`
+  # CLI is answered through /anthropic, and a longer prompt is a 400. That
+  # needs the tools model (--only smoke,tools) and the claude CLI on PATH.
   pipeline:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'pipeline')
     runs-on: ubuntu-22.04
@@ -499,14 +513,14 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: nodea-client/.cache/test-models
-          key: test-models-smoke-${{ hashFiles('nodea-client/src-tauri/crates/nodea-inference/tests/models.toml') }}
+          key: test-models-smoke-tools-${{ hashFiles('nodea-client/src-tauri/crates/nodea-inference/tests/models.toml') }}
 
       - name: Provide compile-time env
         run: cp nodea-client/.env.test nodea-client/.env.local
 
-      - name: Fetch the smoke model
+      - name: Fetch the smoke and tools models
         working-directory: nodea-client/src-tauri
-        run: cargo run -p nodea-inference --bin fetch-test-models -- --only smoke
+        run: cargo run -p nodea-inference --bin fetch-test-models -- --only smoke,tools
 
       - uses: actions/setup-python@v5
         with:
@@ -524,3 +538,25 @@ jobs:
           SUPABASE_JWT_SECRET: super-secret-jwt-token-with-at-least-32-characters-long
           MODEL_POOLING_ENABLED: 'true'
         run: python -m pytest backend/tests/integration/test_pool_e2e_real_node.py -v
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install the claude CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      # Only nodea branches that have the test (#359 onwards); older ones skip
+      # the step rather than fail on a missing file.
+      - name: Claude Code against one real node
+        working-directory: nodea
+        env:
+          NODEA_CLIENT_DIR: ${{ github.workspace }}/nodea-client
+          SUPABASE_JWT_SECRET: super-secret-jwt-token-with-at-least-32-characters-long
+        run: |
+          test_file=backend/tests/integration/test_claude_code_real_node.py
+          if [ ! -f "$test_file" ]; then
+            echo "::notice::$test_file is not on this nodea branch; skipped"
+            exit 0
+          fi
+          python -m pytest "$test_file" -v -s
