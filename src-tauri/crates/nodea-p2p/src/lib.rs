@@ -11,6 +11,7 @@ pub mod links;
 pub mod mdns;
 pub mod netinfo;
 pub mod pki;
+pub mod portmap;
 pub mod prober;
 pub mod proof;
 pub mod receipt;
