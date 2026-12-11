@@ -269,9 +269,11 @@ message StreamEventsResponse {
     // Base B3 (appendix A, revision 3.2).
     PeerRevocations peer_revocations = 11;
     DeviceCert device_cert = 18;
-    // P2P project 2 (§9). 16-17, 19-20 follow in later milestones.
+    // P2P project 2 (§9). 17 (GatewayKeys) stays reserved: no gateway this
+    // round. 19-20 follow with P2.7.
     RouteLease route_lease = 14;
     LeaseWithdraw lease_withdraw = 15;
+    OrgPolicy org_policy = 16;
     // P2P project 2 §4.5.
     LocalChatEvent local_chat_event = 21;
     // Test only (Revision 3.1): sent only with P2P_TEST_PURPOSES=1, to a node
@@ -734,6 +736,21 @@ message LeaseWithdraw {
   string lease_id = 1;
   string reason = 2;                   // no_unit | policy | off
   string model_ref = 3;
+}
+
+// backend -> node (= 16): the organization's private-mode policy (§5.2),
+// sent on connect and whenever an admin changes it, to sessions with
+// infer_direct_v1 while PRIVATE_DATA_PLANE_ENABLED is on. Enforced by nodea
+// and by the node: in private mode the node never sends a request through
+// nodea (no LocalChatRequest); with no private path it answers
+// 503 private_route_unavailable.
+message OrgPolicy {
+  bool private_data_plane = 1;         // "Direct only" (private mode)
+  bool public_api_disabled = 2;        // serve no public API traffic at all
+  uint32 max_lease_s = 3;              // 60..600; 0 means the default (60)
+  bool allow_blind_relay = 4;          // P2.7
+  bool require_hardware_keys = 5;      // only hardware-backed device keys
+  reserved 6;                          // org_lock, project 3
 }
 
 enum Path {
