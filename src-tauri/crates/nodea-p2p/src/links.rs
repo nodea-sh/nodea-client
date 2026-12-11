@@ -911,6 +911,26 @@ impl PeerLinks {
             .unwrap_or(LinkState::Unknown)
     }
 
+    /// Close the connection to `peer` and forget its state, so the link is
+    /// established again from scratch: a holder (`keep_warm`) dials a new
+    /// one, and the dial's outcome is the link's next state. For a stream
+    /// that timed out on a link that still looked up (project 2 §4.7):
+    /// until the idle timeout the old connection would keep reporting up.
+    pub fn redial(&self, peer: &str) {
+        let conn = {
+            let mut st = self.inner.state.lock().unwrap();
+            let Some(id) = st.by_device.remove(peer) else {
+                return;
+            };
+            let conn = st.conns.remove(&id);
+            self.inner.emit(&mut st, peer, LinkState::Unknown);
+            conn
+        };
+        if let Some(c) = conn {
+            c.conn.close(codes::varint(codes::NONE), b"redial");
+        }
+    }
+
     /// Some peer is unreachable because the OS refused local-network access
     /// (macOS Local Network privacy), so the user can be told how to allow it.
     pub fn os_denied(&self) -> bool {

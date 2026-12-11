@@ -291,6 +291,13 @@ async fn write_loop(mut w: Writer) {
     let mut stream = match opened {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
+            if e == LinkError::TimedOut {
+                // No answer on a link that looks up: it may be dead, and
+                // until QUIC's idle timeout it would be reported up again
+                // and the pool sent back to it (project 2 §4.7). Dial it
+                // afresh; the dial's outcome is its state.
+                w.links.redial(&w.peer);
+            }
             // A refusal means the peer lacks its half of the hop: say so, so
             // the backend re-sends the hop to both of us (§4.7).
             if let LinkError::Refused { code, .. } = &e {
@@ -311,6 +318,8 @@ async fn write_loop(mut w: Writer) {
             return;
         }
         Err(_) => {
+            // The same, when the pool's write timeout ran out first.
+            w.links.redial(&w.peer);
             w.failure.set(
                 Some(POOL_LINK_FAILED),
                 format!("timed out opening the stage stream to {}", w.peer),

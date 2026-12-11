@@ -726,3 +726,103 @@ async fn a_refused_stage_stream_reports_the_hop_down_with_why() {
     assert_eq!(failure.error_code.as_deref(), Some(POOL_LINK_FAILED));
     drop(tail);
 }
+
+/// A UDP hop between one client and `to` that a test can cut silently, as a
+/// pulled cable or a dropped Wi-Fi does: no packet either way, no error.
+async fn cuttable_path(to: std::net::SocketAddr) -> (u16, Arc<AtomicBool>) {
+    let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let port = socket.local_addr().unwrap().port();
+    let cut = Arc::new(AtomicBool::new(false));
+    let is_cut = cut.clone();
+    tokio::spawn(async move {
+        let mut client = None;
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            if is_cut.load(Ordering::SeqCst) {
+                continue;
+            }
+            let dest = if from == to {
+                match client {
+                    Some(c) => c,
+                    None => continue,
+                }
+            } else {
+                client = Some(from);
+                to
+            };
+            let _ = socket.send_to(&buf[..n], dest).await;
+        }
+    });
+    (port, cut)
+}
+
+#[tokio::test]
+async fn a_stage_stream_timing_out_on_a_cut_link_drops_the_link_at_once() {
+    // P2P project 2 §4.7: QUIC would call the link up until its idle timeout
+    // (30 s), and the hop would be reported up again over a dead path.
+    let mut head = node("dev-head").await;
+    let tail_key = Arc::new(DeviceKey::ephemeral());
+    let mut cfg = nodea_p2p::Config::new("dev-tail");
+    cfg.bind = "127.0.0.1:0".parse().unwrap();
+    let tail_links = nodea_p2p::PeerLinks::start(cfg, tail_key.clone()).unwrap();
+    tail_links.on_stream(
+        nodea_node::pool_links::POOL_STAGE,
+        nodea_p2p::PurposeLimits {
+            max_frame: nodea_node::direct::MAX_FRAME,
+        },
+        Sink,
+    );
+    let _allowed = tail_links.allow_peer(nodea_p2p::AllowEntry {
+        peer_spki_sha256: head.key.spki_sha256(),
+        peer_device_id: head.id.into(),
+        purpose: nodea_node::pool_links::POOL_STAGE.into(),
+        context_match: nodea_node::pool_links::context_match(POOL, 1),
+        holder: "test".into(),
+    });
+    let (port, cut) = cuttable_path(tail_links.local_addr().unwrap()).await;
+    let links = PoolLinks {
+        pool_id: POOL.into(),
+        write_timeout_ms: 5000,
+        hops: vec![PoolHop {
+            to_position: 1,
+            peer_device_id: "dev-tail".into(),
+            candidates: vec![Candidate {
+                ip: "127.0.0.1".into(),
+                port: port as u32,
+                prefix_len: 8,
+                kind: 0,
+            }],
+            peer_spki_sha256: tail_key.spki_sha256().to_vec(),
+            kind: pool_hop::Kind::Forward as i32,
+            direction: pool_hop::Direction::Outgoing as i32,
+        }],
+    };
+    head.rt.handle(P2pMessage::PoolLinks(links)).await;
+    let up = next(&mut head.rx, |m| match m {
+        Msg::PoolLinkStatus(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(up.state, LinkState::Up as i32);
+
+    cut.store(true, Ordering::SeqCst);
+    let script = Script::default();
+    router(&head, &script)
+        .route(classify(chat("r1", PoolRole::Head, StageTransport::Direct)))
+        .await;
+    let failure = stage_error(&mut head.rx).await;
+    assert_eq!(
+        failure.error_code.as_deref(),
+        Some(POOL_LINK_FAILED),
+        "{failure:?}"
+    );
+    let links = head.rt.links().await.unwrap();
+    assert!(
+        eventually(|| !matches!(
+            links.link_state("dev-tail"),
+            nodea_p2p::links::LinkState::Up { .. }
+        ))
+        .await,
+        "the dead link still reads up"
+    );
+}

@@ -304,6 +304,39 @@ async fn keep_warm_reuses_one_connection() {
 }
 
 #[tokio::test]
+async fn a_redial_drops_the_links_state_and_a_holder_dials_a_new_connection() {
+    // Project 2 §4.7: a stage stream timed out on a link that still looked
+    // up; its state is forgotten at once and established again from scratch.
+    let (a, b) = pair();
+    let _allow = b.allow_peer(entry(&a, b"ctx"));
+    let _warm = a.keep_warm(B, "pool:test");
+    assert!(eventually(|| matches!(a.link_state(B), LinkState::Up { .. })).await);
+    let first = a.connection_id(B).unwrap();
+    let mut events = a.subscribe();
+
+    a.redial(B);
+    assert_eq!(a.link_state(B), LinkState::Unknown);
+    assert!(eventually(|| a.connection_id(B).is_some_and(|id| id != first)).await);
+    assert!(matches!(a.link_state(B), LinkState::Up { .. }));
+    let mut seen = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        seen.push(e.state);
+    }
+    assert!(
+        seen.iter().any(|s| matches!(s, LinkState::Up { .. })),
+        "{seen:?}"
+    );
+    a.open_stream(B, ECHO, b"ctx".to_vec()).await.unwrap();
+}
+
+#[tokio::test]
+async fn redialing_a_peer_without_a_connection_does_nothing() {
+    let (a, _b) = pair();
+    a.redial(B);
+    assert_eq!(a.link_state(B), LinkState::Unknown);
+}
+
+#[tokio::test]
 async fn an_unheld_idle_connection_is_closed_and_a_warm_one_is_not() {
     let mut ca = config(A);
     ca.idle_timeout = Duration::from_secs(2);
