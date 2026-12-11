@@ -17,6 +17,7 @@ use crate::pki::{PeerCert, Trust};
 use crate::proof;
 use crate::seal::{hour_now, DiscoveryKey};
 use crate::tls;
+use crate::traversal::{self, TraversalSocket};
 use nodea_proto::{StreamAccept, StreamHeader};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -52,6 +53,9 @@ pub struct Config {
     pub dial_timeout: Duration,
     /// Delay between parallel dial attempts (§5.4).
     pub dial_stagger: Duration,
+    /// Project 2 §7: how long a dial tries direct paths before it also tries
+    /// the peer's blind relay session, if it has one.
+    pub relay_after: Duration,
 }
 
 impl Config {
@@ -70,6 +74,7 @@ impl Config {
             keep_alive: Duration::from_secs(10),
             dial_timeout: Duration::from_secs(10),
             dial_stagger: Duration::from_millis(250),
+            relay_after: Duration::from_millis(1500),
         }
     }
 }
@@ -435,6 +440,10 @@ pub struct SeenCertificate {
 /// At most this many unreported certificates are kept (the backend takes
 /// 256 per report).
 const SEEN_MAX: usize = 256;
+/// Project 2 §7: how long after the peer's punch a dial to a punched
+/// address starts, and how long a punch is remembered for dials.
+const PUNCH_SETTLE: Duration = Duration::from_millis(50);
+const PUNCH_MEMORY: Duration = Duration::from_secs(10);
 /// How many reported certificate hashes are remembered to report each once.
 const REPORTED_MAX: usize = 4096;
 
@@ -459,12 +468,23 @@ struct State {
     offline: bool,
     seen: Vec<SeenCertificate>,
     reported: HashSet<[u8; 32]>,
+    /// Project 2 §7: per peer, the addresses punched and when (dials to
+    /// them wait for it), and its blind relay session.
+    punches: HashMap<DeviceId, (Vec<SocketAddr>, Instant)>,
+    relays: HashMap<DeviceId, PeerRelay>,
+}
+
+/// A peer's blind relay session: its synthetic address once registered.
+struct PeerRelay {
+    session_id: traversal::SessionId,
+    synthetic: Option<SocketAddr>,
 }
 
 struct Inner {
     cfg: Config,
     key: Arc<DeviceKey>,
     endpoint: quinn::Endpoint,
+    socket: TraversalSocket,
     transport: Arc<quinn::TransportConfig>,
     state: Mutex<State>,
     events: broadcast::Sender<LinkEvent>,
@@ -483,12 +503,23 @@ impl PeerLinks {
     pub fn start(cfg: Config, key: Arc<DeviceKey>) -> std::io::Result<Self> {
         let transport = Arc::new(transport_config(&cfg));
         let server = quic_server_config(&key, &transport, None)?;
-        let endpoint = quinn::Endpoint::server(server, cfg.bind)?;
+        // Project 2 §7: STUN, hole punches and the blind relay share the
+        // QUIC port, so the NAT mapping a peer dials is the link's own.
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        let socket =
+            TraversalSocket::new(runtime.wrap_udp_socket(std::net::UdpSocket::bind(cfg.bind)?)?);
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            Arc::new(socket.clone()),
+            runtime,
+        )?;
         let (events, _) = broadcast::channel(256);
         let inner = Arc::new(Inner {
             cfg,
             key,
             endpoint,
+            socket,
             transport,
             state: Mutex::new(State::default()),
             events,
@@ -512,6 +543,101 @@ impl PeerLinks {
     /// The bound UDP address; its port goes into `PeerAdvert`.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.inner.endpoint.local_addr()
+    }
+
+    /// Project 2 §7: the link socket's address as the reflector sees it,
+    /// its reflexive candidate.
+    pub async fn reflexive_address(&self, reflector: SocketAddr) -> std::io::Result<SocketAddr> {
+        self.inner.socket.reflexive_address(reflector).await
+    }
+
+    /// Project 2 §7 (`PunchRequest`): at `at`, send hole punches to `addrs`,
+    /// `peer`'s punch candidates, to open this side's NAT towards them;
+    /// again 100 and 250 ms later. Dials to those addresses wait for it.
+    pub fn punch(&self, peer: &str, addrs: Vec<SocketAddr>, at: Instant) {
+        if addrs.is_empty() {
+            return;
+        }
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .punches
+            .insert(peer.to_string(), (addrs.clone(), at));
+        let socket = self.inner.socket.clone();
+        tokio::spawn(async move {
+            for offset in [0u64, 100, 250] {
+                tokio::time::sleep_until((at + Duration::from_millis(offset)).into()).await;
+                for addr in &addrs {
+                    let _ = socket.punch(*addr).await;
+                }
+            }
+        });
+    }
+
+    /// Project 2 §7 (`RelaySession`): join `peer`'s blind relay session over
+    /// UDP, or over TCP if UDP gets no answer. Dials to `peer` then also try
+    /// the relay after `relay_after`; a connection the peer makes through it
+    /// is accepted like any other. Replaces the peer's previous session.
+    pub async fn join_relay(
+        &self,
+        peer: &str,
+        session_id: traversal::SessionId,
+        token: &[u8],
+        udp: Option<SocketAddr>,
+        tcp: Option<SocketAddr>,
+    ) -> std::io::Result<SocketAddr> {
+        let previous = self.inner.state.lock().unwrap().relays.insert(
+            peer.to_string(),
+            PeerRelay {
+                session_id,
+                synthetic: None,
+            },
+        );
+        if let Some(old) = previous.filter(|p| p.session_id != session_id) {
+            self.inner.socket.remove_relay(&old.session_id);
+        }
+        let mut joined = Err(std::io::Error::other("no relay endpoint"));
+        if let Some(relay) = udp {
+            joined = self.inner.socket.relay_udp(session_id, token, relay).await;
+        }
+        if joined.is_err() {
+            if let Some(relay) = tcp {
+                joined = self.inner.socket.relay_tcp(session_id, token, relay).await;
+            }
+        }
+        let mut st = self.inner.state.lock().unwrap();
+        match (&joined, st.relays.get_mut(peer)) {
+            (Ok(synthetic), Some(r)) if r.session_id == session_id => {
+                r.synthetic = Some(*synthetic);
+            }
+            (Err(_), Some(r)) if r.session_id == session_id => {
+                st.relays.remove(peer);
+            }
+            _ => {}
+        }
+        joined
+    }
+
+    /// Leave `peer`'s blind relay session (the org no longer allows it).
+    pub fn leave_relay(&self, peer: &str) {
+        let removed = self.inner.state.lock().unwrap().relays.remove(peer);
+        if let Some(r) = removed {
+            self.inner.socket.remove_relay(&r.session_id);
+        }
+    }
+
+    /// Peers with a registered blind relay session.
+    pub fn relayed_peers(&self) -> Vec<DeviceId> {
+        let st = self.inner.state.lock().unwrap();
+        let mut peers: Vec<_> = st
+            .relays
+            .iter()
+            .filter(|(_, r)| r.synthetic.is_some())
+            .map(|(p, _)| p.clone())
+            .collect();
+        peers.sort();
+        peers
     }
 
     /// Open a stream to `peer` for `purpose`, dialing or reusing a
@@ -1277,13 +1403,63 @@ impl Inner {
         let mut client = quinn::ClientConfig::new(Arc::new(client));
         client.transport_config(self.transport.clone());
 
+        let started = Instant::now();
+        let (punched, relayed) = {
+            let st = self.state.lock().unwrap();
+            let recent = |(_, at): &&(Vec<SocketAddr>, Instant)| *at + PUNCH_MEMORY > started;
+            (
+                st.punches.get(peer).filter(recent).cloned(),
+                st.relays.contains_key(peer),
+            )
+        };
         let mut attempts = tokio::task::JoinSet::new();
         for (i, addr) in ordered.iter().copied().enumerate() {
             let endpoint = self.endpoint.clone();
             let client = client.clone();
-            let delay = self.cfg.dial_stagger * i as u32;
+            let mut delay = self.cfg.dial_stagger * i as u32;
+            // A punched address answers only once the peer's punch has
+            // opened its NAT: a first packet sooner would be dropped, and
+            // QUIC resends it only a second later.
+            if let Some((_, at)) = punched.as_ref().filter(|(a, _)| a.contains(&addr)) {
+                delay = delay.max((*at + PUNCH_SETTLE).saturating_duration_since(started));
+            }
             attempts.spawn(async move {
                 tokio::time::sleep(delay).await;
+                let connecting = endpoint
+                    .connect_with(client, addr, tls::SERVER_NAME)
+                    .map_err(|e| (addr, e.to_string()))?;
+                connecting.await.map_err(|e| (addr, e.to_string()))
+            });
+        }
+        // Project 2 §7: the blind relay, once direct paths had their chance
+        // and the session is registered.
+        if relayed {
+            let inner = Arc::downgrade(self);
+            let endpoint = self.endpoint.clone();
+            let client = client.clone();
+            let peer = peer.to_string();
+            let after = self.cfg.relay_after;
+            attempts.spawn(async move {
+                tokio::time::sleep(after).await;
+                let addr = loop {
+                    let Some(inner) = inner.upgrade() else {
+                        return Err((SocketAddr::from(([0, 0, 0, 0], 0)), "shut down".into()));
+                    };
+                    let relay = inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .relays
+                        .get(&peer)
+                        .map(|r| r.synthetic);
+                    match relay {
+                        Some(Some(addr)) => break addr,
+                        Some(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+                        None => {
+                            return Err((SocketAddr::from(([0, 0, 0, 0], 0)), "no relay".into()))
+                        }
+                    }
+                };
                 let connecting = endpoint
                     .connect_with(client, addr, tls::SERVER_NAME)
                     .map_err(|e| (addr, e.to_string()))?;

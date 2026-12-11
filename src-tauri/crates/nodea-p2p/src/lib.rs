@@ -17,6 +17,7 @@ pub mod receipt;
 pub mod seal;
 pub mod secret;
 pub mod tls;
+pub mod traversal;
 
 /// B3 test support: a CA and a grant signer. Not in release builds.
 #[cfg(any(test, feature = "testing"))]
