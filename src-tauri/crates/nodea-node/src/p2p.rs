@@ -91,6 +91,14 @@ pub struct P2pOptions {
     /// How often signed receipts are reported (P2P project 2 §8).
     pub receipt_every: Duration,
     pub prober: ProberConfig,
+    /// P2P project 2 §7: reflexive candidates, hole punches and blind relay
+    /// sessions (`--traversal off` turns them off and drops the capability).
+    pub traversal: bool,
+    /// P2P project 2 §7 (N26): with traversal, ask the router for a NAT-PMP
+    /// mapping of the link's port (`--port-mapping off` does not).
+    pub port_mapping: bool,
+    /// Test only: the NAT-PMP server instead of the default gateway's.
+    pub natpmp_server: Option<SocketAddr>,
 }
 
 impl Default for P2pOptions {
@@ -106,6 +114,9 @@ impl Default for P2pOptions {
             report_min_gap: Duration::from_secs(5),
             receipt_every: Duration::from_secs(10),
             prober: ProberConfig::default(),
+            traversal: true,
+            port_mapping: true,
+            natpmp_server: None,
         }
     }
 }
@@ -150,6 +161,14 @@ struct Inner {
     policy: Mutex<crate::proto::OrgPolicy>,
     /// When local requests were refused for want of a private path (§10.5).
     private_refusals: Mutex<std::collections::VecDeque<Instant>>,
+    /// P2P project 2 §7: the link's address as nodea's reflector last saw
+    /// it, advertised as a reflexive candidate. A new reflector bumps the
+    /// generation, which stops the old refresh loop.
+    reflexive: Mutex<Option<SocketAddr>>,
+    /// P2P project 2 §7 (N26): the public address the router forwards to the
+    /// link's port, from NAT-PMP; also advertised as a reflexive candidate.
+    mapped: Mutex<Option<SocketAddr>>,
+    reflector_generation: std::sync::atomic::AtomicU64,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -191,6 +210,9 @@ impl P2pRuntime {
                 relayed: Mutex::new(HashMap::new()),
                 policy: Mutex::new(crate::proto::OrgPolicy::default()),
                 private_refusals: Mutex::new(std::collections::VecDeque::new()),
+                reflexive: Mutex::new(None),
+                mapped: Mutex::new(None),
+                reflector_generation: std::sync::atomic::AtomicU64::new(0),
             }),
         }
     }
@@ -364,9 +386,16 @@ impl P2pRuntime {
                     }
                 );
                 *self.inner.policy.lock().unwrap() = policy;
+                if !self.relay_allowed() {
+                    if let Some(links) = self.links().await {
+                        for peer in links.relayed_peers() {
+                            links.leave_relay(&peer);
+                        }
+                    }
+                }
             }
-            // P2.7: handled once traversal is built (M4).
-            P2pMessage::PunchRequest(_) | P2pMessage::RelaySession(_) => {}
+            P2pMessage::PunchRequest(punch) => self.on_punch_request(punch).await,
+            P2pMessage::RelaySession(session) => self.on_relay_session(session).await,
             P2pMessage::LocalChatEvent(event) => {
                 let tx = self
                     .inner
@@ -443,7 +472,140 @@ impl P2pRuntime {
         let links = r.links.clone();
         drop(running);
         self.send_advert(&links).await;
+        self.watch_reflector(&links, msg.reflector);
         self.request_cert().await;
+    }
+
+    /// Learn the link's reflexive address from the reflector nodea named
+    /// (project 2 §7), now and every `REFLEXIVE_EVERY` as NAT mappings
+    /// change, and advertise it when it does. With port mapping, also ask
+    /// the router to forward a port to the link's (N26), renewed as often.
+    fn watch_reflector(&self, links: &PeerLinks, reflector: String) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let generation = self.inner.reflector_generation.fetch_add(1, SeqCst) + 1;
+        if reflector.is_empty() || !self.inner.opts.traversal {
+            *self.inner.reflexive.lock().unwrap() = None;
+            *self.inner.mapped.lock().unwrap() = None;
+            return;
+        }
+        let (this, links) = (self.clone(), links.clone());
+        tokio::spawn(async move {
+            while this.inner.reflector_generation.load(SeqCst) == generation {
+                let found = match resolve(&reflector).await {
+                    Some(at) => links.reflexive_address(at).await.ok(),
+                    None => None,
+                };
+                let changed = found.is_some() && {
+                    let mut known = this.inner.reflexive.lock().unwrap();
+                    std::mem::replace(&mut *known, found) != found
+                };
+                // Advertised at once: a router without NAT-PMP takes a while
+                // to not answer, and a lease in between would get no punch.
+                if changed {
+                    println!("[p2p] reflexive candidate updated");
+                    this.send_advert(&links).await;
+                }
+                let mapped = this.port_mapping(&links).await;
+                let remapped =
+                    std::mem::replace(&mut *this.inner.mapped.lock().unwrap(), mapped) != mapped;
+                if remapped {
+                    match mapped {
+                        Some(_) => println!("[p2p] port mapping updated"),
+                        None => println!("[p2p] port mapping gone"),
+                    }
+                    this.send_advert(&links).await;
+                }
+                tokio::time::sleep(REFLEXIVE_EVERY).await;
+            }
+        });
+    }
+
+    /// A NAT-PMP mapping of the link's port, if port mapping is on and the
+    /// router grants one; it outlives several `REFLEXIVE_EVERY` renewals.
+    async fn port_mapping(&self, links: &PeerLinks) -> Option<SocketAddr> {
+        if !self.inner.opts.port_mapping {
+            return None;
+        }
+        let server = self
+            .inner
+            .opts
+            .natpmp_server
+            .or_else(nodea_p2p::portmap::default_server)?;
+        let port = links.local_addr().ok()?.port();
+        nodea_p2p::portmap::map_udp(server, port, PORT_MAPPING_LIFETIME)
+            .await
+            .map(|m| SocketAddr::V4(m.public))
+    }
+
+    /// Whether the org lets this device use a blind relay (§7, §5.2):
+    /// always in standard mode, in private mode with `allow_blind_relay`.
+    fn relay_allowed(&self) -> bool {
+        let policy = self.inner.policy.lock().unwrap();
+        !policy.private_data_plane || policy.allow_blind_relay
+    }
+
+    /// `PunchRequest` (§7): punch towards the peer's reflexive address at
+    /// the moment nodea named, on nodea's clock.
+    async fn on_punch_request(&self, msg: crate::proto::PunchRequest) {
+        if !self.inner.opts.traversal {
+            return;
+        }
+        // The router forwards a port to ours (N26): the peer gets in through
+        // it. A punch would leave from another port on a symmetric NAT, and
+        // the flow it opens clashes with the peer's coming in.
+        if self.inner.mapped.lock().unwrap().is_some() {
+            println!(
+                "[p2p] not punching towards {}: the router maps our port",
+                msg.peer_device_id
+            );
+            return;
+        }
+        let Some(links) = self.links().await else {
+            return;
+        };
+        let now_ms = links
+            .trust()
+            .map(|t| t.now_ms())
+            .unwrap_or_else(|| Clock::System.now_ms());
+        let wait =
+            Duration::from_millis(msg.start_at_ms.saturating_sub(now_ms).clamp(0, 5_000) as u64);
+        let targets = addrs(&msg.candidates);
+        println!(
+            "[p2p] punching towards {} ({} address(es))",
+            msg.peer_device_id,
+            targets.len()
+        );
+        links.punch(&msg.peer_device_id, targets, Instant::now() + wait);
+    }
+
+    /// `RelaySession` (§7): join the pair's blind relay session, so a dial
+    /// whose punch fails goes through it. Refused in private mode unless the
+    /// org allows the blind relay. Never logs the token or session id.
+    async fn on_relay_session(&self, msg: crate::proto::RelaySession) {
+        if !self.inner.opts.traversal || !self.relay_allowed() {
+            return;
+        }
+        let Some(links) = self.links().await else {
+            return;
+        };
+        let Ok(session_id) = <[u8; 16]>::try_from(msg.session_id.as_slice()) else {
+            return;
+        };
+        // Nodea sends this just before the lease: a dial for the lease must
+        // know the relay is coming while its endpoints resolve.
+        links.expect_relay(&msg.peer_device_id, session_id);
+        tokio::spawn(async move {
+            let udp = resolve(&msg.udp_endpoint).await;
+            let tcp = resolve(&msg.tcp_endpoint).await;
+            let peer = msg.peer_device_id;
+            match links
+                .join_relay(&peer, session_id, &msg.token, udp, tcp)
+                .await
+            {
+                Ok(_) => println!("[p2p] blind relay session with {peer} ready"),
+                Err(e) => eprintln!("[p2p] blind relay session with {peer} failed: {e}"),
+            }
+        });
     }
 
     /// Ask the backend for a certificate for our key (B3).
@@ -1010,6 +1172,20 @@ impl P2pRuntime {
                 prefix_len: prefix_len as u32,
                 kind: 0,
             })
+            .chain(
+                [
+                    *self.inner.reflexive.lock().unwrap(),
+                    *self.inner.mapped.lock().unwrap(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|r| CandidateMsg {
+                    ip: r.ip().to_string(),
+                    port: r.port() as u32,
+                    prefix_len: 0,
+                    kind: crate::proto::candidate::Kind::Reflexive as i32,
+                }),
+            )
             .collect();
         let advert = PeerAdvert {
             candidates,
@@ -1201,6 +1377,24 @@ impl StreamHandler for TestEcho {
     fn serve<'a>(&'a self, stream: &'a mut PeerStream) -> BoxFuture<'a> {
         Echo.serve(stream)
     }
+}
+
+/// How often the reflexive address is checked: NAT mappings for UDP often
+/// last 30 s (§7).
+const REFLEXIVE_EVERY: Duration = Duration::from_secs(25);
+/// How long a NAT-PMP mapping is asked for: renewed every `REFLEXIVE_EVERY`,
+/// so it survives a few missed renewals and lapses soon after the node stops.
+const PORT_MAPPING_LIFETIME: Duration = Duration::from_secs(120);
+
+/// The first IPv4 address of `host:port`, if it resolves.
+async fn resolve(endpoint: &str) -> Option<SocketAddr> {
+    if endpoint.is_empty() {
+        return None;
+    }
+    tokio::net::lookup_host(endpoint)
+        .await
+        .ok()?
+        .find(|a| a.is_ipv4())
 }
 
 fn addrs(candidates: &[CandidateMsg]) -> Vec<SocketAddr> {

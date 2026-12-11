@@ -225,3 +225,244 @@ pub fn unix_now() -> i64 {
         .unwrap()
         .as_secs() as i64
 }
+
+// --------------------------------------------------------------------------
+// A blind relay (P2P project 2 §7) for tests here and in nodea-node.
+// --------------------------------------------------------------------------
+
+use crate::traversal::{SessionId, DATA, REGISTER, REGISTERED, RELAY_MARK};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc;
+
+/// How [`TestRelay`] treats what it forwards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RelayMode {
+    Forward,
+    /// Flips a byte of every packet it forwards (T15).
+    Tamper,
+}
+
+enum To {
+    Udp(SocketAddr),
+    Tcp(mpsc::UnboundedSender<Vec<u8>>),
+}
+
+/// A session's registered addresses, by transport and address.
+type Registered = Vec<(String, To)>;
+
+/// A blind relay with the backend's frames (services/traversal.py); its
+/// "token" is the session id, and it records every payload it forwards.
+#[derive(Clone)]
+pub struct TestRelay {
+    mode: RelayMode,
+    sessions: Arc<Mutex<HashMap<SessionId, Registered>>>,
+    /// Every payload it forwarded, end to end.
+    pub seen: Arc<Mutex<Vec<u8>>>,
+    /// Every token it was sent in a REGISTER.
+    pub registers: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl TestRelay {
+    pub fn new(mode: RelayMode) -> Self {
+        Self {
+            mode,
+            sessions: Arc::default(),
+            seen: Arc::default(),
+            registers: Arc::default(),
+        }
+    }
+
+    /// Handle a frame from `key`; returns the reply, if any.
+    fn handle(
+        &self,
+        frame: &[u8],
+        key: String,
+        to: To,
+        udp: Option<&UdpSocket>,
+    ) -> Option<Vec<u8>> {
+        if frame.len() < 18 || frame[0] != RELAY_MARK {
+            return None;
+        }
+        let session: SessionId = frame[2..18].try_into().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        match frame[1] {
+            REGISTER => {
+                self.registers.lock().unwrap().push(frame[2..].to_vec());
+                let peers = sessions.entry(session).or_default();
+                peers.retain(|(k, _)| *k != key);
+                peers.push((key, to));
+                let mut reply = vec![RELAY_MARK, REGISTERED];
+                reply.extend_from_slice(&session);
+                Some(reply)
+            }
+            DATA => {
+                let mut out = frame.to_vec();
+                self.seen.lock().unwrap().extend_from_slice(&out[18..]);
+                if self.mode == RelayMode::Tamper && out.len() > 40 {
+                    let at = out.len() - 20;
+                    out[at] ^= 0xFF;
+                }
+                for (k, dest) in sessions.get(&session).into_iter().flatten() {
+                    if *k == key {
+                        continue;
+                    }
+                    match dest {
+                        To::Udp(addr) => {
+                            let _ = udp.map(|s| s.try_send_to(&out, *addr));
+                        }
+                        To::Tcp(tx) => {
+                            let _ = tx.send(out.clone());
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Serve on a new UDP port.
+    pub async fn udp(&self) -> SocketAddr {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                if let Some(reply) = me.handle(
+                    &buf[..n],
+                    format!("udp {from}"),
+                    To::Udp(from),
+                    Some(&socket),
+                ) {
+                    let _ = socket.send_to(&reply, from).await;
+                }
+            }
+        });
+        addr
+    }
+
+    /// Serve on a new TCP port, frames length-prefixed.
+    pub async fn tcp(&self) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let me = self.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, from)) = listener.accept().await {
+                let me = me.clone();
+                tokio::spawn(async move {
+                    let (mut r, mut w) = stream.into_split();
+                    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                    tokio::spawn(async move {
+                        while let Some(f) = rx.recv().await {
+                            let mut out = (f.len() as u16).to_be_bytes().to_vec();
+                            out.extend_from_slice(&f);
+                            if w.write_all(&out).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    loop {
+                        let mut len = [0u8; 2];
+                        if r.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut frame = vec![0u8; u16::from_be_bytes(len) as usize];
+                        if r.read_exact(&mut frame).await.is_err() {
+                            return;
+                        }
+                        if let Some(reply) =
+                            me.handle(&frame, format!("tcp {from}"), To::Tcp(tx.clone()), None)
+                        {
+                            let _ = tx.send(reply);
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+}
+
+/// A STUN reflector (RFC 8489 Binding only, IPv4) on a new UDP port: it
+/// answers each Binding Request with the address it came from.
+pub async fn test_reflector() -> SocketAddr {
+    let reflector = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = reflector.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = reflector.recv_from(&mut buf).await {
+            let SocketAddr::V4(v4) = from else { continue };
+            if n < 20 {
+                continue;
+            }
+            let mut out = vec![0x01, 0x01, 0x00, 0x0C, 0x21, 0x12, 0xA4, 0x42];
+            out.extend_from_slice(&buf[8..20]);
+            out.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+            out.extend_from_slice(&(v4.port() ^ 0x2112).to_be_bytes());
+            let cookie = [0x21, 0x12, 0xA4, 0x42];
+            for (i, o) in v4.ip().octets().iter().enumerate() {
+                out.push(o ^ cookie[i]);
+            }
+            let _ = reflector.send_to(&out, from).await;
+        }
+    });
+    at
+}
+
+/// How a `test_natpmp_router` answers (P2P project 2 §7, N26).
+#[derive(Debug, Clone, Copy)]
+pub enum NatPmpRouter {
+    /// Gives its public address and maps every request to `public_port`.
+    Grants {
+        public: std::net::Ipv4Addr,
+        public_port: u16,
+    },
+    /// Gives its address, refuses the mapping (result 2, not authorized).
+    Refuses { public: std::net::Ipv4Addr },
+    /// Never answers, as a router without NAT-PMP.
+    Silent,
+}
+
+/// A NAT-PMP server (RFC 6886) on a new loopback UDP port.
+pub async fn test_natpmp_router(behaviour: NatPmpRouter) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let public = match behaviour {
+                NatPmpRouter::Silent => continue,
+                NatPmpRouter::Grants { public, .. } | NatPmpRouter::Refuses { public } => public,
+            };
+            let reply = match &buf[..n] {
+                [0, 0] => {
+                    let mut r = vec![0, 128, 0, 0, 0, 0, 0, 9];
+                    r.extend_from_slice(&public.octets());
+                    r
+                }
+                [0, 1, _, _, internal_hi, internal_lo, _, _, lifetime @ ..]
+                    if lifetime.len() == 4 =>
+                {
+                    let (result, port, lifetime) = match behaviour {
+                        NatPmpRouter::Grants { public_port, .. } => (0u16, public_port, lifetime),
+                        _ => (2, 0, &[0u8; 4][..]),
+                    };
+                    let mut r = vec![0, 129];
+                    r.extend_from_slice(&result.to_be_bytes());
+                    r.extend_from_slice(&[0, 0, 0, 9, *internal_hi, *internal_lo]);
+                    r.extend_from_slice(&port.to_be_bytes());
+                    r.extend_from_slice(lifetime);
+                    r
+                }
+                _ => continue,
+            };
+            let _ = socket.send_to(&reply, from).await;
+        }
+    });
+    at
+}

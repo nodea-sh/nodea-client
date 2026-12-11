@@ -832,3 +832,47 @@ mod runtime {
         assert!(at.elapsed() < Duration::from_secs(3));
     }
 }
+
+/// P2P project 2 §7: with no direct path, the request goes through the
+/// pair's blind relay session; the receipt says so, and both still sign it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_through_the_blind_relay_has_its_path_on_the_receipt() {
+    use nodea_p2p::testing::{RelayMode, TestRelay};
+    let w = world(tokens(&["over", " the", " relay"]));
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    w.requester.add_candidates(
+        P,
+        CandidateSource::Lease,
+        vec![silent.local_addr().unwrap()],
+        w.provider.spki_sha256(),
+    );
+    let relay = TestRelay::new(RelayMode::Forward);
+    let udp = relay.udp().await;
+    let session = [3u8; 16];
+    w.requester
+        .join_relay(P, session, &session, Some(udp), None)
+        .await
+        .unwrap();
+    w.provider
+        .join_relay(R, session, &session, Some(udp), None)
+        .await
+        .unwrap();
+    let (out, texts, _) = ask(
+        &w,
+        grant(&w, MODEL, LEASE),
+        ctx("req-relay"),
+        &chat(),
+        CancellationToken::new(),
+    )
+    .await;
+    let r = out.unwrap().expect("a receipt");
+    assert_eq!(texts.concat(), "over the relay");
+    assert_eq!(r.path, Path::BlindRelay as i32);
+    assert!(receipt::provider_signed(&r, w.provider_key.spki_der()));
+    assert!(receipt::requester_signed(&r, w.requester_key.spki_der()));
+    let seen = relay.seen.lock().unwrap().clone();
+    assert!(
+        !seen.windows(5).any(|w| w == b"hello"),
+        "the prompt crossed the relay in clear"
+    );
+}

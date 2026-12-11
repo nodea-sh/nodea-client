@@ -134,6 +134,12 @@ async fn both_members_report_their_outgoing_hop_up() {
     );
 
     let links = a.rt.links().await.unwrap();
+    // Both dialed: the duplicate rule (§5.1) closes the extra connection once
+    // its streams finish, so the pair settles on one.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while links.connections() > 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(links.connections(), 1, "one connection per pair (Q5)");
     assert_eq!(links.allow_entries(), 1, "the incoming hop is allowed");
 }

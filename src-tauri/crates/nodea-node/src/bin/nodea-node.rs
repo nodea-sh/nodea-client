@@ -51,6 +51,11 @@ const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [-
   --memory-mb  total memory to report instead of the probed amount
   --quic-port  UDP port for P2P links (default: chosen by the OS)
   --mdns       announce and browse over mDNS when P2P is active (default on)
+  --traversal  on|off: reach devices beyond the LAN through the reflector,
+               hole punching and the blind relay nodea offers (default on)
+  --port-mapping
+               on|off: with traversal, ask the router to forward a port to
+               the link with NAT-PMP (default on)
   --local-endpoint-port
                serve the Local API, OpenAI-compatible, on 127.0.0.1 at this
                port (0: chosen by the OS); apps call it with the local token
@@ -116,6 +121,22 @@ fn parse_args() -> Result<Mode, String> {
                     "on" => true,
                     "off" => false,
                     other => return Err(format!("--mdns: expected on or off, got {other:?}")),
+                }
+            }
+            "--traversal" => {
+                p2p.traversal = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--traversal: expected on or off, got {other:?}")),
+                }
+            }
+            "--port-mapping" => {
+                p2p.port_mapping = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => {
+                        return Err(format!("--port-mapping: expected on or off, got {other:?}"))
+                    }
                 }
             }
             "--local-endpoint-port" => {
@@ -357,7 +378,10 @@ async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
         device_model: "nodea-node".to_string(),
         free_memory_mb: total,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: nodea_node::node_capabilities(),
+        capabilities: nodea_node::node_capabilities()
+            .into_iter()
+            .filter(|c| args.p2p.traversal || c != "p2p_traversal_v1")
+            .collect(),
         total_memory_mb: total,
         available_memory_mb: memory.available_memory_mb.min(total),
         accelerator_memory_mb: accelerator,

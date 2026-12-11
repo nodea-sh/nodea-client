@@ -828,4 +828,14 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "crates/nodea-node/tests/infer_tests.rs",
         ],
     ),
+    // Not an engine capability: the link's socket (STUN, punches, the blind
+    // relay) is nodea-p2p's, the messages nodea-node's.
+    (
+        "p2p_traversal_v1",
+        &[
+            "crates/nodea-p2p/tests/traversal.rs",
+            "crates/nodea-node/tests/p2p_runtime_tests.rs (reflector, punch, relay)",
+            "crates/nodea-node/tests/infer_tests.rs (BLIND_RELAY receipt)",
+        ],
+    ),
 ];

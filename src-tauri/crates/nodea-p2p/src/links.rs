@@ -474,6 +474,21 @@ struct State {
     relays: HashMap<DeviceId, PeerRelay>,
 }
 
+impl State {
+    /// Whether something keeps the connection to `peer` open while idle: an
+    /// allow entry, a warm guard, or a route lease naming the peer (project 2
+    /// §7: its keep-alives hold the NAT mappings, so the next request needs
+    /// no new punch).
+    fn holds(&self, peer: &str) -> bool {
+        self.allow.any_for_peer(peer)
+            || self.warm.get(peer).is_some_and(|w| !w.is_empty())
+            || self
+                .candidates
+                .get(peer)
+                .is_some_and(|c| c.contains_key(&CandidateSource::Lease))
+    }
+}
+
 /// A peer's blind relay session: its synthetic address once registered.
 struct PeerRelay {
     session_id: traversal::SessionId,
@@ -575,10 +590,31 @@ impl PeerLinks {
         });
     }
 
+    /// Project 2 §7: a relay session with `peer` is on its way (its
+    /// endpoints are still being resolved): a dial that starts now waits for
+    /// it after `relay_after` instead of ruling the relay out. `join_relay`
+    /// completes it, or drops it if the join fails.
+    pub fn expect_relay(&self, peer: &str, session_id: traversal::SessionId) {
+        let mut st = self.inner.state.lock().unwrap();
+        if st.relays.get(peer).map(|r| r.session_id) != Some(session_id) {
+            let previous = st.relays.insert(
+                peer.to_string(),
+                PeerRelay {
+                    session_id,
+                    synthetic: None,
+                },
+            );
+            if let Some(old) = previous {
+                self.inner.socket.remove_relay(&old.session_id);
+            }
+        }
+    }
+
     /// Project 2 §7 (`RelaySession`): join `peer`'s blind relay session over
     /// UDP, or over TCP if UDP gets no answer. Dials to `peer` then also try
     /// the relay after `relay_after`; a connection the peer makes through it
-    /// is accepted like any other. Replaces the peer's previous session.
+    /// is accepted like any other. Replaces the peer's previous session; a
+    /// new token for the same session renews it in place.
     pub async fn join_relay(
         &self,
         peer: &str,
@@ -587,16 +623,19 @@ impl PeerLinks {
         udp: Option<SocketAddr>,
         tcp: Option<SocketAddr>,
     ) -> std::io::Result<SocketAddr> {
-        let previous = self.inner.state.lock().unwrap().relays.insert(
-            peer.to_string(),
-            PeerRelay {
-                session_id,
-                synthetic: None,
-            },
-        );
-        if let Some(old) = previous.filter(|p| p.session_id != session_id) {
-            self.inner.socket.remove_relay(&old.session_id);
+        let current = {
+            let st = self.inner.state.lock().unwrap();
+            st.relays
+                .get(peer)
+                .filter(|r| r.session_id == session_id)
+                .and_then(|r| r.synthetic)
+        };
+        if let Some(synthetic) = current {
+            if self.inner.socket.renew_relay(&session_id, token).await {
+                return Ok(synthetic);
+            }
         }
+        self.expect_relay(peer, session_id);
         let mut joined = Err(std::io::Error::other("no relay endpoint"));
         if let Some(relay) = udp {
             joined = self.inner.socket.relay_udp(session_id, token, relay).await;
@@ -1016,7 +1055,7 @@ impl PeerLinks {
     pub fn release_if_unheld(&self, peer: &str) {
         let conn = {
             let st = self.inner.state.lock().unwrap();
-            if st.allow.any_for_peer(peer) || st.warm.get(peer).is_some_and(|w| !w.is_empty()) {
+            if st.holds(peer) {
                 return;
             }
             st.by_device
@@ -1184,8 +1223,7 @@ impl Inner {
                 .map(|a| a.reset.clone())
                 .collect();
             let peer = entry.peer_device_id;
-            let held =
-                st.allow.any_for_peer(&peer) || st.warm.get(&peer).is_some_and(|w| !w.is_empty());
+            let held = st.holds(&peer);
             let conn = if held {
                 None
             } else {
@@ -2020,9 +2058,7 @@ async fn reaper(inner: Weak<Inner>) {
             st.conns
                 .values()
                 .filter(|c| {
-                    let held = c.device().is_some_and(|d| {
-                        st.allow.any_for_peer(&d) || st.warm.get(&d).is_some_and(|w| !w.is_empty())
-                    });
+                    let held = c.device().is_some_and(|d| st.holds(&d));
                     !held
                         && !c.busy()
                         && c.last_activity.lock().unwrap().elapsed() >= inner.cfg.idle_timeout

@@ -334,6 +334,43 @@ async fn an_unheld_idle_connection_is_closed_and_a_warm_one_is_not() {
 }
 
 #[tokio::test]
+async fn a_connection_to_a_leased_device_stays_open_while_idle() {
+    // Project 2 §7 (N27): its keep-alives hold the NAT mappings for the
+    // lease's next request; once no lease names the device, it is reaped.
+    let mut ca = config(A);
+    ca.idle_timeout = Duration::from_secs(2);
+    ca.keep_alive = Duration::from_millis(500);
+    let a = start(ca);
+    let mut cb = config(B);
+    cb.idle_timeout = Duration::from_secs(2);
+    cb.keep_alive = Duration::from_millis(500);
+    let b = start(cb);
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    a.add_candidates(B, CandidateSource::Lease, vec![addr(&b)], b.spki_sha256());
+    let _allow = b.allow_peer(entry(&a, b""));
+
+    let mut s = a.open_stream(B, ECHO, Vec::new()).await.unwrap();
+    s.write_frame(b"hello").await.unwrap();
+    assert_eq!(s.read_frame().await.unwrap().unwrap(), b"hello");
+    drop(s);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(a.connections(), 1, "held by the lease");
+
+    a.retain_candidates(CandidateSource::Lease, &[]);
+    for _ in 0..100 {
+        if a.connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        a.connections(),
+        0,
+        "closed by the idle reaper once no lease names the peer"
+    );
+}
+
+#[tokio::test]
 async fn a_16_mib_frame_passes_and_a_larger_one_is_frame_too_large() {
     let (a, b) = pair();
     let _allow = b.allow_peer(entry(&a, b"ctx"));

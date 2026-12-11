@@ -133,6 +133,8 @@ enum Via {
 struct Relay {
     session_id: SessionId,
     via: Via,
+    /// The REGISTER frame with the latest token, sent every keep-alive.
+    register: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -227,7 +229,7 @@ impl TraversalSocket {
         self.send_raw(to, &frame).await
     }
 
-    fn synthetic_for(&self, session_id: SessionId, via: Via) -> SocketAddr {
+    fn synthetic_for(&self, session_id: SessionId, via: Via, register: Vec<u8>) -> SocketAddr {
         let mut relays = self.shared.relays.lock().unwrap();
         if let Some(old) = relays.by_session.remove(&session_id) {
             relays.by_synthetic.remove(&old);
@@ -236,9 +238,65 @@ impl TraversalSocket {
         let n = relays.next;
         let ip = Ipv4Addr::new(240, (n >> 16) as u8, (n >> 8) as u8, n as u8);
         let addr = SocketAddr::new(IpAddr::V4(ip), 443);
-        relays.by_synthetic.insert(addr, Relay { session_id, via });
+        relays.by_synthetic.insert(
+            addr,
+            Relay {
+                session_id,
+                via,
+                register,
+            },
+        );
         relays.by_session.insert(session_id, addr);
+        drop(relays);
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RELAY_KEEPALIVE).await;
+                if !me.send_register(&session_id, addr).await {
+                    return;
+                }
+            }
+        });
         addr
+    }
+
+    /// Send the session's REGISTER frame again; false once it is gone (or
+    /// was replaced, so `synthetic` is no longer its address).
+    async fn send_register(&self, session_id: &SessionId, synthetic: SocketAddr) -> bool {
+        let found = {
+            let relays = self.shared.relays.lock().unwrap();
+            relays
+                .by_synthetic
+                .get(&synthetic)
+                .filter(|r| r.session_id == *session_id)
+                .map(|r| (r.via.clone(), r.register.clone()))
+        };
+        match found {
+            Some((Via::Udp(relay), frame)) => {
+                let _ = self.send_raw(relay, &frame).await;
+                true
+            }
+            Some((Via::Tcp(tx), frame)) => tx.send(frame).is_ok(),
+            None => false,
+        }
+    }
+
+    /// A new token for a session this socket is in (nodea renews them
+    /// before they expire): registered again at once, on the same synthetic
+    /// address, so connections through the relay carry on. False if the
+    /// session is not this socket's.
+    pub async fn renew_relay(&self, session_id: &SessionId, token: &[u8]) -> bool {
+        let synthetic = {
+            let mut relays = self.shared.relays.lock().unwrap();
+            let Some(addr) = relays.by_session.get(session_id).copied() else {
+                return false;
+            };
+            if let Some(r) = relays.by_synthetic.get_mut(&addr) {
+                r.register = Self::register_frame(token);
+            }
+            addr
+        };
+        self.send_register(session_id, synthetic).await
     }
 
     fn register_frame(token: &[u8]) -> Vec<u8> {
@@ -282,19 +340,7 @@ impl TraversalSocket {
                 "the relay did not answer over UDP",
             ));
         }
-        let synthetic = self.synthetic_for(session_id, Via::Udp(relay));
-        let me = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(RELAY_KEEPALIVE).await;
-                if me.shared.relays.lock().unwrap().by_session.get(&session_id) != Some(&synthetic)
-                {
-                    return;
-                }
-                let _ = me.send_raw(relay, &frame).await;
-            }
-        });
-        Ok(synthetic)
+        Ok(self.synthetic_for(session_id, Via::Udp(relay), frame))
     }
 
     /// Join a relay session over TCP (UDP blocked). The connection carries
@@ -310,7 +356,8 @@ impl TraversalSocket {
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         stream.set_nodelay(true)?;
         let (mut reader, mut writer) = stream.into_split();
-        write_tcp_frame(&mut writer, &Self::register_frame(token)).await?;
+        let frame = Self::register_frame(token);
+        write_tcp_frame(&mut writer, &frame).await?;
         let answer = tokio::time::timeout(REGISTER_TIMEOUT, read_tcp_frame(&mut reader))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
@@ -321,7 +368,7 @@ impl TraversalSocket {
             return Err(io::Error::other("the relay refused the session"));
         }
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let synthetic = self.synthetic_for(session_id, Via::Tcp(tx));
+        let synthetic = self.synthetic_for(session_id, Via::Tcp(tx), frame);
         tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
                 if write_tcp_frame(&mut writer, &frame).await.is_err() {

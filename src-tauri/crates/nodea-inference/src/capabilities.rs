@@ -64,6 +64,10 @@ pub fn node_capabilities() -> Vec<String> {
         // and LeaseInterest, and reports UsageReceipts. The backend issues no
         // lease to or for a node without it.
         "infer_direct_v1".to_string(),
+        // P2P project 2 §7 (P2.7): learns its reflexive address from the
+        // reflector in DiscoveryKey and advertises it, obeys PunchRequest and
+        // joins RelaySession. `nodea-node --traversal off` drops it.
+        "p2p_traversal_v1".to_string(),
     ]
 }
 
@@ -95,6 +99,7 @@ mod tests {
             "p2p_cert_v1",
             "pool_direct_v1",
             "infer_direct_v1",
+            "p2p_traversal_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

@@ -27,7 +27,7 @@ use nodea_p2p::{codes, frame, receipt, AllowEntry, LinkError, PeerLinks, StreamH
 use nodea_proto::StreamHeader;
 use prost::Message;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -282,7 +282,7 @@ impl InferHandler {
             prompt_tokens: usage.0,
             completion_tokens: usage.1,
             duration_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-            path: path_to(stream.remote.ip()) as i32,
+            path: path_to(stream.remote) as i32,
             provider_device_id: self.device_id.clone(),
             model_ref: ctx.model_ref.clone(),
             ..Default::default()
@@ -508,10 +508,14 @@ fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
-/// The receipt's path: a peer on a private, link-local or loopback address
-/// is on the LAN (M2 has nothing else); anything else is direct over WAN.
-fn path_to(ip: IpAddr) -> Path {
-    let lan = match ip {
+/// The receipt's path: through a blind relay session (its synthetic
+/// address, §7); a peer on a private, link-local or loopback address is on
+/// the LAN; anything else is direct over WAN.
+fn path_to(remote: SocketAddr) -> Path {
+    if nodea_p2p::traversal::is_synthetic(&remote) {
+        return Path::BlindRelay;
+    }
+    let lan = match remote.ip() {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
         IpAddr::V6(v6) => {
             v6.is_loopback()
@@ -767,6 +771,19 @@ mod tests {
 
     fn ids(v: Vec<UsageReceipt>) -> Vec<String> {
         v.into_iter().map(|r| r.request_id).collect()
+    }
+
+    #[test]
+    fn the_path_is_the_relay_the_lan_or_the_wan() {
+        let at = |s: &str| path_to(s.parse().unwrap());
+        assert_eq!(at("240.0.0.7:443"), Path::BlindRelay);
+        assert_eq!(at("192.168.1.20:51000"), Path::DirectLan);
+        assert_eq!(at("10.201.0.12:51000"), Path::DirectLan);
+        assert_eq!(at("[fe80::1]:51000"), Path::DirectLan);
+        // Shared address space (CGNAT, the e2e harness's WAN) is not a LAN.
+        assert_eq!(at("100.80.0.3:40001"), Path::DirectWan);
+        assert_eq!(at("198.51.100.7:40001"), Path::DirectWan);
+        assert_eq!(at("[2a01:4f8::5]:51000"), Path::DirectWan);
     }
 
     #[test]

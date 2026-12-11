@@ -10,6 +10,7 @@ use nodea_node::proto::{
 };
 use nodea_node::protocol::P2pMessage;
 use nodea_p2p::keystore::DeviceKey;
+use nodea_p2p::testing::NatPmpRouter;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -25,6 +26,8 @@ fn options(test_mode: bool) -> P2pOptions {
     let mut opts = P2pOptions {
         mdns: false,
         test_mode,
+        // Never ask the machine's real router for a mapping.
+        port_mapping: false,
         ..P2pOptions::default()
     };
     opts.prober.tick = Duration::from_millis(100);
@@ -477,4 +480,282 @@ async fn without_a_backend_stream_nothing_goes_through_nodea() {
         options(false),
     );
     assert!(rt.through_nodea(b"{}".to_vec(), "no_lease").is_none());
+}
+
+// P2P project 2 §7: the reflector, PunchRequest and RelaySession.
+
+fn org_key_with_reflector(reflector: std::net::SocketAddr) -> P2pMessage {
+    P2pMessage::DiscoveryKey(DiscoveryKey {
+        key: vec![3; 32],
+        key_id: 1,
+        reflector: reflector.to_string(),
+    })
+}
+
+async fn reflexive_in_next_advert(n: &mut Node) -> Option<Candidate> {
+    let advert = next(&mut n.rx, |m| match m {
+        Msg::PeerAdvert(adv) => Some(adv),
+        _ => None,
+    })
+    .await;
+    advert
+        .candidates
+        .into_iter()
+        .find(|c| c.kind == nodea_node::proto::candidate::Kind::Reflexive as i32)
+}
+
+#[tokio::test]
+async fn the_reflector_in_the_key_adds_a_reflexive_candidate_to_the_advert() {
+    let reflector = nodea_p2p::testing::test_reflector().await;
+    let mut a = node("dev-a", options(false)).await;
+    a.rt.handle(org_key_with_reflector(reflector)).await;
+    assert_eq!(reflexive_in_next_advert(&mut a).await, None);
+    let found = reflexive_in_next_advert(&mut a)
+        .await
+        .expect("a second advert with the reflexive address");
+    assert_eq!(
+        (found.ip.as_str(), found.port),
+        ("127.0.0.1", port(&a).await)
+    );
+}
+
+#[tokio::test]
+async fn with_traversal_off_the_reflector_is_ignored() {
+    let reflector = nodea_p2p::testing::test_reflector().await;
+    let mut opts = options(false);
+    opts.traversal = false;
+    let mut a = node("dev-a", opts).await;
+    a.rt.handle(org_key_with_reflector(reflector)).await;
+    assert_eq!(reflexive_in_next_advert(&mut a).await, None);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    while let Ok(m) = a.rx.try_recv() {
+        assert!(
+            !matches!(m.msg, Some(Msg::PeerAdvert(_))),
+            "advertised again with traversal off"
+        );
+    }
+}
+
+/// The reflexive candidates of the adverts `n` sends within `wait`.
+async fn reflexive_advertised_within(n: &mut Node, wait: Duration) -> Vec<(String, u32)> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + wait;
+    while let Ok(Some(m)) = tokio::time::timeout_at(deadline, n.rx.recv()).await {
+        if let Some(Msg::PeerAdvert(adv)) = m.msg {
+            seen.extend(
+                adv.candidates
+                    .into_iter()
+                    .filter(|c| c.kind == nodea_node::proto::candidate::Kind::Reflexive as i32)
+                    .map(|c| (c.ip, c.port)),
+            );
+        }
+    }
+    seen
+}
+
+#[tokio::test]
+async fn a_port_mapping_the_router_grants_is_advertised_as_a_reflexive_candidate() {
+    let reflector = nodea_p2p::testing::test_reflector().await;
+    let router = nodea_p2p::testing::test_natpmp_router(NatPmpRouter::Grants {
+        public: "198.51.100.7".parse().unwrap(),
+        public_port: 61000,
+    })
+    .await;
+    let mut opts = options(false);
+    opts.port_mapping = true;
+    opts.natpmp_server = Some(router);
+    let mut a = node("dev-a", opts).await;
+    a.rt.handle(org_key_with_reflector(reflector)).await;
+    let seen = reflexive_advertised_within(&mut a, Duration::from_secs(3)).await;
+    assert!(
+        seen.contains(&("198.51.100.7".to_string(), 61000)),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&("127.0.0.1".to_string(), port(&a).await)),
+        "the reflector's address went missing: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_port_mapping_off_the_router_is_not_asked() {
+    let reflector = nodea_p2p::testing::test_reflector().await;
+    let router = nodea_p2p::testing::test_natpmp_router(NatPmpRouter::Grants {
+        public: "198.51.100.7".parse().unwrap(),
+        public_port: 61000,
+    })
+    .await;
+    let mut opts = options(false);
+    opts.natpmp_server = Some(router);
+    let mut a = node("dev-a", opts).await;
+    a.rt.handle(org_key_with_reflector(reflector)).await;
+    let seen = reflexive_advertised_within(&mut a, Duration::from_secs(2)).await;
+    assert!(!seen.is_empty(), "no reflexive candidate at all");
+    assert!(seen.iter().all(|(ip, _)| ip == "127.0.0.1"), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_router_without_nat_pmp_leaves_the_reflector_candidate_alone() {
+    let reflector = nodea_p2p::testing::test_reflector().await;
+    let router = nodea_p2p::testing::test_natpmp_router(NatPmpRouter::Silent).await;
+    let mut opts = options(false);
+    opts.port_mapping = true;
+    opts.natpmp_server = Some(router);
+    let mut a = node("dev-a", opts).await;
+    a.rt.handle(org_key_with_reflector(reflector)).await;
+    let seen = reflexive_advertised_within(&mut a, Duration::from_secs(3)).await;
+    assert_eq!(seen, vec![("127.0.0.1".to_string(), port(&a).await)]);
+}
+
+#[tokio::test]
+async fn a_punch_request_punches_at_the_moment_nodea_names() {
+    let mut a = node("dev-a", options(false)).await;
+    a.rt.handle(org_key()).await;
+    let _ = reflexive_in_next_advert(&mut a).await;
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 400;
+    let sent = std::time::Instant::now();
+    a.rt.handle(P2pMessage::PunchRequest(nodea_node::proto::PunchRequest {
+        peer_device_id: "dev-b".into(),
+        peer_spki_sha256: vec![1; 32],
+        candidates: vec![Candidate {
+            ip: "127.0.0.1".into(),
+            port: peer.local_addr().unwrap().port() as u32,
+            prefix_len: 0,
+            kind: nodea_node::proto::candidate::Kind::Reflexive as i32,
+        }],
+        start_at_ms: at_ms,
+    }))
+    .await;
+    let mut buf = [0u8; 64];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+        .await
+        .expect("no punch")
+        .unwrap();
+    assert!(
+        sent.elapsed() >= Duration::from_millis(300),
+        "punched early"
+    );
+    assert_eq!(&buf[..2], &[0xD7, 0x04]);
+    assert_eq!(n, 18);
+    assert_eq!(
+        from.port() as u32,
+        port(&a).await,
+        "not from the link's port"
+    );
+}
+
+#[tokio::test]
+async fn the_reflexive_address_is_advertised_without_waiting_for_nat_pmp() {
+    // A router without NAT-PMP never answers: a lease meanwhile would find no
+    // reflexive candidate to punch.
+    let reflector = nodea_p2p::testing::test_reflector().await;
+    let router = nodea_p2p::testing::test_natpmp_router(NatPmpRouter::Silent).await;
+    let mut opts = options(false);
+    opts.port_mapping = true;
+    opts.natpmp_server = Some(router);
+    let mut a = node("dev-a", opts).await;
+    a.rt.handle(org_key_with_reflector(reflector)).await;
+    assert_eq!(reflexive_in_next_advert(&mut a).await, None);
+    let seen = reflexive_advertised_within(&mut a, Duration::from_millis(400)).await;
+    assert_eq!(seen, vec![("127.0.0.1".to_string(), port(&a).await)]);
+}
+
+#[tokio::test]
+async fn with_a_port_mapping_a_punch_request_sends_nothing() {
+    let reflector = nodea_p2p::testing::test_reflector().await;
+    let router = nodea_p2p::testing::test_natpmp_router(NatPmpRouter::Grants {
+        public: "198.51.100.7".parse().unwrap(),
+        public_port: 61000,
+    })
+    .await;
+    let mut opts = options(false);
+    opts.port_mapping = true;
+    opts.natpmp_server = Some(router);
+    let mut a = node("dev-a", opts).await;
+    a.rt.handle(org_key_with_reflector(reflector)).await;
+    let seen = reflexive_advertised_within(&mut a, Duration::from_secs(3)).await;
+    assert!(
+        seen.contains(&("198.51.100.7".to_string(), 61000)),
+        "{seen:?}"
+    );
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    a.rt.handle(P2pMessage::PunchRequest(nodea_node::proto::PunchRequest {
+        peer_device_id: "dev-b".into(),
+        peer_spki_sha256: vec![1; 32],
+        candidates: vec![Candidate {
+            ip: "127.0.0.1".into(),
+            port: peer.local_addr().unwrap().port() as u32,
+            prefix_len: 0,
+            kind: nodea_node::proto::candidate::Kind::Reflexive as i32,
+        }],
+        start_at_ms: 0,
+    }))
+    .await;
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "punched through a mapped port"
+    );
+}
+
+fn relay_session(udp: std::net::SocketAddr) -> P2pMessage {
+    P2pMessage::RelaySession(nodea_node::proto::RelaySession {
+        session_id: vec![5; 16],
+        peer_device_id: "dev-b".into(),
+        peer_spki_sha256: vec![1; 32],
+        token: vec![5; 16],
+        udp_endpoint: udp.to_string(),
+        tcp_endpoint: String::new(),
+        expires_at_ms: 0,
+    })
+}
+
+fn policy(private: bool, allow_blind_relay: bool) -> P2pMessage {
+    P2pMessage::OrgPolicy(nodea_node::proto::OrgPolicy {
+        private_data_plane: private,
+        allow_blind_relay,
+        ..Default::default()
+    })
+}
+
+async fn relayed(n: &Node) -> Vec<String> {
+    let links = n.rt.links().await.unwrap();
+    for _ in 0..40 {
+        if !links.relayed_peers().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    links.relayed_peers()
+}
+
+#[tokio::test]
+async fn a_relay_session_is_joined_unless_private_mode_forbids_the_relay() {
+    use nodea_p2p::testing::{RelayMode, TestRelay};
+    let relay = TestRelay::new(RelayMode::Forward);
+    let udp = relay.udp().await;
+
+    let a = node("dev-a", options(false)).await;
+    a.rt.handle(org_key()).await;
+    a.rt.handle(relay_session(udp)).await;
+    assert_eq!(relayed(&a).await, vec!["dev-b".to_string()]);
+    // Private mode without the blind relay leaves it at once.
+    a.rt.handle(policy(true, false)).await;
+    assert!(a.rt.links().await.unwrap().relayed_peers().is_empty());
+
+    let b = node("dev-b", options(false)).await;
+    b.rt.handle(org_key()).await;
+    b.rt.handle(policy(true, false)).await;
+    b.rt.handle(relay_session(udp)).await;
+    assert!(relayed(&b).await.is_empty(), "joined in private mode");
+    b.rt.handle(policy(true, true)).await;
+    b.rt.handle(relay_session(udp)).await;
+    assert_eq!(relayed(&b).await, vec!["dev-b".to_string()]);
 }
