@@ -758,7 +758,7 @@ async fn cuttable_path(to: std::net::SocketAddr) -> (u16, Arc<AtomicBool>) {
 
 #[tokio::test]
 async fn a_stage_stream_timing_out_on_a_cut_link_drops_the_link_at_once() {
-    // P2P project 2 §4.7: QUIC would call the link up until its idle timeout
+    // P2P project 1 §4.7: QUIC would call the link up until its idle timeout
     // (30 s), and the hop would be reported up again over a dead path.
     let mut head = node("dev-head").await;
     let tail_key = Arc::new(DeviceKey::ephemeral());

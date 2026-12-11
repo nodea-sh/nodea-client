@@ -914,7 +914,7 @@ impl PeerLinks {
     /// Close the connection to `peer` and forget its state, so the link is
     /// established again from scratch: a holder (`keep_warm`) dials a new
     /// one, and the dial's outcome is the link's next state. For a stream
-    /// that timed out on a link that still looked up (project 2 §4.7):
+    /// that timed out on a link that still looked up (P2P project 1 §4.7):
     /// until the idle timeout the old connection would keep reporting up.
     pub fn redial(&self, peer: &str) {
         let conn = {

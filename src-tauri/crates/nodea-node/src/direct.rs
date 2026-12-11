@@ -294,7 +294,7 @@ async fn write_loop(mut w: Writer) {
             if e == LinkError::TimedOut {
                 // No answer on a link that looks up: it may be dead, and
                 // until QUIC's idle timeout it would be reported up again
-                // and the pool sent back to it (project 2 §4.7). Dial it
+                // and the pool sent back to it (P2P project 1 §4.7). Dial it
                 // afresh; the dial's outcome is its state.
                 w.links.redial(&w.peer);
             }
