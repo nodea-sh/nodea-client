@@ -225,3 +225,109 @@ async fn a_plain_request_with_no_model_loaded_fails_back_to_the_backend() {
     assert_eq!(texts[0].request_id, "req-9");
     assert!(texts[0].error.is_some());
 }
+
+/// The pinned smoke model copied into a fresh cache, as (cache, file name), or
+/// None (after printing SKIP) when it has not been fetched and CI does not
+/// require it.
+fn smoke_in_cache(test: &str) -> Option<(tempfile::TempDir, String)> {
+    let model = nodea_inference::test_models::get("smoke").expect("no smoke model in models.toml");
+    let path = model.path();
+    if !path.exists() {
+        if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+            panic!("smoke model missing at {}", path.display());
+        }
+        eprintln!("SKIP {test}: smoke model not fetched");
+        return None;
+    }
+    let file_name = path.file_name().unwrap().to_str().unwrap().to_string();
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::copy(&path, cache.path().join(&file_name)).unwrap();
+    Some((cache, file_name))
+}
+
+/// The context the smoke model was trained for, from its GGUF header.
+fn smoke_n_ctx_train() -> u32 {
+    let path = nodea_inference::test_models::get("smoke").unwrap().path();
+    let header = nodea_inference::partial::gguf::read_header(&path).unwrap();
+    let arch = header.arch().unwrap().to_string();
+    header.get_u32(&format!("{arch}.context_length")).unwrap()
+}
+
+/// nodea #359: LoadModel fits the context to the node and reports it on
+/// ready; a prompt longer than it is refused as the request's fault (400 on
+/// the backend), with its size for a retry elsewhere; and the node goes on
+/// serving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_model_reports_its_context_and_refuses_a_longer_prompt() {
+    let Some((cache, file_name)) =
+        smoke_in_cache("a_whole_model_reports_its_context_and_refuses_a_longer_prompt")
+    else {
+        return;
+    };
+    let core = NodeCore::new(cache.path().to_path_buf());
+    let events = Recorder::default();
+    let (tx, mut rx) = mpsc::channel(256);
+
+    node::handle_message(
+        &core,
+        &events,
+        &tx,
+        DEVICE,
+        load_model(&file_name, "bartowski/SmolLM2-135M-Instruct-GGUF", "smoke"),
+    )
+    .await;
+    let statuses = load_statuses(&mut rx).await;
+    let ready = statuses.last().unwrap();
+    assert_eq!(ready.status, "ready", "{statuses:?}");
+    let n_ctx = ready.n_ctx.expect("ready carries the context");
+    let trained = smoke_n_ctx_train();
+    let floor = nodea_inference::MIN_CONTEXT.min(trained);
+    assert!(
+        (floor..=trained).contains(&n_ctx),
+        "{n_ctx}, floor {floor}, trained {trained}"
+    );
+    assert_eq!(core.model_manager.lock().await.loaded_n_ctx(), Some(n_ctx));
+    // Only the final status says how big the context is.
+    assert!(statuses[..statuses.len() - 1]
+        .iter()
+        .all(|s| s.n_ctx.is_none()));
+
+    let words = (n_ctx + 500) as usize;
+    node::handle_message(
+        &core,
+        &events,
+        &tx,
+        DEVICE,
+        chat("too-long", &"word ".repeat(words)),
+    )
+    .await;
+    let texts = generated(&mut rx).await;
+    assert_eq!(texts.len(), 1, "one terminal message: {texts:?}");
+    let refusal = &texts[0];
+    assert!(refusal.last);
+    assert!(refusal.text.is_empty());
+    assert_eq!(
+        refusal.error_code.as_deref(),
+        Some("context_length_exceeded")
+    );
+    let prompt_tokens = refusal
+        .usage
+        .as_ref()
+        .expect("the prompt's size")
+        .prompt_tokens;
+    assert!(prompt_tokens > n_ctx, "{prompt_tokens} vs {n_ctx}");
+    let error = refusal.error.as_deref().unwrap();
+    assert!(error.contains(&prompt_tokens.to_string()), "{error}");
+    assert!(error.contains(&n_ctx.to_string()), "{error}");
+
+    node::handle_message(&core, &events, &tx, DEVICE, chat("after", "Say hi")).await;
+    let texts = generated(&mut rx).await;
+    let last = texts.last().unwrap();
+    assert!(
+        last.error.is_none() && last.error_code.is_none(),
+        "{last:?}"
+    );
+    assert!(last.finish_reason.is_some(), "{last:?}");
+
+    core.model_manager.lock().await.unload();
+}

@@ -187,3 +187,96 @@ fn every_choice_starts_from_an_empty_cache() {
     assert_eq!(run.text(1), run.text(0));
     assert_eq!(run.text(2), run.text(0));
 }
+
+/// The exact edge of a context: a prompt of P tokens needs room for one more.
+/// A P-token context refuses it, as the request's fault and with its size; a
+/// (P+1)-token context serves it, and the answer stops at that one token.
+#[test]
+fn a_prompt_needs_room_for_exactly_one_more_token() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    // SmolLM2's end-of-generation tokens are banned, so only the context can
+    // end the reply.
+    let request = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"{}"}}],"max_tokens":32,"temperature":0,
+        "logit_bias":{{"0":-100,"1":-100,"2":-100}}}}"#,
+        "word ".repeat(300)
+    ));
+
+    // Measured with a context too small for it.
+    let measured = run(&load(&path, ContextSize::Fixed(256)), &request);
+    assert_invariants(&request, &measured);
+    assert_eq!(measured.error_code(), Some("context_length_exceeded"));
+    let prompt_tokens = measured.usage().prompt_tokens;
+    assert!(prompt_tokens > 256, "{prompt_tokens}");
+
+    let exact = run(&load(&path, ContextSize::Fixed(prompt_tokens)), &request);
+    assert_invariants(&request, &exact);
+    assert_eq!(exact.error_code(), Some("context_length_exceeded"));
+    assert_eq!(exact.usage().prompt_tokens, prompt_tokens);
+    let error = exact.error().unwrap();
+    assert!(error.contains(&prompt_tokens.to_string()), "{error}");
+
+    let room = run(
+        &load(&path, ContextSize::Fixed(prompt_tokens + 1)),
+        &request,
+    );
+    assert_invariants(&request, &room);
+    assert!(room.error().is_none(), "{:?}", room.error());
+    assert_eq!(room.finish_reason(0), "length");
+    let usage = room.usage();
+    assert_eq!(usage.prompt_tokens, prompt_tokens);
+    assert_eq!(usage.completion_tokens, 1);
+}
+
+/// R10 at full size (nodea #359): a model trained for more than 32,768 tokens
+/// loads with more than 32,768 on a machine with the memory, and serves a
+/// prompt longer than 32,768. Minutes on a CPU, so CI does not run it:
+///
+///   NODEA_REQUIRE_TEST_MODELS=1 cargo test -p nodea-inference --features metal \
+///     --test contract_context -- --ignored
+#[test]
+#[ignore = "long context: tens of seconds on a GPU, minutes on a CPU"]
+fn a_long_context_model_serves_a_prompt_beyond_32k_tokens() {
+    let Some(path) = model_path("tools") else {
+        return;
+    };
+    let trained = n_ctx_train(&path);
+    assert!(trained > 32_768, "{trained}");
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: ContextSize::Fit {
+                    min: 8192,
+                    budget_mb: None,
+                },
+                ..LoadOptions::default()
+            },
+        ))
+        .unwrap();
+    let n_ctx = model.info().n_ctx.unwrap();
+    assert!(n_ctx <= trained, "{n_ctx} of {trained}");
+    assert!(
+        n_ctx > 35_000,
+        "this machine fits only {n_ctx} tokens; the test needs about 35,000"
+    );
+    // About 34,700 tokens of ordinary text. A single word repeated this long
+    // makes the 0.6B model emit a bare </think>, which tests the model, not
+    // the context.
+    let log: String = (1..=2400)
+        .map(|i| format!("Line {i}: the warehouse holds {} boxes. ", i * 7 % 97))
+        .collect();
+    let request = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"Here is an inventory log. {log}How many lines are there? Answer briefly."}}],"max_tokens":4,"temperature":0}}"#
+    ));
+
+    let run = run(&model, &request);
+
+    assert_invariants(&request, &run);
+    assert!(run.error().is_none(), "{:?}", run.error());
+    let usage = run.usage();
+    assert!(usage.prompt_tokens > 32_768, "{usage:?}");
+    assert!(usage.completion_tokens > 0, "{usage:?}");
+}
