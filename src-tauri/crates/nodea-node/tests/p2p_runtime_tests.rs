@@ -50,6 +50,7 @@ fn org_key() -> P2pMessage {
     P2pMessage::DiscoveryKey(DiscoveryKey {
         key: vec![3; 32],
         key_id: 1,
+        ..Default::default()
     })
 }
 
@@ -275,6 +276,7 @@ async fn an_empty_discovery_key_turns_p2p_off() {
     a.rt.handle(P2pMessage::DiscoveryKey(DiscoveryKey {
         key: vec![],
         key_id: 0,
+        ..Default::default()
     }))
     .await;
     let links = a.rt.links().await.unwrap();

@@ -53,6 +53,7 @@ async fn node(id: &'static str) -> Node {
     rt.handle(P2pMessage::DiscoveryKey(DiscoveryKey {
         key: vec![3; 32],
         key_id: 1,
+        ..Default::default()
     }))
     .await;
     Node {

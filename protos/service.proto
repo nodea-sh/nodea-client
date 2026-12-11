@@ -236,7 +236,8 @@ message StreamEventsRequest {
     DeviceCertRequest device_cert_request = 16;
     // P2P project 2 §6 (base revision 3.2).
     CertificateReport certificate_report = 17;
-    // P2P project 2 §4.5 (18-20 stay reserved for P2.7).
+    // P2P project 2 §4.5 (18-20 stay reserved for P2.7, which needs none of
+    // them yet).
     LocalChatRequest local_chat_request = 21;
     LocalChatCancel local_chat_cancel = 22;
     // Test only (Revision 3.1 of the base): sent only by a node started with
@@ -270,10 +271,13 @@ message StreamEventsResponse {
     PeerRevocations peer_revocations = 11;
     DeviceCert device_cert = 18;
     // P2P project 2 (§9). 17 (GatewayKeys) stays reserved: no gateway this
-    // round. 19-20 follow with P2.7.
+    // round.
     RouteLease route_lease = 14;
     LeaseWithdraw lease_withdraw = 15;
     OrgPolicy org_policy = 16;
+    // P2P project 2 §7 (P2.7), to nodes with p2p_traversal_v1.
+    PunchRequest punch_request = 19;
+    RelaySession relay_session = 20;
     // P2P project 2 §4.5.
     LocalChatEvent local_chat_event = 21;
     // Test only (Revision 3.1): sent only with P2P_TEST_PURPOSES=1, to a node
@@ -465,6 +469,9 @@ message PeerLinkReport {
 message DiscoveryKey {
   bytes  key = 1;                      // 32 random bytes, per org
   uint32 key_id = 2;
+  // P2P project 2 §7 (P2.7): the UDP reflector (STUN, RFC 8489) as host:port,
+  // for nodes with p2p_traversal_v1; empty when traversal is off.
+  string reflector = 3;
 }
 
 // Backend -> node: the whole current candidate list for this device (§6.2).
@@ -751,6 +758,34 @@ message OrgPolicy {
   bool allow_blind_relay = 4;          // P2.7
   bool require_hardware_keys = 5;      // only hardware-backed device keys
   reserved 6;                          // org_lock, project 3
+}
+
+// P2P project 2 §7 (P2.7). Backend -> both devices of a pair with
+// p2p_traversal_v1 that have no direct link: dial the peer's candidates
+// (host, reflexive, port-mapped) at `start_at_ms` on the backend clock, both
+// at once, so each side's outgoing packets open its NAT for the other's;
+// then keep the mapping open with keep-alives every 15 s.
+message PunchRequest {
+  string peer_device_id = 1;
+  bytes peer_spki_sha256 = 2;
+  repeated Candidate candidates = 3;
+  int64 start_at_ms = 4;
+}
+
+// P2P project 2 §7 (P2.7). Backend -> both devices of a pair that cannot
+// reach each other directly: a blind relay session. Each registers with
+// the relay using `token` (session id, org, expiry, MAC: the relay keeps no
+// state from nodea), over UDP, or TCP when UDP is blocked; the relay then
+// forwards the pair's QUIC packets and nothing else. TLS runs end to end
+// between the devices: the relay sees sizes and timing, never content.
+message RelaySession {
+  bytes session_id = 1;                // 16 random bytes
+  string peer_device_id = 2;
+  bytes peer_spki_sha256 = 3;
+  bytes token = 4;
+  string udp_endpoint = 5;             // host:port
+  string tcp_endpoint = 6;             // host:port (443)
+  int64 expires_at_ms = 7;
 }
 
 enum Path {

@@ -48,6 +48,7 @@ async fn node(id: &'static str, opts: P2pOptions) -> Node {
     rt.handle(P2pMessage::DiscoveryKey(DiscoveryKey {
         key: vec![3; 32],
         key_id: 1,
+        ..Default::default()
     }))
     .await;
     Node {
@@ -306,6 +307,7 @@ async fn the_grace_with_trust_keeps_certified_links() {
     b.rt.handle(P2pMessage::DiscoveryKey(DiscoveryKey {
         key: vec![3; 32],
         key_id: 1,
+        ..Default::default()
     }))
     .await;
     assert!(!links.is_offline());

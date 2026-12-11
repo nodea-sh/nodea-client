@@ -15,7 +15,8 @@ use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
     stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, LocalChatEvent,
     OrgPolicy, P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole,
-    ProbeRequest, RouteLease, StageForward, StageTransport, StreamEventsResponse,
+    ProbeRequest, PunchRequest, RelaySession, RouteLease, StageForward, StageTransport,
+    StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -142,6 +143,12 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::OrgPolicy(policy)) => {
             ServerAction::P2p(P2pMessage::OrgPolicy(policy))
         }
+        Some(stream_events_response::Msg::PunchRequest(punch)) => {
+            ServerAction::P2p(P2pMessage::PunchRequest(punch))
+        }
+        Some(stream_events_response::Msg::RelaySession(relay)) => {
+            ServerAction::P2p(P2pMessage::RelaySession(relay))
+        }
         Some(stream_events_response::Msg::P2pTestCommand(command)) => {
             ServerAction::P2p(P2pMessage::TestCommand(command))
         }
@@ -171,6 +178,10 @@ pub enum P2pMessage {
     LocalChatEvent(LocalChatEvent),
     /// P2P project 2 §5.2: the org's private-mode policy.
     OrgPolicy(OrgPolicy),
+    /// P2P project 2 §7 (P2.7): dial a peer beyond the LAN, or reach it
+    /// through the blind relay.
+    PunchRequest(PunchRequest),
+    RelaySession(RelaySession),
     TestCommand(P2pTestCommand),
 }
 

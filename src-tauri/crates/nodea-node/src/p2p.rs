@@ -365,6 +365,8 @@ impl P2pRuntime {
                 );
                 *self.inner.policy.lock().unwrap() = policy;
             }
+            // P2.7: handled once traversal is built (M4).
+            P2pMessage::PunchRequest(_) | P2pMessage::RelaySession(_) => {}
             P2pMessage::LocalChatEvent(event) => {
                 let tx = self
                     .inner
