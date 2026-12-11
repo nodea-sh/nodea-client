@@ -403,12 +403,15 @@ const getForcedP2p = () => {
 
 /**
  * Settings › Local API (US-071): off until switched on, or on from the start
- * with ?localApi=on. Used by tests/local-api.spec.ts.
+ * with ?localApi=on; ?localApi=private puts it on in "Direct only" with three
+ * requests refused in the last hour (P2P project 2 §10.5). Used by
+ * tests/local-api.spec.ts.
  */
 let localTokens = 0
 const nextLocalToken = () => `nodea_local_demo${String(++localTokens).padStart(4, '0')}token${localTokens}f9a`
+const localApiParam = new URLSearchParams(window.location.search).get('localApi')
 const localApi = {
-  enabled: new URLSearchParams(window.location.search).get('localApi') === 'on',
+  enabled: localApiParam === 'on' || localApiParam === 'private',
   token: nextLocalToken(),
 }
 const localApiView = () => ({
@@ -418,6 +421,8 @@ const localApiView = () => ({
   token: localApi.enabled ? localApi.token : null,
   served_last_hour: localApi.enabled ? 12 : 0,
   error: null,
+  private_mode: localApiParam === 'private',
+  private_refusals_last_hour: localApiParam === 'private' ? 3 : 0,
 })
 
 const applyForcedPhase = (phase: string) => {

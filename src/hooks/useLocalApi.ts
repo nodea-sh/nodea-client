@@ -13,6 +13,10 @@ export interface LocalApiView {
   served_last_hour: number
   /** Why it is not serving although on. */
   error: string | null
+  /** The organization's "Direct only" (P2P project 2 §5.2). */
+  private_mode: boolean
+  /** Requests refused with private_route_unavailable in the last hour. */
+  private_refusals_last_hour: number
 }
 
 const POLL_MS = 10000

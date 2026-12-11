@@ -347,6 +347,7 @@ impl Answer {
                     // Private mode (§4.5): never a path where nodea reads content.
                     Some(Direct::Over(Routed::Fallback(_))) if self.p2p.private() => {
                         self.over = true;
+                        self.p2p.note_private_refusal();
                         return Some(Step::Refused(openai_error(
                             503,
                             PRIVATE_ROUTE_UNAVAILABLE_MESSAGE,

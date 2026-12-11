@@ -242,6 +242,22 @@ export function NodePage() {
           {localApi.served_last_hour === 1 ? 'request' : 'requests'} in the last hour
         </p>
       )}
+      {localApi?.enabled && localApi.private_mode && localApi.private_refusals_last_hour > 0 && (
+        /* P2P project 2 §10.5: Direct only refused what no device could take. */
+        <div role="status" data-testid="private-route-unavailable"
+          className="mt-4 rounded-[10px] border border-[var(--n-border)] px-4 py-3 text-[14px] leading-[1.5]">
+          <p className="font-medium text-[var(--n-text-2)]">
+            {localApi.private_refusals_last_hour}{' '}
+            {localApi.private_refusals_last_hour === 1 ? 'request' : 'requests'} from apps on this computer
+            failed in the last hour
+          </p>
+          <p className="text-[var(--n-text-4)]">
+            Your organization uses Direct only, so requests never go through Nodea. No device of your
+            organization on this network could take them: check that a device serving the model is on
+            and connected to this network.
+          </p>
+        </div>
+      )}
 
       <SetupChecklist node={node} onVisibleChange={setSettingUp} />
 

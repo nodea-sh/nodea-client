@@ -35,6 +35,10 @@ pub struct LocalApiView {
     pub served_last_hour: usize,
     /// Why it is not serving although on (the port is taken, say).
     pub error: Option<String>,
+    /// The organization's "Direct only" (P2P project 2 §5.2).
+    pub private_mode: bool,
+    /// Requests refused with `private_route_unavailable` in the last hour.
+    pub private_refusals_last_hour: usize,
 }
 
 struct Running {
@@ -145,6 +149,8 @@ impl LocalApiService {
             } else {
                 None
             },
+            private_mode: self.p2p.private(),
+            private_refusals_last_hour: self.p2p.private_refusals_last_hour(),
         }
     }
 

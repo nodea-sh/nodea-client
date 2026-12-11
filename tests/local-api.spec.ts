@@ -79,6 +79,19 @@ test.describe('Local API', () => {
     )
   })
 
+  test('the Node page says why requests failed in Direct only (P2P project 2 §10.5)', async ({ page }) => {
+    await page.goto('/node?demo=true&phase=serving&localApi=private')
+    const notice = page.getByTestId('private-route-unavailable')
+    await expect(notice).toContainText('3 requests from apps on this computer failed in the last hour')
+    await expect(notice).toContainText('Your organization uses Direct only')
+  })
+
+  test('the Node page shows no failure notice outside Direct only', async ({ page }) => {
+    await page.goto('/node?demo=true&phase=serving&localApi=on')
+    await expect(page.getByTestId('local-api-status')).toBeVisible()
+    await expect(page.getByTestId('private-route-unavailable')).toHaveCount(0)
+  })
+
   test('the Node page says nothing about it when it is off', async ({ page }) => {
     await page.goto('/node?demo=true&phase=serving')
     await expect(page.getByRole('heading', { level: 1 })).toBeVisible()

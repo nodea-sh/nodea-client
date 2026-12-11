@@ -394,6 +394,7 @@ async fn in_private_mode_a_request_with_no_route_is_refused_and_never_sent_to_no
     }))
     .await;
     assert!(l.rt.private());
+    assert_eq!(l.rt.private_refusals_last_hour(), 0);
     let started = std::time::Instant::now();
     let r = post(&l.url, Some(TOKEN))
         .json(&body(json!({})))
@@ -406,6 +407,11 @@ async fn in_private_mode_a_request_with_no_route_is_refused_and_never_sent_to_no
     assert!(
         started.elapsed() >= Duration::from_millis(1500),
         "it kept trying"
+    );
+    assert_eq!(
+        l.rt.private_refusals_last_hour(),
+        1,
+        "the node page says so"
     );
     while let Ok(m) = l.rx.try_recv() {
         assert!(

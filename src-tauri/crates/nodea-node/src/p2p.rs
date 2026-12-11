@@ -148,6 +148,8 @@ struct Inner {
     /// P2P project 2 §5.2: the org's policy, as nodea last sent it. Kept
     /// while nodea is unreachable: private mode holds offline too.
     policy: Mutex<crate::proto::OrgPolicy>,
+    /// When local requests were refused for want of a private path (§10.5).
+    private_refusals: Mutex<std::collections::VecDeque<Instant>>,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -188,6 +190,7 @@ impl P2pRuntime {
                 lease_changed: tokio::sync::Notify::new(),
                 relayed: Mutex::new(HashMap::new()),
                 policy: Mutex::new(crate::proto::OrgPolicy::default()),
+                private_refusals: Mutex::new(std::collections::VecDeque::new()),
             }),
         }
     }
@@ -736,10 +739,6 @@ impl P2pRuntime {
         }
     }
 
-    /// Serve a request over a route lease (§4.1, §4.2): the primary unit,
-    /// then the next ones if it is busy, unreachable or refuses, reporting
-    /// the switch in a `LeaseRequest`. `Fallback` means nothing streamed and
-    /// the caller may use the public path (§4.5).
     /// The org's policy as nodea last sent it (§5.2); the defaults until then.
     pub fn policy(&self) -> crate::proto::OrgPolicy {
         self.inner.policy.lock().unwrap().clone()
@@ -749,6 +748,26 @@ impl P2pRuntime {
     /// nodea, and no error it sends carries anything but a code (§5.3).
     pub fn private(&self) -> bool {
         self.inner.policy.lock().unwrap().private_data_plane
+    }
+
+    /// A local request refused with `private_route_unavailable`, for the
+    /// node page's message (§10.5).
+    pub fn note_private_refusal(&self) {
+        self.inner
+            .private_refusals
+            .lock()
+            .unwrap()
+            .push_back(Instant::now());
+        self.private_refusals_last_hour();
+    }
+
+    pub fn private_refusals_last_hour(&self) -> usize {
+        let mut refused = self.inner.private_refusals.lock().unwrap();
+        let hour_ago = Instant::now().checked_sub(Duration::from_secs(3600));
+        while refused.front().is_some_and(|t| Some(*t) < hour_ago) {
+            refused.pop_front();
+        }
+        refused.len()
     }
 
     /// A message for nodea, cleaned by the telemetry sanitizer (§5.3).
@@ -787,6 +806,10 @@ impl P2pRuntime {
         }
     }
 
+    /// Serve a request over a route lease (§4.1, §4.2): the primary unit,
+    /// then the next ones if it is busy, unreachable or refuses, reporting
+    /// the switch in a `LeaseRequest`. `Fallback` means nothing streamed and
+    /// the caller may use the public path (§4.5).
     async fn route_once(
         &self,
         model_ref: &str,
