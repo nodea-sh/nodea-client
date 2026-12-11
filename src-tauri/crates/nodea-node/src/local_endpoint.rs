@@ -238,6 +238,10 @@ async fn chat_completions(
     })
 }
 
+/// The answer when "Direct only" leaves a request no device could take (§4.5).
+pub const PRIVATE_ROUTE_UNAVAILABLE_MESSAGE: &str =
+    "Your organization allows direct requests only, and no device on this network could take this one.";
+
 /// What a request's answer is made of, one step at a time.
 enum Step {
     Event(Event),
@@ -302,6 +306,9 @@ impl Answer {
                 Routed::Served { provider, .. } => {
                     eprintln!("[local api] served by {provider} in {ms} ms")
                 }
+                Routed::Fallback(reason) if rt.private() => {
+                    eprintln!("[local api] no direct route after {ms} ms ({reason}): private mode, refused")
+                }
                 Routed::Fallback(reason) => {
                     eprintln!("[local api] no direct route after {ms} ms ({reason}): through nodea")
                 }
@@ -336,6 +343,16 @@ impl Answer {
                     Some(Direct::Over(Routed::Served { .. })) => {
                         self.over = true;
                         self.pending.extend(self.events.end());
+                    }
+                    // Private mode (§4.5): never a path where nodea reads content.
+                    Some(Direct::Over(Routed::Fallback(_))) if self.p2p.private() => {
+                        self.over = true;
+                        return Some(Step::Refused(openai_error(
+                            503,
+                            PRIVATE_ROUTE_UNAVAILABLE_MESSAGE,
+                            None,
+                            Some("private_route_unavailable"),
+                        )));
                     }
                     Some(Direct::Over(Routed::Fallback(reason))) => {
                         let body = std::mem::take(body);

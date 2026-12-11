@@ -104,7 +104,29 @@ pub async fn handle_message<E: NodeEvents>(
         device_id: device_id.to_string(),
         p2p: core.p2p.clone(),
     };
-    let Some(action) = router.route(protocol::classify(message)).await else {
+    let action = protocol::classify(message);
+    // P2P project 2 §5.2: an org whose policy turns the public API off has
+    // its devices serve none of it, even if nodea dispatched some.
+    if core.p2p.policy().public_api_disabled {
+        if let ServerAction::Generate { request_id, .. } | ServerAction::Stage { request_id, .. } =
+            &action
+        {
+            let mut error = wire::generation_error(
+                request_id,
+                "Your organization turned the public API off for its devices.",
+            );
+            error.error_code = Some("public_api_disabled".into());
+            let _ = tx
+                .send(StreamEventsRequest {
+                    msg: Some(stream_events_request::Msg::GeneratedText(error)),
+                    user_id: String::new(),
+                    device_id: device_id.to_string(),
+                })
+                .await;
+            return;
+        }
+    }
+    let Some(action) = router.route(action).await else {
         return;
     };
     match action {

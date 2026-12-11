@@ -381,3 +381,58 @@ async fn other_paths_answer_404_behind_the_token() {
         .unwrap();
     assert_eq!(r.status(), 404);
 }
+
+/// P2P project 2 §4.5, T18: "Direct only" never sends a request through
+/// nodea; with no direct route it tries for up to 2 s, then answers 503
+/// private_route_unavailable.
+#[tokio::test]
+async fn in_private_mode_a_request_with_no_route_is_refused_and_never_sent_to_nodea() {
+    let mut l = local(true).await;
+    l.rt.handle(P2pMessage::OrgPolicy(nodea_node::proto::OrgPolicy {
+        private_data_plane: true,
+        ..Default::default()
+    }))
+    .await;
+    assert!(l.rt.private());
+    let started = std::time::Instant::now();
+    let r = post(&l.url, Some(TOKEN))
+        .json(&body(json!({})))
+        .send()
+        .await
+        .unwrap();
+    let (status, error) = error_of(r).await;
+    assert_eq!(status, 503);
+    assert_eq!(error["code"], "private_route_unavailable");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "it kept trying"
+    );
+    while let Ok(m) = l.rx.try_recv() {
+        assert!(
+            !matches!(m.msg, Some(Msg::LocalChatRequest(_))),
+            "a private-mode request went to nodea"
+        );
+    }
+}
+
+#[tokio::test]
+async fn leaving_private_mode_sends_requests_through_nodea_again() {
+    let mut l = local(true).await;
+    for private in [true, false] {
+        l.rt.handle(P2pMessage::OrgPolicy(nodea_node::proto::OrgPolicy {
+            private_data_plane: private,
+            ..Default::default()
+        }))
+        .await;
+    }
+    let url = l.url.clone();
+    let call = tokio::spawn(async move {
+        post(&url, Some(TOKEN))
+            .json(&body(json!({})))
+            .send()
+            .await
+            .unwrap()
+    });
+    nodea_answers(&mut l, served(&["ok"])).await;
+    assert_eq!(call.await.unwrap().status(), 200);
+}

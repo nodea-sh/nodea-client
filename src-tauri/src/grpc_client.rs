@@ -422,7 +422,10 @@ pub async fn connect_and_stream_with_server(
     println!("Sending DeviceIdentity request for device: {}", device_id);
 
     // Create a stream that starts with the device identity, then chains the receiver
-    let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    // Everything after the hello passes the telemetry sanitizer (P2P project 2 §5.3).
+    let p2p = state.p2p.clone();
+    let receiver_stream =
+        tokio_stream::wrappers::ReceiverStream::new(rx).map(move |m| p2p.sanitize(m));
     let outbound = stream::iter(hello).chain(receiver_stream);
 
     let mut request = Request::new(outbound);

@@ -14,7 +14,7 @@ use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
     stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, LocalChatEvent,
-    P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole,
+    OrgPolicy, P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole,
     ProbeRequest, RouteLease, StageForward, StageTransport, StreamEventsResponse,
 };
 
@@ -139,6 +139,9 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::LocalChatEvent(event)) => {
             ServerAction::P2p(P2pMessage::LocalChatEvent(event))
         }
+        Some(stream_events_response::Msg::OrgPolicy(policy)) => {
+            ServerAction::P2p(P2pMessage::OrgPolicy(policy))
+        }
         Some(stream_events_response::Msg::P2pTestCommand(command)) => {
             ServerAction::P2p(P2pMessage::TestCommand(command))
         }
@@ -166,6 +169,8 @@ pub enum P2pMessage {
     /// P2P project 2 §4.5: nodea's answer to a local endpoint request it
     /// serves.
     LocalChatEvent(LocalChatEvent),
+    /// P2P project 2 §5.2: the org's private-mode policy.
+    OrgPolicy(OrgPolicy),
     TestCommand(P2pTestCommand),
 }
 

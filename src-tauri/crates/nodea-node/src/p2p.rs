@@ -145,6 +145,9 @@ struct Inner {
     lease_changed: tokio::sync::Notify,
     /// P2P project 2 §4.5: local endpoint requests nodea is serving, by id.
     relayed: Mutex<HashMap<String, tokio::sync::mpsc::Sender<crate::proto::LocalChatEvent>>>,
+    /// P2P project 2 §5.2: the org's policy, as nodea last sent it. Kept
+    /// while nodea is unreachable: private mode holds offline too.
+    policy: Mutex<crate::proto::OrgPolicy>,
 }
 
 /// The node's half of the P2P base (§11 "stream glue"): starts the link when
@@ -184,6 +187,7 @@ impl P2pRuntime {
                 leases: Default::default(),
                 lease_changed: tokio::sync::Notify::new(),
                 relayed: Mutex::new(HashMap::new()),
+                policy: Mutex::new(crate::proto::OrgPolicy::default()),
             }),
         }
     }
@@ -347,6 +351,17 @@ impl P2pRuntime {
             }
             // Project 2 M2: applied by the lease cache (§4.1), added next.
             P2pMessage::RouteLease(lease) => self.on_route_lease(lease).await,
+            P2pMessage::OrgPolicy(policy) => {
+                println!(
+                    "[p2p] request routing: {}",
+                    if policy.private_data_plane {
+                        "direct only (private mode)"
+                    } else {
+                        "direct when possible"
+                    }
+                );
+                *self.inner.policy.lock().unwrap() = policy;
+            }
             P2pMessage::LocalChatEvent(event) => {
                 let tx = self
                     .inner
@@ -712,7 +727,54 @@ impl P2pRuntime {
     /// then the next ones if it is busy, unreachable or refuses, reporting
     /// the switch in a `LeaseRequest`. `Fallback` means nothing streamed and
     /// the caller may use the public path (§4.5).
+    /// The org's policy as nodea last sent it (§5.2); the defaults until then.
+    pub fn policy(&self) -> crate::proto::OrgPolicy {
+        self.inner.policy.lock().unwrap().clone()
+    }
+
+    /// "Direct only" (§5.2): no request of this device ever goes through
+    /// nodea, and no error it sends carries anything but a code (§5.3).
+    pub fn private(&self) -> bool {
+        self.inner.policy.lock().unwrap().private_data_plane
+    }
+
+    /// A message for nodea, cleaned by the telemetry sanitizer (§5.3).
+    pub fn sanitize(&self, msg: StreamEventsRequest) -> StreamEventsRequest {
+        crate::telemetry::sanitize(msg, self.private())
+    }
+
+    /// Serve a request directly on the model's lease (§4.1). In private mode
+    /// (§4.5) a request no unit took is tried again, on a fresh lease if one
+    /// comes, for up to `PRIVATE_RETRY`, since it has no other path; the
+    /// caller then answers `private_route_unavailable`.
     pub async fn route(
+        &self,
+        model_ref: &str,
+        chat: &crate::proto::ChatCompletionRequest,
+        mut on_text: impl FnMut(crate::proto::GeneratedText) + Send,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Routed {
+        if !self.private() {
+            return self.route_once(model_ref, chat, on_text, cancel).await;
+        }
+        let deadline = Instant::now() + PRIVATE_RETRY;
+        loop {
+            match self
+                .route_once(model_ref, chat, &mut on_text, cancel.clone())
+                .await
+            {
+                Routed::Fallback(reason) if Instant::now() + PRIVATE_RETRY_EVERY < deadline => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(PRIVATE_RETRY_EVERY) => {}
+                        _ = cancel.cancelled() => return Routed::Fallback(reason),
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn route_once(
         &self,
         model_ref: &str,
         chat: &crate::proto::ChatCompletionRequest,
@@ -1122,6 +1184,11 @@ pub enum Routed {
     /// The provider failed mid-request: an error to the caller, no resend.
     Failed(String),
 }
+
+/// How long a private-mode request keeps trying the lease's units (§4.5).
+pub const PRIVATE_RETRY: Duration = Duration::from_secs(2);
+/// The pause between those tries.
+const PRIVATE_RETRY_EVERY: Duration = Duration::from_millis(200);
 
 /// Events buffered per relayed request before the app reads them.
 const RELAY_BUFFER: usize = 1024;

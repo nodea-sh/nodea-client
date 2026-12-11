@@ -404,7 +404,10 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
         identity(args, core).await,
         Some(device_key),
     );
-    let outbound = stream::iter(hello).chain(tokio_stream::wrappers::ReceiverStream::new(rx));
+    // Everything after the hello passes the telemetry sanitizer (§5.3).
+    let p2p = core.p2p.clone();
+    let outbound = stream::iter(hello)
+        .chain(tokio_stream::wrappers::ReceiverStream::new(rx).map(move |m| p2p.sanitize(m)));
     let mut request = Request::new(outbound);
     let metadata = request.metadata_mut();
     match MetadataValue::try_from(format!("Bearer {}", args.token)) {
