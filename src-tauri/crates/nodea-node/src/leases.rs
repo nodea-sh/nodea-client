@@ -3,7 +3,7 @@
 //! runtime (p2p.rs) applies the backend's messages and sends `LeaseRequest`
 //! and `LeaseInterest`.
 
-use crate::proto::{LeaseWithdraw, RouteLease};
+use crate::proto::{LeaseTarget, LeaseWithdraw, PoolPlacement, PoolRole, RouteLease};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -16,13 +16,19 @@ pub const QUIET: Duration = Duration::from_secs(15 * 60);
 /// is clamped to it.
 pub const MAX_LEASE: Duration = Duration::from_secs(600);
 
-/// One device that serves the model, with what it takes to reach it.
+/// What serves the model: one device, or a pool (§4.3) - its tail, which
+/// streams the answer, with the head beside it. Each with what it takes to
+/// reach it.
 #[derive(Clone, Debug)]
 pub struct Unit {
     pub device_id: String,
     pub spki_sha256: [u8; 32],
     pub addrs: Vec<SocketAddr>,
     pub grant: Vec<u8>,
+    /// Set for a pool's tail (and on its head).
+    pub placement: Option<PoolPlacement>,
+    /// A pool's head, which takes the same request and streams no text.
+    pub head: Option<Box<Unit>>,
 }
 
 #[derive(Clone, Debug)]
@@ -35,28 +41,48 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// The lease in `msg`, expiring `remaining` from `now`. Units of more
-    /// than one device (pools, §4.3) are skipped: pools come in M3.
+    /// The lease in `msg`, expiring `remaining` from `now`. A unit is one
+    /// device, or a pool's head and tail (§4.3); anything else is skipped.
     pub fn from_msg(
         msg: RouteLease,
         remaining: Duration,
         now: Instant,
         addrs: impl Fn(&[crate::proto::Candidate]) -> Vec<SocketAddr>,
     ) -> Self {
+        let target = |t: LeaseTarget| -> Option<Unit> {
+            let unit = Unit {
+                spki_sha256: t.spki_sha256.as_slice().try_into().ok()?,
+                addrs: addrs(&t.candidates),
+                device_id: t.device_id,
+                grant: t.grant,
+                placement: t.placement,
+                head: None,
+            };
+            (!unit.device_id.is_empty() && !unit.grant.is_empty()).then_some(unit)
+        };
+        let role = |u: &Unit| crate::protocol::pool_role(&u.placement);
         let units = msg
             .units
             .into_iter()
-            .filter(|u| u.targets.len() == 1)
-            .filter_map(|mut u| {
-                let t = u.targets.pop()?;
-                Some(Unit {
-                    spki_sha256: t.spki_sha256.as_slice().try_into().ok()?,
-                    addrs: addrs(&t.candidates),
-                    device_id: t.device_id,
-                    grant: t.grant,
-                })
+            .filter_map(|u| {
+                let mut targets: Vec<Unit> =
+                    u.targets.into_iter().map(target).collect::<Option<_>>()?;
+                match targets.len() {
+                    1 if targets[0].placement.is_none() => targets.pop(),
+                    2 => {
+                        let tail = targets
+                            .iter()
+                            .position(|t| role(t) == Some(PoolRole::Tail))?;
+                        let mut tail = targets.remove(tail);
+                        let head = targets.pop()?;
+                        (role(&head) == Some(PoolRole::Head)).then(|| {
+                            tail.head = Some(Box::new(head));
+                            tail
+                        })
+                    }
+                    _ => None,
+                }
             })
-            .filter(|u| !u.device_id.is_empty() && !u.grant.is_empty())
             .collect();
         Self {
             lease_id: msg.lease_id,
@@ -156,7 +182,9 @@ impl LeaseBook {
         let set: BTreeSet<&str> = self
             .leases
             .values()
-            .flat_map(|l| l.units.iter().map(|u| u.device_id.as_str()))
+            .flat_map(|l| l.units.iter())
+            .flat_map(|u| std::iter::once(u).chain(u.head.as_deref()))
+            .map(|u| u.device_id.as_str())
             .collect();
         set.into_iter().map(String::from).collect()
     }
@@ -211,6 +239,69 @@ mod tests {
             reason: reason.into(),
             model_ref: model.into(),
         }
+    }
+
+    fn pool_target(device: &str, role: PoolRole) -> LeaseTarget {
+        LeaseTarget {
+            device_id: device.into(),
+            spki_sha256: vec![2; 32],
+            grant: vec![8],
+            placement: Some(PoolPlacement {
+                pool_id: "pool-1".into(),
+                role: role as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_pool_unit_is_its_tail_with_the_head_beside_it() {
+        let now = Instant::now();
+        let mut m = msg("L1", "m", &["solo"]);
+        m.units.insert(
+            0,
+            ServingUnit {
+                targets: vec![
+                    pool_target("h", PoolRole::Head),
+                    pool_target("t", PoolRole::Tail),
+                ],
+                ..Default::default()
+            },
+        );
+        let l = Lease::from_msg(m, Duration::from_secs(60), now, |_| vec![]);
+        let ids: Vec<_> = l.units.iter().map(|u| u.device_id.as_str()).collect();
+        assert_eq!(ids, ["t", "solo"]);
+        assert_eq!(l.units[0].head.as_ref().unwrap().device_id, "h");
+        assert!(l.units[1].head.is_none());
+        let mut book = LeaseBook::default();
+        book.apply(l);
+        assert_eq!(book.devices(), ["h", "solo", "t"]);
+    }
+
+    #[test]
+    fn a_pool_unit_without_a_head_and_a_tail_is_skipped() {
+        let now = Instant::now();
+        let mut m = msg("L1", "m", &[]);
+        for targets in [
+            vec![
+                pool_target("h", PoolRole::Head),
+                pool_target("m", PoolRole::Middle),
+            ],
+            vec![pool_target("t", PoolRole::Tail)],
+            vec![
+                pool_target("h", PoolRole::Head),
+                pool_target("m", PoolRole::Middle),
+                pool_target("t", PoolRole::Tail),
+            ],
+        ] {
+            m.units.push(ServingUnit {
+                targets,
+                ..Default::default()
+            });
+        }
+        let l = Lease::from_msg(m, Duration::from_secs(60), now, |_| vec![]);
+        assert!(l.units.is_empty());
     }
 
     #[test]

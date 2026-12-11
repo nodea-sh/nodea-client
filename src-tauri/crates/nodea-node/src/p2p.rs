@@ -575,7 +575,16 @@ impl P2pRuntime {
                     key.clone(),
                     &self.inner.device_id,
                     self.inner.receipts.clone(),
-                ),
+                )
+                .with_pools(self.inner.stage_sessions.lock().unwrap().clone().map(
+                    |sessions| crate::infer::PooledDeps {
+                        sessions,
+                        direct: crate::direct::DirectDeps {
+                            links: links.clone(),
+                            table: self.inner.pool_links.clone(),
+                        },
+                    },
+                )),
             );
         }
         let prober = Prober::start(links.clone(), opts.prober.clone());
@@ -645,7 +654,11 @@ impl P2pRuntime {
             Duration::from_millis(msg.expires_at_ms.saturating_sub(now_ms).max(0) as u64);
         let lease = crate::leases::Lease::from_msg(msg, remaining, Instant::now(), addrs);
         if let Some(links) = &links {
-            for u in &lease.units {
+            for u in lease
+                .units
+                .iter()
+                .flat_map(|u| std::iter::once(u).chain(u.head.as_deref()))
+            {
                 links.add_candidates(
                     &u.device_id,
                     CandidateSource::Lease,
@@ -795,17 +808,47 @@ impl P2pRuntime {
                 lease_id: lease.lease_id.clone(),
                 model_ref: model_ref.to_string(),
             };
-            let out = crate::infer::request(
-                &links,
-                &key,
-                &unit.device_id,
-                unit.grant.clone(),
-                ctx,
-                chat,
-                &mut on_text,
-                cancel.clone(),
-            )
-            .await;
+            let out = match &unit.head {
+                None => {
+                    crate::infer::request(
+                        &links,
+                        &key,
+                        &unit.device_id,
+                        unit.grant.clone(),
+                        ctx,
+                        chat,
+                        &mut on_text,
+                        cancel.clone(),
+                    )
+                    .await
+                }
+                // A pool (§4.3): the head's receipt is kept beside the tail's.
+                Some(head) => crate::infer::pooled_request(
+                    &links,
+                    &key,
+                    crate::infer::PoolTarget {
+                        device_id: &head.device_id,
+                        grant: head.grant.clone(),
+                        placement: head.placement.clone().unwrap_or_default(),
+                    },
+                    crate::infer::PoolTarget {
+                        device_id: &unit.device_id,
+                        grant: unit.grant.clone(),
+                        placement: unit.placement.clone().unwrap_or_default(),
+                    },
+                    ctx,
+                    chat,
+                    &mut on_text,
+                    cancel.clone(),
+                )
+                .await
+                .map(|(tail, head)| {
+                    if let Some(r) = head {
+                        self.inner.receipts.push(r);
+                    }
+                    tail
+                }),
+            };
             match out {
                 Ok(receipt) => {
                     if let Some(r) = &receipt {

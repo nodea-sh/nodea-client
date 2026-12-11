@@ -22,7 +22,7 @@ use nodea_inference::types::{GenerationOutcome, TokenUpdate};
 use nodea_inference::wire;
 use nodea_p2p::grant::Grant;
 use nodea_p2p::keystore::DeviceKey;
-use nodea_p2p::links::{BoxFuture, PeerStream};
+use nodea_p2p::links::{BoxFuture, OpenedStream, PeerStream};
 use nodea_p2p::{codes, frame, receipt, AllowEntry, LinkError, PeerLinks, StreamHandler};
 use nodea_proto::StreamHeader;
 use prost::Message;
@@ -58,8 +58,13 @@ pub trait Generator: Send + Sync + 'static {
     /// Whether a generation is running (a dispatched one or another
     /// `infer/1`): the provider then refuses with `overloaded`.
     fn busy(&self) -> bool;
-    /// The registry key of the whole model loaded now, if any.
+    /// The registry key of the model loaded now, whole or a pool part of it.
     fn loaded_model_ref(&self) -> Option<String>;
+    /// What runs a pool member's stage (§4.3); None where pools are not
+    /// served over `infer/1`.
+    fn stage_engine(&self) -> Option<Arc<dyn crate::stage::StageEngine>> {
+        None
+    }
     fn generate<'a>(
         &'a self,
         turns: Vec<ChatTurn>,
@@ -85,6 +90,12 @@ impl Generator for ModelGenerator {
         let mm = self.model_manager.try_lock().ok()?;
         let name = mm.loaded_model_path()?.file_name()?.to_str()?.to_string();
         crate::catalogue::registry_key(&self.cache_dir, &name)
+    }
+
+    fn stage_engine(&self) -> Option<Arc<dyn crate::stage::StageEngine>> {
+        Some(Arc::new(crate::stage::SliceEngine {
+            model_manager: self.model_manager.clone(),
+        }))
     }
 
     fn generate<'a>(
@@ -162,6 +173,15 @@ impl ReceiptBox {
     }
 }
 
+/// What a pool member needs to serve its part of a pooled request over
+/// `infer/1` (§4.3): its stage sessions and the pool's direct links, over
+/// which the stages talk (`pool_stage/1`).
+#[derive(Clone)]
+pub struct PooledDeps {
+    pub sessions: Arc<crate::stage::StageSessions>,
+    pub direct: crate::direct::DirectDeps,
+}
+
 /// The provider side: registered on `PeerLinks` for `infer/1`.
 pub struct InferHandler {
     pub generator: Arc<dyn Generator>,
@@ -169,6 +189,8 @@ pub struct InferHandler {
     pub key: Arc<DeviceKey>,
     pub device_id: String,
     pub receipts: ReceiptBox,
+    /// Set where this device can serve its part of a pool (§4.3).
+    pub pooled: Option<PooledDeps>,
     in_flight: Arc<AtomicUsize>,
     /// (lease, request id) already accepted, until the grant's exp: no replay.
     seen: Mutex<HashMap<(String, String), i64>>,
@@ -188,9 +210,15 @@ impl InferHandler {
             key,
             device_id: device_id.to_string(),
             receipts,
+            pooled: None,
             in_flight: Arc::new(AtomicUsize::new(0)),
             seen: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_pools(mut self, pooled: Option<PooledDeps>) -> Self {
+        self.pooled = pooled;
+        self
     }
 
     async fn serve_stream(&self, stream: &mut PeerStream) {
@@ -210,6 +238,16 @@ impl InferHandler {
                 "The request is not a ChatCompletionRequest",
                 "invalid_request",
             )),
+            Some(request) if request.placement.is_some() => {
+                match self.serve_pooled(stream, &ctx, request).await {
+                    Ok((u, last)) => {
+                        usage = u;
+                        sent_last = last;
+                        None
+                    }
+                    Err(f) => Some(f),
+                }
+            }
             Some(request) => {
                 let turns = chat_turns(&request);
                 if turns.is_empty() {
@@ -255,6 +293,134 @@ impl InferHandler {
         let _ = stream.write_frame(&r.encode_to_vec()).await;
         let _ = stream.send.finish();
         self.receipts.push(r);
+    }
+
+    /// A pooled request (§4.3): this device's stage of it, run as a request
+    /// nodea dispatched with `stage_transport = DIRECT` is, its messages
+    /// for nodea caught instead: the tail's `GeneratedText` goes to the
+    /// requester, the head's prompt token count into its receipt. The head
+    /// streams no text; it ends when the requester says the tail finished (a
+    /// `CancelGeneration` frame). Returns the usage and whether the stream
+    /// needs no closing error frame.
+    async fn serve_pooled(
+        &self,
+        stream: &mut PeerStream,
+        ctx: &InferContext,
+        request: ChatCompletionRequest,
+    ) -> Result<((u32, u32), bool), (&'static str, &'static str)> {
+        use crate::proto::{stream_events_request::Msg, PoolRole, StageTransport};
+        const NO_POOL: (&str, &str) = (
+            "This device does not serve pools directly",
+            "invalid_request",
+        );
+        let (Some(pooled), Some(engine)) = (self.pooled.clone(), self.generator.stage_engine())
+        else {
+            return Err(NO_POOL);
+        };
+        let placement = request.placement.clone().unwrap_or_default();
+        let role = crate::protocol::pool_role(&Some(placement.clone()));
+        let tail = match role {
+            Some(PoolRole::Head) => false,
+            Some(PoolRole::Tail) => true,
+            _ => return Err(NO_POOL),
+        };
+        if request.stage_transport != Some(StageTransport::Direct as i32) {
+            return Err((
+                "A pooled request over infer/1 runs its stages directly",
+                "invalid_request",
+            ));
+        }
+        let turns = chat_turns(&request);
+        if turns.is_empty() {
+            return Err(("No messages in chat request", "invalid_request"));
+        }
+        let job = crate::stage::StageJob {
+            request_id: ctx.request_id.clone(),
+            device_id: self.device_id.clone(),
+            direct: Some(crate::stage::DirectTarget {
+                pool_id: placement.pool_id.clone(),
+                position: placement.position,
+            }),
+            role: if tail { PoolRole::Tail } else { PoolRole::Head },
+            placement,
+            turns,
+            options: generation_options(&request),
+        };
+        // The stage's messages for nodea, caught here: none of it reaches nodea.
+        let (outbox, mut caught) = tokio::sync::mpsc::channel(256);
+        let sessions = pooled.sessions.clone();
+        crate::stage::start_stage(
+            sessions.clone(),
+            self.generations.clone(),
+            engine,
+            job,
+            outbox,
+            Some(pooled.direct),
+        )
+        .await
+        .map_err(|e| {
+            eprintln!("[infer] pooled request {}: {e}", ctx.request_id);
+            ("Generation failed on the provider", "provider_error")
+        })?;
+        let request_id = ctx.request_id.clone();
+        let (send, recv) = (&mut stream.send, &mut stream.recv);
+        let writer = async {
+            let (mut usage, mut last, mut failed) = ((0, 0), !tail, false);
+            while let Some(msg) = caught.recv().await {
+                match msg.msg {
+                    Some(Msg::GeneratedText(text)) if tail => {
+                        if let Some(u) = &text.usage {
+                            usage = (u.prompt_tokens, u.completion_tokens);
+                        }
+                        last |= text.last;
+                        failed |= text.error.is_some();
+                        if frame::write_frame(send, &text.encode_to_vec())
+                            .await
+                            .is_err()
+                        {
+                            sessions.cancel(&request_id);
+                        }
+                    }
+                    Some(Msg::StageResult(r)) => {
+                        if let Some(n) = r.prompt_tokens {
+                            usage.0 = n;
+                        }
+                        if r.error.is_some() {
+                            failed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (usage, last && !failed)
+        };
+        let reader = async {
+            loop {
+                match frame::read_link_frame(recv, MAX_FRAME).await {
+                    // The tail finished (head), or the caller went away (tail).
+                    Ok(Some(_)) if tail => {
+                        sessions.cancel(&request_id);
+                    }
+                    Ok(Some(_)) => {
+                        sessions.end(&request_id);
+                    }
+                    Ok(None) => std::future::pending::<()>().await,
+                    Err(_) => {
+                        sessions.cancel(&request_id);
+                        std::future::pending::<()>().await
+                    }
+                }
+            }
+        };
+        let (usage, ok) = tokio::select! {
+            done = writer => done,
+            _ = reader => unreachable!("the reader never ends"),
+        };
+        if ok {
+            Ok((usage, true))
+        } else {
+            Err(("Generation failed on the provider", "provider_error"))
+        }
     }
 
     /// Run the generation, streaming its frames; a frame from the requester
@@ -380,7 +546,8 @@ impl StreamHandler for InferHandler {
         {
             return Err(codes::SCOPE_REFUSED);
         }
-        if self.in_flight.load(Ordering::SeqCst) > 0 || self.generator.busy() {
+        let stages_busy = self.pooled.as_ref().is_some_and(|p| !p.sessions.is_empty());
+        if self.in_flight.load(Ordering::SeqCst) > 0 || self.generator.busy() || stages_busy {
             return Err(codes::OVERLOADED);
         }
         if self.generator.loaded_model_ref().as_deref() != Some(ctx.model_ref.as_str()) {
@@ -453,13 +620,27 @@ pub async fn request(
     grant: Vec<u8>,
     ctx: InferContext,
     chat: &ChatCompletionRequest,
-    mut on_text: impl FnMut(GeneratedText),
+    on_text: impl FnMut(GeneratedText),
     cancel: CancellationToken,
 ) -> Result<Option<UsageReceipt>, InferError> {
-    let mut s = links
+    let s = links
         .open_stream_with_grant(provider, PURPOSE, ctx.encode_to_vec(), grant)
         .await
         .map_err(link_error)?;
+    run_request(s, key, provider, &ctx, chat, on_text, cancel).await
+}
+
+/// One request on an accepted `infer/1` stream: send it, stream the answer
+/// to `on_text`, then read the provider's receipt and countersign it.
+async fn run_request(
+    mut s: OpenedStream,
+    key: &DeviceKey,
+    provider: &str,
+    ctx: &InferContext,
+    chat: &ChatCompletionRequest,
+    mut on_text: impl FnMut(GeneratedText),
+    cancel: CancellationToken,
+) -> Result<Option<UsageReceipt>, InferError> {
     s.write_frame(&chat.encode_to_vec())
         .await
         .map_err(|e| InferError::Broken(e.to_string()))?;
@@ -491,18 +672,85 @@ pub async fn request(
         Ok(Some(bytes)) => UsageReceipt::decode(bytes.as_slice()).ok(),
         _ => None,
     };
-    let Some(mut r) = receipt.filter(|r| {
+    Ok(countersigned(receipt, key, provider, ctx))
+}
+
+/// The provider's receipt, countersigned, if it is the one for `ctx`.
+fn countersigned(
+    receipt: Option<UsageReceipt>,
+    key: &DeviceKey,
+    provider: &str,
+    ctx: &InferContext,
+) -> Option<UsageReceipt> {
+    let mut r = receipt.filter(|r| {
         r.request_id == ctx.request_id
             && r.lease_id == ctx.lease_id
             && r.model_ref == ctx.model_ref
             && r.provider_device_id == provider
-    }) else {
-        return Ok(None);
+    })?;
+    receipt::countersign(&mut r, key).ok()?;
+    Some(r)
+}
+
+/// One target of a pooled request: the device, its grant and its place.
+pub struct PoolTarget<'a> {
+    pub device_id: &'a str,
+    pub grant: Vec<u8>,
+    pub placement: crate::proto::PoolPlacement,
+}
+
+/// A pooled request (§4.3): the same request, with each member's
+/// placement and `stage_transport = DIRECT`, to the pool's head and tail
+/// under one request id. The tail streams the answer; the head streams
+/// nothing and ends when told the tail finished. Returns the tail's and the
+/// head's receipts, countersigned, when they came intact.
+#[allow(clippy::too_many_arguments)]
+pub async fn pooled_request(
+    links: &PeerLinks,
+    key: &DeviceKey,
+    head: PoolTarget<'_>,
+    tail: PoolTarget<'_>,
+    ctx: InferContext,
+    chat: &ChatCompletionRequest,
+    on_text: impl FnMut(GeneratedText),
+    cancel: CancellationToken,
+) -> Result<(Option<UsageReceipt>, Option<UsageReceipt>), InferError> {
+    let part = |placement: crate::proto::PoolPlacement| {
+        let mut c = chat.clone();
+        c.placement = Some(placement);
+        c.stage_transport = Some(crate::proto::StageTransport::Direct as i32);
+        c
     };
-    if receipt::countersign(&mut r, key).is_err() {
-        return Ok(None);
+    let context = ctx.encode_to_vec();
+    let (head_stream, tail_stream) = tokio::join!(
+        links.open_stream_with_grant(head.device_id, PURPOSE, context.clone(), head.grant),
+        links.open_stream_with_grant(tail.device_id, PURPOSE, context, tail.grant),
+    );
+    let mut h = head_stream.map_err(link_error)?;
+    let t = tail_stream.map_err(link_error)?;
+    h.write_frame(&part(head.placement).encode_to_vec())
+        .await
+        .map_err(|e| InferError::Broken(e.to_string()))?;
+    let answer = run_request(
+        t,
+        key,
+        tail.device_id,
+        &ctx,
+        &part(tail.placement),
+        on_text,
+        cancel,
+    )
+    .await;
+    // Done, or failed: the head ends either way, then sends its receipt.
+    let _ = h.write_frame(&CancelGeneration {}.encode_to_vec()).await;
+    let _ = h.send.finish();
+    let mut last = None;
+    while let Ok(Some(bytes)) = h.read_frame().await {
+        last = Some(bytes);
     }
-    Ok(Some(r))
+    let head_receipt = last.and_then(|b| UsageReceipt::decode(b.as_slice()).ok());
+    let head_receipt = countersigned(head_receipt, key, head.device_id, &ctx);
+    answer.map(|tail_receipt| (tail_receipt, head_receipt))
 }
 
 #[cfg(test)]
