@@ -2913,6 +2913,7 @@ dependencies = [
  "rustls-webpki 0.103.9",
  "security-framework 3.5.1",
  "serde_json",
+ "socket2 0.5.10",
  "tempfile",
  "tokio",
  "windows-sys 0.59.0",

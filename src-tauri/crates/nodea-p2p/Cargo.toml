@@ -28,6 +28,7 @@ if-addrs = "0.16"
 rand = "0.8"
 base64 = "0.22"
 # NAT-PMP port mapping (project 2 §7, N26); its gateway lookup is why.
+socket2 = "0.5"
 natpmp = { version = "0.5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

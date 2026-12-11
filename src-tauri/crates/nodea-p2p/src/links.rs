@@ -513,6 +513,27 @@ pub struct PeerLinks {
     inner: Arc<Inner>,
 }
 
+/// The link's UDP socket. The unspecified IPv6 address binds dual-stack, so
+/// one port speaks IPv4 and IPv6 (project 2 §7, N28); on a host without
+/// IPv6 it falls back to IPv4 alone.
+fn bind_link_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    match addr {
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            let dual = || -> std::io::Result<std::net::UdpSocket> {
+                use socket2::{Domain, Protocol, Socket, Type};
+                let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+                socket.set_only_v6(false)?;
+                socket.bind(&addr.into())?;
+                Ok(socket.into())
+            };
+            dual().or_else(|_| {
+                std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()))
+            })
+        }
+        _ => std::net::UdpSocket::bind(addr),
+    }
+}
+
 impl PeerLinks {
     /// Bind the endpoint and start accepting. Must run inside a tokio runtime.
     pub fn start(cfg: Config, key: Arc<DeviceKey>) -> std::io::Result<Self> {
@@ -521,8 +542,7 @@ impl PeerLinks {
         // Project 2 §7: STUN, hole punches and the blind relay share the
         // QUIC port, so the NAT mapping a peer dials is the link's own.
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-        let socket =
-            TraversalSocket::new(runtime.wrap_udp_socket(std::net::UdpSocket::bind(cfg.bind)?)?);
+        let socket = TraversalSocket::new(runtime.wrap_udp_socket(bind_link_socket(cfg.bind)?)?);
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(server),
@@ -1079,8 +1099,10 @@ impl PeerLinks {
                 .and_then(|id| st.conns.get(id))
                 .cloned()
         }?;
-        let medium =
-            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        let medium = netinfo::medium_towards(
+            traversal::canonical(conn.conn.remote_address()),
+            &netinfo::local_interfaces(),
+        );
         Some((conn.peer_spki, conn.conn.rtt(), medium))
     }
 
@@ -1533,8 +1555,10 @@ impl Inner {
         attempts.abort_all();
         let conn = self.adopt(conn, Some((peer, pin, certs)))?;
         self.install(&conn, peer);
-        let medium =
-            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        let medium = netinfo::medium_towards(
+            traversal::canonical(conn.conn.remote_address()),
+            &netinfo::local_interfaces(),
+        );
         let mut st = self.state.lock().unwrap();
         self.emit(
             &mut st,
@@ -1861,7 +1885,7 @@ impl Drop for Reservation<'_> {
 async fn accept_loop(inner: Weak<Inner>, endpoint: quinn::Endpoint) {
     while let Some(incoming) = endpoint.accept().await {
         let Some(inner) = inner.upgrade() else { return };
-        if !inner.allow_handshake(incoming.remote_address().ip()) {
+        if !inner.allow_handshake(traversal::canonical(incoming.remote_address()).ip()) {
             incoming.refuse();
             continue;
         }
@@ -1986,8 +2010,10 @@ async fn serve_stream(
     };
     if conn.device().is_none() {
         inner.install(&conn, &header.from_device_id);
-        let medium =
-            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        let medium = netinfo::medium_towards(
+            traversal::canonical(conn.conn.remote_address()),
+            &netinfo::local_interfaces(),
+        );
         let mut st = inner.state.lock().unwrap();
         if st.by_device.get(&header.from_device_id) == Some(&conn.id) {
             inner.emit(
@@ -2030,7 +2056,7 @@ async fn serve_stream(
         recv,
         max_frame: limits.max_frame,
         connection_id: conn.id,
-        remote: conn.conn.remote_address(),
+        remote: traversal::canonical(conn.conn.remote_address()),
     };
     let reset = {
         let serve = handler.serve(&mut stream);

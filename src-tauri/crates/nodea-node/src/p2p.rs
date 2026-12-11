@@ -716,7 +716,8 @@ impl P2pRuntime {
     fn start(&self, key: Arc<DeviceKey>) -> std::io::Result<Running> {
         let opts = &self.inner.opts;
         let mut cfg = Config::new(&self.inner.device_id);
-        cfg.bind = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), opts.quic_port);
+        // Dual-stack: IPv4 and global IPv6 candidates on one port (N28).
+        cfg.bind = SocketAddr::new(IpAddr::from([0u16; 8]), opts.quic_port);
         let links = PeerLinks::start(cfg, key.clone())?;
         if opts.test_mode {
             links.on_stream(ECHO, PurposeLimits::default(), TestEcho);

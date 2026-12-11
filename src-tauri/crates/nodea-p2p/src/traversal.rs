@@ -54,6 +54,17 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub type SessionId = [u8; SESSION_ID_BYTES];
 
+/// `addr` with an IPv4-mapped IPv6 address (as a dual-stack socket reports
+/// an IPv4 peer) written as the IPv4 address it is.
+pub fn canonical(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(addr, |v4| SocketAddr::new(IpAddr::V4(v4), addr.port())),
+        IpAddr::V4(_) => addr,
+    }
+}
+
 /// Whether `addr` is a relay session's synthetic address.
 pub fn is_synthetic(addr: &SocketAddr) -> bool {
     match addr.ip() {
@@ -157,6 +168,9 @@ struct Shared {
 #[derive(Clone)]
 pub struct TraversalSocket {
     inner: Arc<dyn AsyncUdpSocket>,
+    /// The socket is IPv6 (dual-stack): IPv4 addresses go on the wire
+    /// IPv4-mapped, as quinn writes them on such a socket.
+    dual: bool,
     shared: Arc<Shared>,
 }
 
@@ -169,8 +183,10 @@ impl fmt::Debug for TraversalSocket {
 impl TraversalSocket {
     pub fn new(inner: Arc<dyn AsyncUdpSocket>) -> Self {
         let (injected_tx, injected_rx) = mpsc::unbounded_channel();
+        let dual = inner.local_addr().is_ok_and(|a| a.is_ipv6());
         Self {
             inner,
+            dual,
             shared: Arc::new(Shared {
                 stun: Mutex::default(),
                 registered: Mutex::default(),
@@ -181,10 +197,20 @@ impl TraversalSocket {
         }
     }
 
+    /// `addr` as this socket writes it: IPv4-mapped on a dual-stack socket.
+    fn on_wire(&self, addr: SocketAddr) -> SocketAddr {
+        match addr {
+            SocketAddr::V4(v4) if self.dual => {
+                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+            }
+            other => other,
+        }
+    }
+
     /// Send one datagram outside quinn (STUN, relay registrations).
     async fn send_raw(&self, to: SocketAddr, contents: &[u8]) -> io::Result<()> {
         let transmit = Transmit {
-            destination: to,
+            destination: self.on_wire(to),
             ecn: None,
             contents,
             segment_size: None,
@@ -434,8 +460,8 @@ impl TraversalSocket {
                     let synthetic = *relays.by_session.get(&session_id)?;
                     // Only from the relay this session uses (T16 on our side).
                     return match relays.by_synthetic.get(&synthetic).map(|r| &r.via) {
-                        Some(Via::Udp(relay)) if same_addr(relay, &from) => {
-                            Some((DATA_HEADER, synthetic))
+                        Some(Via::Udp(relay)) if canonical(*relay) == canonical(from) => {
+                            Some((DATA_HEADER, self.on_wire(synthetic)))
                         }
                         _ => None,
                     };
@@ -445,16 +471,6 @@ impl TraversalSocket {
         }
         Some((0, from))
     }
-}
-
-fn same_addr(a: &SocketAddr, b: &SocketAddr) -> bool {
-    let canon = |s: &SocketAddr| match s.ip() {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map_or(*s, |v4| SocketAddr::new(IpAddr::V4(v4), s.port())),
-        _ => *s,
-    };
-    canon(a) == canon(b)
 }
 
 async fn write_tcp_frame(w: &mut tokio::net::tcp::OwnedWriteHalf, frame: &[u8]) -> io::Result<()> {
@@ -484,7 +500,7 @@ impl AsyncUdpSocket for TraversalSocket {
         }
         let (session_id, via) = {
             let relays = self.shared.relays.lock().unwrap();
-            match relays.by_synthetic.get(&transmit.destination) {
+            match relays.by_synthetic.get(&canonical(transmit.destination)) {
                 Some(r) => (r.session_id, r.via.clone()),
                 // A session we left: the packet goes nowhere, as on a dead path.
                 None => return Ok(()),
@@ -501,7 +517,7 @@ impl AsyncUdpSocket for TraversalSocket {
             frame.extend_from_slice(chunk);
             match &via {
                 Via::Udp(relay) => self.inner.try_send(&Transmit {
-                    destination: *relay,
+                    destination: self.on_wire(*relay),
                     ecn: None,
                     contents: &frame,
                     segment_size: None,
@@ -526,7 +542,7 @@ impl AsyncUdpSocket for TraversalSocket {
                 let n = payload.len().min(bufs[0].len());
                 bufs[0][..n].copy_from_slice(&payload[..n]);
                 meta[0] = RecvMeta {
-                    addr: from,
+                    addr: self.on_wire(from),
                     len: n,
                     stride: n,
                     ecn: None,

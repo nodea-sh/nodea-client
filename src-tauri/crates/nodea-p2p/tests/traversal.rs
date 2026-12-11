@@ -264,3 +264,65 @@ async fn a_renewed_token_keeps_the_session_and_its_connection() {
     assert_eq!(echo(&a, b"two").await.unwrap(), b"two");
     assert_eq!(a.connection_id(B), connection);
 }
+
+/// A link on the dual-stack socket nodea-node binds (`[::]:port`, N28).
+fn start_dual(id: &str) -> PeerLinks {
+    let mut c = Config::new(id);
+    c.bind = "[::]:0".parse().unwrap();
+    c.relay_after = Duration::from_millis(100);
+    c.dial_timeout = Duration::from_secs(6);
+    PeerLinks::start(c, Arc::new(DeviceKey::ephemeral())).unwrap()
+}
+
+/// Dual-stack `a` and `b`; `a` may echo at `b`, which it knows at `addrs`.
+fn dual_pair(addrs: impl Fn(u16) -> Vec<SocketAddr>) -> (PeerLinks, PeerLinks) {
+    let a = start_dual(A);
+    let b = start_dual(B);
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let port = b.local_addr().unwrap().port();
+    a.add_candidates(B, CandidateSource::Lease, addrs(port), b.spki_sha256());
+    let _ = Box::leak(Box::new(b.allow_peer(AllowEntry {
+        peer_spki_sha256: a.spki_sha256(),
+        peer_device_id: A.into(),
+        purpose: ECHO.into(),
+        context_match: Vec::new(),
+        holder: "test".into(),
+    })));
+    (a, b)
+}
+
+#[tokio::test]
+async fn a_dual_stack_link_reaches_peers_over_ipv4_and_ipv6() {
+    for ip in ["127.0.0.1", "::1"] {
+        let ip: std::net::IpAddr = ip.parse().unwrap();
+        let (a, _b) = dual_pair(|port| vec![SocketAddr::new(ip, port)]);
+        assert_eq!(echo(&a, CANARY).await.unwrap(), CANARY, "over {ip}");
+        assert_ne!(medium(&a), Medium::Relay);
+    }
+}
+
+#[tokio::test]
+async fn a_dual_stack_link_finds_its_reflexive_address_and_its_relay_over_ipv4() {
+    let at = nodea_p2p::testing::test_reflector().await;
+    let (_hole, nowhere) = silent().await;
+    let (a, b) = dual_pair(|_| vec![nowhere]);
+    // The reflector saw an IPv4 address: written as one, never IPv4-mapped.
+    let port = a.local_addr().unwrap().port();
+    assert_eq!(
+        a.reflexive_address(at).await.unwrap(),
+        SocketAddr::from(([127, 0, 0, 1], port))
+    );
+
+    let relay = TestRelay::new(Mode::Forward);
+    let udp = relay.udp().await;
+    let (ra, rb) = tokio::join!(
+        a.join_relay(B, SESSION, &SESSION, Some(udp), None),
+        b.join_relay(A, SESSION, &SESSION, Some(udp), None),
+    );
+    assert!(traversal::is_synthetic(&ra.unwrap()));
+    rb.unwrap();
+    assert_eq!(echo(&a, CANARY).await.unwrap(), CANARY);
+    assert_eq!(medium(&a), Medium::Relay);
+    let seen = relay.seen.lock().unwrap().clone();
+    assert!(!seen.windows(CANARY.len()).any(|w| w == CANARY));
+}
