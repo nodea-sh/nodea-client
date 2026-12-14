@@ -64,7 +64,7 @@ export function SettingsPage() {
              control={<GhostButton onClick={revealCache} disabled={!cache}>Reveal</GhostButton>} />
       </div>
 
-      <LocalApiSection model={node.modelName} />
+      <LocalApiSection model={node.orgModelRef} />
 
       <AccountSection />
 
@@ -78,14 +78,24 @@ export function SettingsPage() {
 
 /* Settings › Local API (P2P project 2 §4.7, US-071): an OpenAI-compatible
  * API on 127.0.0.1 for apps on this computer, with the local token. */
-function LocalApiSection({ model }: { model?: string }) {
+function LocalApiSection({ model }: { model: string | null }) {
   const { view, error, setEnabled, regenerate } = useLocalApi()
   const [shown, setShown] = useState(false)
   const [kind, setKind] = useState<SnippetKind>('python')
   const [confirming, setConfirming] = useState(false)
   const [copied, setCopied] = useState<string | null>(null)
+  const [served, setServed] = useState<string | null>(null)
+
+  // The snippet names a model by its registry ref, as the API expects; one a
+  // device serves right now answers it, an enabled one not yet loaded may not.
+  useEffect(() => {
+    apiClient.getAvailableModels()
+      .then((models) => setServed(models[0] ?? null))
+      .catch(() => setServed(null))
+  }, [model])
 
   if (!view) return null
+  const modelRef = served ?? model ?? 'your-model'
 
   const copy = (what: string, text: string) => {
     navigator.clipboard.writeText(text).then(() => setCopied(what)).catch(console.error)
@@ -137,10 +147,10 @@ function LocalApiSection({ model }: { model?: string }) {
               </div>
               <pre data-testid="local-api-snippet"
                    className="overflow-x-auto whitespace-pre rounded-[8px] bg-[var(--n-bg,transparent)] p-3 text-[13px] leading-[1.5] text-[var(--n-text-2)]">
-                {snippet(kind, view.url!, shown ? view.token! : maskToken(view.token!), model ?? 'your-model')}
+                {snippet(kind, view.url!, shown ? view.token! : maskToken(view.token!), modelRef)}
               </pre>
               <div className="mt-3 flex justify-end">
-                <GhostButton onClick={() => copy('snippet', snippet(kind, view.url!, view.token!, model ?? 'your-model'))}>
+                <GhostButton onClick={() => copy('snippet', snippet(kind, view.url!, view.token!, modelRef))}>
                   {copied === 'snippet' ? 'Copied' : 'Copy snippet'}
                 </GhostButton>
               </div>

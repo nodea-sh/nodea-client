@@ -49,6 +49,20 @@ test.describe('Local API', () => {
     }
   })
 
+  test('the snippets name the model by its registry ref, which the API accepts', async ({ page }) => {
+    await page.goto('/settings?demo=true&phase=serving&localApi=on')
+    const snippet = page.getByTestId('local-api-snippet')
+    // A model some device serves now, as /v1/available-models reports it;
+    // not the loaded file's name, which the API answers with model_not_found.
+    await expect(snippet).toContainText('model="bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M"')
+    await expect(snippet).not.toContainText('llama-3.2-1b')
+  })
+
+  test('with no model in the organization the snippets show a placeholder', async ({ page }) => {
+    await page.goto('/settings?demo=true&phase=serving&localApi=on&models=none')
+    await expect(page.getByTestId('local-api-snippet')).toContainText('model="your-model"')
+  })
+
   test('Regenerate asks first, then replaces the token', async ({ page }) => {
     await page.goto('/settings?demo=true&localApi=on')
     const token = page.getByTestId('local-api-token')
