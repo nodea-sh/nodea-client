@@ -2104,8 +2104,13 @@ async fn reaper(inner: Weak<Inner>) {
             st.conns
                 .values()
                 .filter(|c| {
+                    // Only the side that dialed reaps (project 2 §7, N27): a
+                    // requester holds its connection to a leased provider,
+                    // which serves on grants and holds nothing itself. If the
+                    // dialer goes, QUIC's idle timeout still closes it here.
                     let held = c.device().is_some_and(|d| st.holds(&d));
-                    !held
+                    c.dialed_by_us
+                        && !held
                         && !c.busy()
                         && c.last_activity.lock().unwrap().elapsed() >= inner.cfg.idle_timeout
                 })

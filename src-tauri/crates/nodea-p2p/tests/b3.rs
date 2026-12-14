@@ -70,8 +70,13 @@ struct World {
 }
 
 fn start(id: &str) -> (PeerLinks, Arc<DeviceKey>) {
+    start_with(id, &|_| {})
+}
+
+fn start_with(id: &str, tweak: &dyn Fn(&mut Config)) -> (PeerLinks, Arc<DeviceKey>) {
     let mut cfg = Config::new(id);
     cfg.bind = "127.0.0.1:0".parse().unwrap();
+    tweak(&mut cfg);
     let key = Arc::new(DeviceKey::ephemeral());
     (PeerLinks::start(cfg, key.clone()).unwrap(), key)
 }
@@ -91,11 +96,16 @@ fn trust_for(ca: &TestCa, grants: &GrantKey, id: &str, key: &DeviceKey, cert: Ve
 /// Two certified devices of one org; `a` knows `b`'s address and key from
 /// the backend; `b` serves `echo/1` and `granted/1`.
 fn world() -> World {
+    world_with(&|_| {})
+}
+
+/// `world`, with both devices' configs changed by `tweak`.
+fn world_with(tweak: &dyn Fn(&mut Config)) -> World {
     let ca = TestCa::new();
     let grants = GrantKey::new();
     let handler = GrantedEcho::default();
     let node = |id: &str| {
-        let (links, key) = start(id);
+        let (links, key) = start_with(id, tweak);
         let cert = ca.issue_now(&key, id, ORG);
         links
             .set_trust(Some(trust_for(&ca, &grants, id, &key, cert.clone())))
@@ -171,6 +181,57 @@ async fn a_grant_opens_a_stream_without_an_allow_entry() {
     assert!(echoes(&mut s).await);
     assert_eq!(w.b.links.allow_entries(), 0);
     assert_eq!(w.b.links.certified_connections(), 1);
+}
+
+#[tokio::test]
+async fn a_leased_connection_stays_open_while_idle_on_both_ends() {
+    // Project 2 §7 (N27): the requester holds its connection to a leased
+    // device so its keep-alives keep the NAT mappings for the next request.
+    // The provider serves on a grant, with no allow entry, so nothing holds
+    // it there: it must not close a connection the peer dialed and holds.
+    let w = world_with(&|c| {
+        c.idle_timeout = Duration::from_secs(2);
+        c.keep_alive = Duration::from_millis(500);
+    });
+    w.a.links.add_candidates(
+        B,
+        CandidateSource::Lease,
+        vec![w.b.links.local_addr().unwrap()],
+        w.b.links.spki_sha256(),
+    );
+    let g = grant(&w, A, B, GRANTED, 60);
+    let mut s =
+        w.a.links
+            .open_stream_with_grant(B, GRANTED, vec![], g)
+            .await
+            .unwrap();
+    assert!(echoes(&mut s).await);
+    drop(s);
+    assert_eq!(w.b.links.allow_entries(), 0);
+
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(
+        w.a.links.connections(),
+        1,
+        "the requester holds it by the lease"
+    );
+    assert_eq!(
+        w.b.links.connections(),
+        1,
+        "the provider keeps the requester's connection"
+    );
+
+    // No lease names B any more: the requester reaps it, which closes it on
+    // both ends.
+    w.a.links.retain_candidates(CandidateSource::Lease, &[]);
+    for _ in 0..100 {
+        if w.a.links.connections() == 0 && w.b.links.connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(w.a.links.connections(), 0, "reaped once no lease holds it");
+    assert_eq!(w.b.links.connections(), 0, "closed on the provider too");
 }
 
 #[tokio::test]
