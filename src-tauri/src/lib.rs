@@ -3,6 +3,7 @@
 // `main.rs` is the Tauri shell on top: commands, tray and windows.
 pub mod device_id;
 pub mod devlog;
+pub mod local_api;
 pub mod private_file;
 pub mod token_store;
 pub mod updater;

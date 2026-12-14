@@ -185,6 +185,32 @@ async fn mdns_pins_are_not_used_for_purpose_streams() {
 }
 
 #[tokio::test]
+async fn lease_pins_open_purpose_streams() {
+    // Base revision 3.3: route lease targets (project 2) are backend-issued.
+    let a = start(config(A));
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let _allow = b.allow_peer(entry(&a, b""));
+    a.add_candidates(B, CandidateSource::Lease, vec![addr(&b)], b.spki_sha256());
+    assert!(a.open_stream(B, ECHO, vec![]).await.is_ok());
+}
+
+#[tokio::test]
+async fn clearing_project_candidates_keeps_a_leases() {
+    // Pool links clear their Project candidates when a pool ends; a lease
+    // for the same peer must survive that.
+    let a = start(config(A));
+    let b = start(config(B));
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    let _allow = b.allow_peer(entry(&a, b""));
+    a.add_candidates(B, CandidateSource::Lease, vec![addr(&b)], b.spki_sha256());
+    a.add_candidates(B, CandidateSource::Project, vec![addr(&b)], b.spki_sha256());
+    a.add_candidates(B, CandidateSource::Project, vec![], [0; 32]);
+    a.retain_candidates(CandidateSource::Project, &[]);
+    assert!(a.open_stream(B, ECHO, vec![]).await.is_ok());
+}
+
+#[tokio::test]
 async fn no_candidates() {
     let a = start(config(A));
     assert_eq!(
@@ -278,6 +304,39 @@ async fn keep_warm_reuses_one_connection() {
 }
 
 #[tokio::test]
+async fn a_redial_drops_the_links_state_and_a_holder_dials_a_new_connection() {
+    // Project 2 §4.7: a stage stream timed out on a link that still looked
+    // up; its state is forgotten at once and established again from scratch.
+    let (a, b) = pair();
+    let _allow = b.allow_peer(entry(&a, b"ctx"));
+    let _warm = a.keep_warm(B, "pool:test");
+    assert!(eventually(|| matches!(a.link_state(B), LinkState::Up { .. })).await);
+    let first = a.connection_id(B).unwrap();
+    let mut events = a.subscribe();
+
+    a.redial(B);
+    assert_eq!(a.link_state(B), LinkState::Unknown);
+    assert!(eventually(|| a.connection_id(B).is_some_and(|id| id != first)).await);
+    assert!(matches!(a.link_state(B), LinkState::Up { .. }));
+    let mut seen = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        seen.push(e.state);
+    }
+    assert!(
+        seen.iter().any(|s| matches!(s, LinkState::Up { .. })),
+        "{seen:?}"
+    );
+    a.open_stream(B, ECHO, b"ctx".to_vec()).await.unwrap();
+}
+
+#[tokio::test]
+async fn redialing_a_peer_without_a_connection_does_nothing() {
+    let (a, _b) = pair();
+    a.redial(B);
+    assert_eq!(a.link_state(B), LinkState::Unknown);
+}
+
+#[tokio::test]
 async fn an_unheld_idle_connection_is_closed_and_a_warm_one_is_not() {
     let mut ca = config(A);
     ca.idle_timeout = Duration::from_secs(2);
@@ -305,6 +364,43 @@ async fn an_unheld_idle_connection_is_closed_and_a_warm_one_is_not() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(a.connections(), 0, "closed by the idle reaper");
+}
+
+#[tokio::test]
+async fn a_connection_to_a_leased_device_stays_open_while_idle() {
+    // Project 2 §7 (N27): its keep-alives hold the NAT mappings for the
+    // lease's next request; once no lease names the device, it is reaped.
+    let mut ca = config(A);
+    ca.idle_timeout = Duration::from_secs(2);
+    ca.keep_alive = Duration::from_millis(500);
+    let a = start(ca);
+    let mut cb = config(B);
+    cb.idle_timeout = Duration::from_secs(2);
+    cb.keep_alive = Duration::from_millis(500);
+    let b = start(cb);
+    b.on_stream(ECHO, PurposeLimits::default(), Echo);
+    a.add_candidates(B, CandidateSource::Lease, vec![addr(&b)], b.spki_sha256());
+    let _allow = b.allow_peer(entry(&a, b""));
+
+    let mut s = a.open_stream(B, ECHO, Vec::new()).await.unwrap();
+    s.write_frame(b"hello").await.unwrap();
+    assert_eq!(s.read_frame().await.unwrap().unwrap(), b"hello");
+    drop(s);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(a.connections(), 1, "held by the lease");
+
+    a.retain_candidates(CandidateSource::Lease, &[]);
+    for _ in 0..100 {
+        if a.connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        a.connections(),
+        0,
+        "closed by the idle reaper once no lease names the peer"
+    );
 }
 
 #[tokio::test]

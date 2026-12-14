@@ -20,7 +20,7 @@ test.describe('Settings Page', () => {
 
   test('should show Share compute and Model cache rows', async ({ page }) => {
     await expect(page.getByText('Share compute')).toBeVisible()
-    await expect(page.getByRole('switch')).toBeVisible()
+    await expect(page.getByRole('switch', { name: 'Share compute' })).toBeVisible()
 
     await expect(page.getByText('Model cache')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Reveal' })).toBeVisible()

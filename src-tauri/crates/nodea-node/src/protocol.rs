@@ -13,8 +13,10 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, DiscoveryKey, LoadShard, P2pTestCommand, PeerCandidates, PoolLinks,
-    PoolPlacement, PoolRole, ProbeRequest, StageForward, StageTransport, StreamEventsResponse,
+    stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, LocalChatEvent,
+    OrgPolicy, P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole,
+    ProbeRequest, PunchRequest, RelaySession, RouteLease, StageForward, StageTransport,
+    StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -123,6 +125,30 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::PoolLinks(links)) => {
             ServerAction::P2p(P2pMessage::PoolLinks(links))
         }
+        Some(stream_events_response::Msg::DeviceCert(cert)) => {
+            ServerAction::P2p(P2pMessage::DeviceCert(cert))
+        }
+        Some(stream_events_response::Msg::PeerRevocations(revocations)) => {
+            ServerAction::P2p(P2pMessage::PeerRevocations(revocations))
+        }
+        Some(stream_events_response::Msg::RouteLease(lease)) => {
+            ServerAction::P2p(P2pMessage::RouteLease(lease))
+        }
+        Some(stream_events_response::Msg::LeaseWithdraw(withdraw)) => {
+            ServerAction::P2p(P2pMessage::LeaseWithdraw(withdraw))
+        }
+        Some(stream_events_response::Msg::LocalChatEvent(event)) => {
+            ServerAction::P2p(P2pMessage::LocalChatEvent(event))
+        }
+        Some(stream_events_response::Msg::OrgPolicy(policy)) => {
+            ServerAction::P2p(P2pMessage::OrgPolicy(policy))
+        }
+        Some(stream_events_response::Msg::PunchRequest(punch)) => {
+            ServerAction::P2p(P2pMessage::PunchRequest(punch))
+        }
+        Some(stream_events_response::Msg::RelaySession(relay)) => {
+            ServerAction::P2p(P2pMessage::RelaySession(relay))
+        }
         Some(stream_events_response::Msg::P2pTestCommand(command)) => {
             ServerAction::P2p(P2pMessage::TestCommand(command))
         }
@@ -139,6 +165,23 @@ pub enum P2pMessage {
     ProbeRequest(ProbeRequest),
     /// P2P project 1: this member's hops in a pool (its spec §4.2).
     PoolLinks(PoolLinks),
+    /// Base B3 (appendix A): this device's certificate and the trust to
+    /// verify peers with, and the org's revoked serials.
+    DeviceCert(DeviceCert),
+    PeerRevocations(PeerRevocations),
+    /// P2P project 2 (its spec §4.1): where to send requests for a model,
+    /// and the end of such a lease.
+    RouteLease(RouteLease),
+    LeaseWithdraw(LeaseWithdraw),
+    /// P2P project 2 §4.5: nodea's answer to a local endpoint request it
+    /// serves.
+    LocalChatEvent(LocalChatEvent),
+    /// P2P project 2 §5.2: the org's private-mode policy.
+    OrgPolicy(OrgPolicy),
+    /// P2P project 2 §7 (P2.7): dial a peer beyond the LAN, or reach it
+    /// through the blind relay.
+    PunchRequest(PunchRequest),
+    RelaySession(RelaySession),
     TestCommand(P2pTestCommand),
 }
 

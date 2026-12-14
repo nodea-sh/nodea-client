@@ -9,6 +9,8 @@ pub enum Medium {
     Ethernet,
     Wifi,
     Thunderbolt,
+    /// Project 2 §7: through a blind relay session.
+    Relay,
     Other,
 }
 
@@ -18,6 +20,7 @@ impl Medium {
             Medium::Ethernet => "ethernet",
             Medium::Wifi => "wifi",
             Medium::Thunderbolt => "thunderbolt",
+            Medium::Relay => "relay",
             Medium::Other => "other",
         }
     }
@@ -144,6 +147,9 @@ pub fn local_ip_towards(remote: SocketAddr) -> Option<IpAddr> {
 
 /// The medium of the interface a link to `remote` leaves through.
 pub fn medium_towards(remote: SocketAddr, ifaces: &[LocalInterface]) -> Medium {
+    if crate::traversal::is_synthetic(&remote) {
+        return Medium::Relay;
+    }
     local_ip_towards(remote)
         .and_then(|ip| ifaces.iter().find(|i| i.ip == ip))
         .map(|i| i.medium)

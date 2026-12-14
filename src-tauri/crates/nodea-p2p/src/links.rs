@@ -1,17 +1,25 @@
 //! `PeerLinks` (§5.4): one QUIC endpoint per device, a connection cache keyed
 //! by peer device id, the duplicate rule, stream headers and accepts, allow
 //! entries, the purposes registry and the limits of §5.5.
+//!
+//! B3 (appendix A, revision 3.2), all additive and inert until `set_trust`:
+//! verifier path 2 (CA certificate, same org, not revoked), streams accepted
+//! on a signed grant, revocation lists, and an offline mode in which only
+//! path 1 (pinned keys and allow entries) is dropped.
 
 use crate::allow::{AllowEntry, AllowTable};
 use crate::codes;
 use crate::frame::{self, FrameError, HEADER_MAX};
+use crate::grant::{self, Grant};
 use crate::keystore::{hex, DeviceKey};
 use crate::netinfo::{self, Medium};
+use crate::pki::{PeerCert, Trust};
 use crate::proof;
 use crate::seal::{hour_now, DiscoveryKey};
 use crate::tls;
+use crate::traversal::{self, TraversalSocket};
 use nodea_proto::{StreamAccept, StreamHeader};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -45,6 +53,9 @@ pub struct Config {
     pub dial_timeout: Duration,
     /// Delay between parallel dial attempts (§5.4).
     pub dial_stagger: Duration,
+    /// Project 2 §7: how long a dial tries direct paths before it also tries
+    /// the peer's blind relay session, if it has one.
+    pub relay_after: Duration,
 }
 
 impl Config {
@@ -63,6 +74,7 @@ impl Config {
             keep_alive: Duration::from_secs(10),
             dial_timeout: Duration::from_secs(10),
             dial_stagger: Duration::from_millis(250),
+            relay_after: Duration::from_millis(1500),
         }
     }
 }
@@ -75,12 +87,22 @@ pub enum CandidateSource {
     Backend,
     /// A project message such as project 1's `PoolLinks`.
     Project,
+    /// A route lease target (project 2 §4.1; base revision 3.3): kept apart
+    /// from `Project` so pool links clearing theirs never clears a lease's.
+    Lease,
     /// A sealed mDNS announcement (§6.4).
     Mdns,
 }
 
 impl CandidateSource {
     fn pins_purpose_streams(self) -> bool {
+        !matches!(self, CandidateSource::Mdns)
+    }
+
+    /// B3: whether a certificate naming the dialed device may stand in for
+    /// a pin from this source. Never for mDNS: a pair found only there must
+    /// match the announced key (base §6.4, revision 3.2).
+    fn certificate_stands_in(self) -> bool {
         !matches!(self, CandidateSource::Mdns)
     }
 }
@@ -193,6 +215,14 @@ pub trait StreamHandler: Send + Sync + 'static {
     /// §5.2 code to refuse with, usually `scope_refused`.
     fn check(&self, entry: Option<&AllowEntry>, header: &StreamHeader) -> Result<(), u32>;
 
+    /// Accept or refuse a stream that carries a valid grant (B3) instead of
+    /// matching an allow entry: the grant's signature, org, devices, purpose
+    /// and times are already checked; check its scope against live state
+    /// here. Purposes that don't take grants keep this default refusal.
+    fn check_grant(&self, _grant: &Grant, _header: &StreamHeader) -> Result<(), u32> {
+        Err(codes::GRANT_INVALID)
+    }
+
     /// Serve an accepted stream. If the entry is withdrawn meanwhile, this
     /// future is dropped and the stream reset with `withdrawn`.
     fn serve<'a>(&'a self, stream: &'a mut PeerStream) -> BoxFuture<'a>;
@@ -205,6 +235,10 @@ pub struct PeerStream {
     pub purpose: String,
     pub context: Vec<u8>,
     pub entry: Option<AllowEntry>,
+    /// The grant the stream was accepted on (B3), when not on an entry.
+    pub grant: Option<Grant>,
+    /// The peer's verified CA certificate (B3 path 2), if it has one.
+    pub peer_cert: Option<PeerCert>,
     pub send: quinn::SendStream,
     pub recv: quinn::RecvStream,
     pub max_frame: usize,
@@ -323,6 +357,11 @@ struct Conn {
     conn: quinn::Connection,
     id: usize,
     peer_spki: [u8; 32],
+    /// Verifier path 2: the peer's certificate, verified at the handshake.
+    cert: Option<PeerCert>,
+    /// When the CA certificate we presented on this connection expires;
+    /// None if we presented a self-signed one (no trust yet).
+    presented_until_ms: Option<i64>,
     dialed_by_us: bool,
     device: Mutex<Option<DeviceId>>,
     /// Accepted streams open on it.
@@ -345,6 +384,17 @@ impl Conn {
     fn busy(&self) -> bool {
         self.incoming.load(Ordering::SeqCst) + self.outgoing.load(Ordering::SeqCst) > 0
     }
+
+    /// Path 2 holds now: a CA certificate still valid at `now_ms`.
+    fn certified_at(&self, now_ms: i64) -> bool {
+        self.cert.as_ref().is_some_and(|c| c.not_after_ms > now_ms)
+    }
+
+    /// Both ends were certified when the connection was made, and both
+    /// certificates are still valid: a grant stream can be accepted on it.
+    fn carries_grants_at(&self, now_ms: i64) -> bool {
+        self.certified_at(now_ms) && self.presented_until_ms.is_some_and(|t| t > now_ms)
+    }
 }
 
 enum Auth {
@@ -360,18 +410,42 @@ struct Registered {
 
 struct Accepted {
     entry_id: Option<u64>,
+    /// When the stream's grant expires (unix seconds), for offline mode.
+    grant_exp: Option<i64>,
     reset: watch::Sender<Option<u32>>,
 }
 
 /// Per source: addresses and the key to pin.
 type Candidates = HashMap<CandidateSource, (Vec<SocketAddr>, [u8; 32])>;
 
-/// What authorising a stream found: the handler, its limits, the entry.
+/// What authorising a stream found: the handler, its limits, and the entry
+/// or the grant it was accepted on.
 type Authorised = (
     Arc<dyn StreamHandler>,
     PurposeLimits,
     Option<(u64, AllowEntry)>,
+    Option<Grant>,
 );
+
+/// A peer certificate this device saw on a link, for `CertificateReport`
+/// (project 2 §6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenCertificate {
+    pub serial: Vec<u8>,
+    pub device_id: DeviceId,
+    pub cert_sha256: [u8; 32],
+    pub seen_at_ms: i64,
+}
+
+/// At most this many unreported certificates are kept (the backend takes
+/// 256 per report).
+const SEEN_MAX: usize = 256;
+/// Project 2 §7: how long after the peer's punch a dial to a punched
+/// address starts, and how long a punch is remembered for dials.
+const PUNCH_SETTLE: Duration = Duration::from_millis(50);
+const PUNCH_MEMORY: Duration = Duration::from_secs(10);
+/// How many reported certificate hashes are remembered to report each once.
+const REPORTED_MAX: usize = 4096;
 
 #[derive(Default)]
 struct State {
@@ -388,12 +462,44 @@ struct State {
     org_key: Option<DiscoveryKey>,
     suspended: bool,
     shutting_down: bool,
+    trust: Option<Arc<Trust>>,
+    revoked: HashSet<Vec<u8>>,
+    /// Backend gone with B3 trust: path 1 dropped, path 2 kept (rev 3.2).
+    offline: bool,
+    seen: Vec<SeenCertificate>,
+    reported: HashSet<[u8; 32]>,
+    /// Project 2 §7: per peer, the addresses punched and when (dials to
+    /// them wait for it), and its blind relay session.
+    punches: HashMap<DeviceId, (Vec<SocketAddr>, Instant)>,
+    relays: HashMap<DeviceId, PeerRelay>,
+}
+
+impl State {
+    /// Whether something keeps the connection to `peer` open while idle: an
+    /// allow entry, a warm guard, or a route lease naming the peer (project 2
+    /// §7: its keep-alives hold the NAT mappings, so the next request needs
+    /// no new punch).
+    fn holds(&self, peer: &str) -> bool {
+        self.allow.any_for_peer(peer)
+            || self.warm.get(peer).is_some_and(|w| !w.is_empty())
+            || self
+                .candidates
+                .get(peer)
+                .is_some_and(|c| c.contains_key(&CandidateSource::Lease))
+    }
+}
+
+/// A peer's blind relay session: its synthetic address once registered.
+struct PeerRelay {
+    session_id: traversal::SessionId,
+    synthetic: Option<SocketAddr>,
 }
 
 struct Inner {
     cfg: Config,
     key: Arc<DeviceKey>,
     endpoint: quinn::Endpoint,
+    socket: TraversalSocket,
     transport: Arc<quinn::TransportConfig>,
     state: Mutex<State>,
     events: broadcast::Sender<LinkEvent>,
@@ -407,20 +513,48 @@ pub struct PeerLinks {
     inner: Arc<Inner>,
 }
 
+/// The link's UDP socket. The unspecified IPv6 address binds dual-stack, so
+/// one port speaks IPv4 and IPv6 (project 2 §7, N28); on a host without
+/// IPv6 it falls back to IPv4 alone.
+fn bind_link_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    match addr {
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            let dual = || -> std::io::Result<std::net::UdpSocket> {
+                use socket2::{Domain, Protocol, Socket, Type};
+                let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+                socket.set_only_v6(false)?;
+                socket.bind(&addr.into())?;
+                Ok(socket.into())
+            };
+            dual().or_else(|_| {
+                std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()))
+            })
+        }
+        _ => std::net::UdpSocket::bind(addr),
+    }
+}
+
 impl PeerLinks {
     /// Bind the endpoint and start accepting. Must run inside a tokio runtime.
     pub fn start(cfg: Config, key: Arc<DeviceKey>) -> std::io::Result<Self> {
         let transport = Arc::new(transport_config(&cfg));
-        let server_crypto = tls::server_config(&key)
-            .map_err(|e| std::io::Error::other(format!("TLS config: {e}")))?;
-        let mut server = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
-        server.transport_config(transport.clone());
-        let endpoint = quinn::Endpoint::server(server, cfg.bind)?;
+        let server = quic_server_config(&key, &transport, None)?;
+        // Project 2 §7: STUN, hole punches and the blind relay share the
+        // QUIC port, so the NAT mapping a peer dials is the link's own.
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        let socket = TraversalSocket::new(runtime.wrap_udp_socket(bind_link_socket(cfg.bind)?)?);
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            Arc::new(socket.clone()),
+            runtime,
+        )?;
         let (events, _) = broadcast::channel(256);
         let inner = Arc::new(Inner {
             cfg,
             key,
             endpoint,
+            socket,
             transport,
             state: Mutex::new(State::default()),
             events,
@@ -429,6 +563,7 @@ impl PeerLinks {
         });
         tokio::spawn(accept_loop(Arc::downgrade(&inner), inner.endpoint.clone()));
         tokio::spawn(reaper(Arc::downgrade(&inner)));
+        tokio::spawn(b3_watch(Arc::downgrade(&inner)));
         Ok(Self { inner })
     }
 
@@ -445,6 +580,125 @@ impl PeerLinks {
         self.inner.endpoint.local_addr()
     }
 
+    /// Project 2 §7: the link socket's address as the reflector sees it,
+    /// its reflexive candidate.
+    pub async fn reflexive_address(&self, reflector: SocketAddr) -> std::io::Result<SocketAddr> {
+        self.inner.socket.reflexive_address(reflector).await
+    }
+
+    /// Project 2 §7 (`PunchRequest`): at `at`, send hole punches to `addrs`,
+    /// `peer`'s punch candidates, to open this side's NAT towards them;
+    /// again 100 and 250 ms later. Dials to those addresses wait for it.
+    pub fn punch(&self, peer: &str, addrs: Vec<SocketAddr>, at: Instant) {
+        if addrs.is_empty() {
+            return;
+        }
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .punches
+            .insert(peer.to_string(), (addrs.clone(), at));
+        let socket = self.inner.socket.clone();
+        tokio::spawn(async move {
+            for offset in [0u64, 100, 250] {
+                tokio::time::sleep_until((at + Duration::from_millis(offset)).into()).await;
+                for addr in &addrs {
+                    let _ = socket.punch(*addr).await;
+                }
+            }
+        });
+    }
+
+    /// Project 2 §7: a relay session with `peer` is on its way (its
+    /// endpoints are still being resolved): a dial that starts now waits for
+    /// it after `relay_after` instead of ruling the relay out. `join_relay`
+    /// completes it, or drops it if the join fails.
+    pub fn expect_relay(&self, peer: &str, session_id: traversal::SessionId) {
+        let mut st = self.inner.state.lock().unwrap();
+        if st.relays.get(peer).map(|r| r.session_id) != Some(session_id) {
+            let previous = st.relays.insert(
+                peer.to_string(),
+                PeerRelay {
+                    session_id,
+                    synthetic: None,
+                },
+            );
+            if let Some(old) = previous {
+                self.inner.socket.remove_relay(&old.session_id);
+            }
+        }
+    }
+
+    /// Project 2 §7 (`RelaySession`): join `peer`'s blind relay session over
+    /// UDP, or over TCP if UDP gets no answer. Dials to `peer` then also try
+    /// the relay after `relay_after`; a connection the peer makes through it
+    /// is accepted like any other. Replaces the peer's previous session; a
+    /// new token for the same session renews it in place.
+    pub async fn join_relay(
+        &self,
+        peer: &str,
+        session_id: traversal::SessionId,
+        token: &[u8],
+        udp: Option<SocketAddr>,
+        tcp: Option<SocketAddr>,
+    ) -> std::io::Result<SocketAddr> {
+        let current = {
+            let st = self.inner.state.lock().unwrap();
+            st.relays
+                .get(peer)
+                .filter(|r| r.session_id == session_id)
+                .and_then(|r| r.synthetic)
+        };
+        if let Some(synthetic) = current {
+            if self.inner.socket.renew_relay(&session_id, token).await {
+                return Ok(synthetic);
+            }
+        }
+        self.expect_relay(peer, session_id);
+        let mut joined = Err(std::io::Error::other("no relay endpoint"));
+        if let Some(relay) = udp {
+            joined = self.inner.socket.relay_udp(session_id, token, relay).await;
+        }
+        if joined.is_err() {
+            if let Some(relay) = tcp {
+                joined = self.inner.socket.relay_tcp(session_id, token, relay).await;
+            }
+        }
+        let mut st = self.inner.state.lock().unwrap();
+        match (&joined, st.relays.get_mut(peer)) {
+            (Ok(synthetic), Some(r)) if r.session_id == session_id => {
+                r.synthetic = Some(*synthetic);
+            }
+            (Err(_), Some(r)) if r.session_id == session_id => {
+                st.relays.remove(peer);
+            }
+            _ => {}
+        }
+        joined
+    }
+
+    /// Leave `peer`'s blind relay session (the org no longer allows it).
+    pub fn leave_relay(&self, peer: &str) {
+        let removed = self.inner.state.lock().unwrap().relays.remove(peer);
+        if let Some(r) = removed {
+            self.inner.socket.remove_relay(&r.session_id);
+        }
+    }
+
+    /// Peers with a registered blind relay session.
+    pub fn relayed_peers(&self) -> Vec<DeviceId> {
+        let st = self.inner.state.lock().unwrap();
+        let mut peers: Vec<_> = st
+            .relays
+            .iter()
+            .filter(|(_, r)| r.synthetic.is_some())
+            .map(|(p, _)| p.clone())
+            .collect();
+        peers.sort();
+        peers
+    }
+
     /// Open a stream to `peer` for `purpose`, dialing or reusing a
     /// connection. Returns after the peer's StreamAccept{ok}.
     pub async fn open_stream(
@@ -453,15 +707,35 @@ impl PeerLinks {
         purpose: &str,
         context: Vec<u8>,
     ) -> Result<OpenedStream, LinkError> {
+        self.open_stream_with_grant(peer, purpose, context, Vec::new())
+            .await
+    }
+
+    /// [`open_stream`](Self::open_stream) carrying a grant from the backend
+    /// in `StreamHeader.grant` (B3): the peer accepts it without an allow
+    /// entry if this device has a CA certificate and the grant is valid.
+    pub async fn open_stream_with_grant(
+        &self,
+        peer: &str,
+        purpose: &str,
+        context: Vec<u8>,
+        grant: Vec<u8>,
+    ) -> Result<OpenedStream, LinkError> {
         let probe = purpose == PROBE;
-        let conn = self.inner.connection(peer, probe).await?;
-        match self.open_on(&conn, purpose, context.clone()).await {
+        let mut conn = self.inner.connection(peer, probe).await?;
+        if !grant.is_empty() {
+            conn = self.inner.renewed_for_grants(conn, peer).await?;
+        }
+        match self
+            .open_on(&conn, purpose, context.clone(), grant.clone())
+            .await
+        {
             // Both devices dialed and the peer closed this one as the
             // duplicate (§5.1) before it saw our stream: the stream never
             // opened, so open it on the connection that was kept.
             Err(LinkError::Unreachable(_)) if closed_as_duplicate(&conn) => {
                 let kept = self.inner.kept_instead_of(&conn, peer, probe).await?;
-                self.open_on(&kept, purpose, context).await
+                self.open_on(&kept, purpose, context, grant).await
             }
             other => other,
         }
@@ -472,6 +746,7 @@ impl PeerLinks {
         conn: &Arc<Conn>,
         purpose: &str,
         context: Vec<u8>,
+        grant: Vec<u8>,
     ) -> Result<OpenedStream, LinkError> {
         let inner = &self.inner;
         let probe = purpose == PROBE;
@@ -500,7 +775,7 @@ impl PeerLinks {
             context,
             from_device_id: inner.cfg.device_id.clone(),
             org_proof,
-            grant: Vec::new(),
+            grant,
         };
         frame::write_msg(&mut send, &header)
             .await
@@ -636,6 +911,26 @@ impl PeerLinks {
             .unwrap_or(LinkState::Unknown)
     }
 
+    /// Close the connection to `peer` and forget its state, so the link is
+    /// established again from scratch: a holder (`keep_warm`) dials a new
+    /// one, and the dial's outcome is the link's next state. For a stream
+    /// that timed out on a link that still looked up (P2P project 1 §4.7):
+    /// until the idle timeout the old connection would keep reporting up.
+    pub fn redial(&self, peer: &str) {
+        let conn = {
+            let mut st = self.inner.state.lock().unwrap();
+            let Some(id) = st.by_device.remove(peer) else {
+                return;
+            };
+            let conn = st.conns.remove(&id);
+            self.inner.emit(&mut st, peer, LinkState::Unknown);
+            conn
+        };
+        if let Some(c) = conn {
+            c.conn.close(codes::varint(codes::NONE), b"redial");
+        }
+    }
+
     /// Some peer is unreachable because the OS refused local-network access
     /// (macOS Local Network privacy), so the user can be told how to allow it.
     pub fn os_denied(&self) -> bool {
@@ -678,7 +973,107 @@ impl PeerLinks {
     }
 
     pub fn resume(&self) {
-        self.inner.state.lock().unwrap().suspended = false;
+        let mut st = self.inner.state.lock().unwrap();
+        st.suspended = false;
+        st.offline = false;
+    }
+
+    /// The backend has been gone too long, with B3 trust (revision 3.2):
+    /// like [`suspend`](Self::suspend) for path 1 (every allow entry dropped,
+    /// connections without a valid CA certificate closed), but certified
+    /// connections and grant streams stay until the certificate or the grant
+    /// expires on the corrected clock. Ended by `resume`.
+    pub fn go_offline(&self) {
+        let ids = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.offline = true;
+            st.allow.ids()
+        };
+        for id in ids {
+            self.inner.withdraw(id);
+        }
+        let now = self.inner.now_ms();
+        let uncertified: Vec<Arc<Conn>> = {
+            let st = self.inner.state.lock().unwrap();
+            st.conns
+                .values()
+                .filter(|c| !c.certified_at(now))
+                .cloned()
+                .collect()
+        };
+        for c in uncertified {
+            c.conn.close(
+                codes::varint(codes::WITHDRAWN),
+                codes::name(codes::WITHDRAWN).as_bytes(),
+            );
+        }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.inner.state.lock().unwrap().offline
+    }
+
+    /// Our CA certificate, the roots, grant keys and the corrected clock
+    /// (B3); None turns path 2 and grants off. New connections present the
+    /// certificate; existing ones keep what they negotiated.
+    pub fn set_trust(&self, trust: Option<Trust>) -> std::io::Result<()> {
+        let trust = trust.map(Arc::new);
+        let presented = trust.as_ref().map(|t| t.own_cert().clone());
+        let server =
+            quic_server_config(&self.inner.key, &self.inner.transport, presented.as_ref())?;
+        self.inner.endpoint.set_server_config(Some(server));
+        self.inner.state.lock().unwrap().trust = trust;
+        Ok(())
+    }
+
+    pub fn trust(&self) -> Option<Arc<Trust>> {
+        self.inner.state.lock().unwrap().trust.clone()
+    }
+
+    /// The org's whole revocation list (`PeerRevocations`): connections to a
+    /// revoked certificate close at once with `revoked`, and no new one is
+    /// accepted.
+    pub fn set_revocations(&self, serials: Vec<Vec<u8>>) {
+        let revoked: Vec<Arc<Conn>> = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.revoked = serials
+                .into_iter()
+                .map(|s| s.into_iter().skip_while(|b| *b == 0).collect())
+                .collect();
+            st.conns
+                .values()
+                .filter(|c| {
+                    c.cert
+                        .as_ref()
+                        .is_some_and(|p| st.revoked.contains(&p.serial))
+                })
+                .cloned()
+                .collect()
+        };
+        for c in revoked {
+            c.conn.close(
+                codes::varint(codes::REVOKED),
+                codes::name(codes::REVOKED).as_bytes(),
+            );
+        }
+    }
+
+    /// Peer certificates seen since the last call, each reported once.
+    pub fn take_seen_certificates(&self) -> Vec<SeenCertificate> {
+        let mut st = self.inner.state.lock().unwrap();
+        let seen = std::mem::take(&mut st.seen);
+        if st.reported.len() + seen.len() > REPORTED_MAX {
+            st.reported.clear();
+        }
+        st.reported.extend(seen.iter().map(|c| c.cert_sha256));
+        seen
+    }
+
+    /// Live connections whose peer passed verifier path 2.
+    pub fn certified_connections(&self) -> usize {
+        let now = self.inner.now_ms();
+        let st = self.inner.state.lock().unwrap();
+        st.conns.values().filter(|c| c.certified_at(now)).count()
     }
 
     pub fn is_suspended(&self) -> bool {
@@ -700,7 +1095,7 @@ impl PeerLinks {
     pub fn release_if_unheld(&self, peer: &str) {
         let conn = {
             let st = self.inner.state.lock().unwrap();
-            if st.allow.any_for_peer(peer) || st.warm.get(peer).is_some_and(|w| !w.is_empty()) {
+            if st.holds(peer) {
                 return;
             }
             st.by_device
@@ -724,8 +1119,10 @@ impl PeerLinks {
                 .and_then(|id| st.conns.get(id))
                 .cloned()
         }?;
-        let medium =
-            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        let medium = netinfo::medium_towards(
+            traversal::canonical(conn.conn.remote_address()),
+            &netinfo::local_interfaces(),
+        );
         Some((conn.peer_spki, conn.conn.rtt(), medium))
     }
 
@@ -758,6 +1155,18 @@ impl PeerLinks {
             .get(peer)
             .copied()
     }
+}
+
+fn quic_server_config(
+    key: &DeviceKey,
+    transport: &Arc<quinn::TransportConfig>,
+    presented: Option<&rustls::pki_types::CertificateDer<'static>>,
+) -> std::io::Result<quinn::ServerConfig> {
+    let crypto = tls::server_config_with(key, presented)
+        .map_err(|e| std::io::Error::other(format!("TLS config: {e}")))?;
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    server.transport_config(transport.clone());
+    Ok(server)
 }
 
 fn transport_config(cfg: &Config) -> quinn::TransportConfig {
@@ -807,6 +1216,14 @@ fn stream_reset_code(e: &FrameError) -> Option<u32> {
 }
 
 impl Inner {
+    /// The corrected clock when there is trust, else the system clock.
+    fn now_ms(&self) -> i64 {
+        match self.state.lock().unwrap().trust.as_ref() {
+            Some(t) => t.now_ms(),
+            None => crate::pki::Clock::System.now_ms(),
+        }
+    }
+
     fn emit(&self, st: &mut State, peer: &str, state: LinkState) {
         if st.links.get(peer) == Some(&state) {
             return;
@@ -848,8 +1265,7 @@ impl Inner {
                 .map(|a| a.reset.clone())
                 .collect();
             let peer = entry.peer_device_id;
-            let held =
-                st.allow.any_for_peer(&peer) || st.warm.get(&peer).is_some_and(|w| !w.is_empty());
+            let held = st.holds(&peer);
             let conn = if held {
                 None
             } else {
@@ -895,14 +1311,16 @@ impl Inner {
         }
     }
 
-    /// Pin and addresses for a dial to `peer`. Purpose streams take pins only
-    /// from the backend or a project; probes take any, preferring those.
-    fn dial_target(&self, peer: &str, probe: bool) -> Option<(Vec<SocketAddr>, [u8; 32])> {
+    /// Pin and addresses for a dial to `peer`, and whether a certificate may
+    /// stand in for the pin. Purpose streams take pins only from the backend
+    /// or a project; probes take any, preferring those.
+    fn dial_target(&self, peer: &str, probe: bool) -> Option<(Vec<SocketAddr>, [u8; 32], bool)> {
         let st = self.state.lock().unwrap();
         let by_source = st.candidates.get(peer)?;
         let order = [
             CandidateSource::Backend,
             CandidateSource::Project,
+            CandidateSource::Lease,
             CandidateSource::Mdns,
         ];
         let pin_source = order
@@ -916,7 +1334,7 @@ impl Inner {
                 addrs.extend(a.iter().copied());
             }
         }
-        Some((addrs, pin))
+        Some((addrs, pin, pin_source.certificate_stands_in()))
     }
 
     /// The connection to `peer` the duplicate rule kept instead of `lost`.
@@ -929,10 +1347,10 @@ impl Inner {
         peer: &str,
         probe: bool,
     ) -> Result<Arc<Conn>, LinkError> {
-        if let Some((_, pin)) = self.dial_target(peer, probe) {
+        if let Some((_, pin, certs)) = self.dial_target(peer, probe) {
             let until = Instant::now() + self.cfg.accept_timeout;
             while Instant::now() < until {
-                if let Some(c) = self.usable(peer, &pin).filter(|c| c.id != lost.id) {
+                if let Some(c) = self.usable(peer, &pin, certs).filter(|c| c.id != lost.id) {
                     return Ok(c);
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -941,10 +1359,32 @@ impl Inner {
         self.connection(peer, probe).await
     }
 
-    fn usable(&self, peer: &str, pin: &[u8; 32]) -> Option<Arc<Conn>> {
+    /// A connection made before we (or the peer) had a CA certificate, or
+    /// whose certificates have since expired, can't carry a grant stream:
+    /// the peer checks the certificate it saw at the handshake. When nothing
+    /// runs on it, close it and dial a fresh one; otherwise use it as it is.
+    async fn renewed_for_grants(
+        self: &Arc<Self>,
+        conn: Arc<Conn>,
+        peer: &str,
+    ) -> Result<Arc<Conn>, LinkError> {
+        let has_trust = self.state.lock().unwrap().trust.is_some();
+        if !has_trust || conn.carries_grants_at(self.now_ms()) || conn.busy() {
+            return Ok(conn);
+        }
+        conn.conn.close(codes::varint(codes::NONE), b"renew");
+        self.connection(peer, false).await
+    }
+
+    fn usable(&self, peer: &str, pin: &[u8; 32], certs: bool) -> Option<Arc<Conn>> {
         let st = self.state.lock().unwrap();
         let conn = st.by_device.get(peer).and_then(|id| st.conns.get(id))?;
-        (conn.peer_spki == *pin
+        let certified = certs
+            && conn
+                .cert
+                .as_ref()
+                .is_some_and(|c| c.device_id == peer && !st.revoked.contains(&c.serial));
+        ((conn.peer_spki == *pin || certified)
             && !conn.retiring.load(Ordering::SeqCst)
             && conn.conn.close_reason().is_none())
         .then(|| conn.clone())
@@ -960,7 +1400,7 @@ impl Inner {
                 return Err(LinkError::Withdrawn);
             }
         }
-        let Some((addrs, pin)) = self.dial_target(peer, probe) else {
+        let Some((addrs, pin, certs)) = self.dial_target(peer, probe) else {
             // A peer may have dialed us (a probe from a device we did not
             // hear): probes can use that connection as it is.
             if probe {
@@ -979,7 +1419,7 @@ impl Inner {
             );
             return Err(LinkError::NoCandidates);
         };
-        if let Some(c) = self.usable(peer, &pin) {
+        if let Some(c) = self.usable(peer, &pin, certs) {
             return Ok(c);
         }
         let lock = self
@@ -991,7 +1431,7 @@ impl Inner {
             .or_default()
             .clone();
         let _dialing = lock.lock().await;
-        if let Some(c) = self.usable(peer, &pin) {
+        if let Some(c) = self.usable(peer, &pin, certs) {
             return Ok(c);
         }
         if addrs.is_empty() {
@@ -1007,7 +1447,7 @@ impl Inner {
             }
             self.emit(&mut st, peer, LinkState::Connecting);
         }
-        match self.dial(peer, &addrs, pin).await {
+        match self.dial(peer, &addrs, pin, certs).await {
             Ok(conn) => Ok(conn),
             Err(e) => {
                 let mut st = self.state.lock().unwrap();
@@ -1028,20 +1468,78 @@ impl Inner {
         peer: &str,
         addrs: &[SocketAddr],
         pin: [u8; 32],
+        certs: bool,
     ) -> Result<Arc<Conn>, LinkError> {
         let ordered = netinfo::order_candidates(addrs, &netinfo::local_interfaces());
-        let (client, mismatch) = tls::client_config(&self.key, pin)
-            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+        let trust = self.state.lock().unwrap().trust.clone();
+        let presented = trust.as_ref().map(|t| t.own_cert().clone());
+        let fallback = trust.filter(|_| certs).map(|trust| tls::Fallback {
+            trust,
+            device_id: peer.to_string(),
+        });
+        let (client, mismatch) =
+            tls::client_config_with(&self.key, pin, presented.as_ref(), fallback)
+                .map_err(|e| LinkError::Unreachable(e.to_string()))?;
         let mut client = quinn::ClientConfig::new(Arc::new(client));
         client.transport_config(self.transport.clone());
 
+        let started = Instant::now();
+        let (punched, relayed) = {
+            let st = self.state.lock().unwrap();
+            let recent = |(_, at): &&(Vec<SocketAddr>, Instant)| *at + PUNCH_MEMORY > started;
+            (
+                st.punches.get(peer).filter(recent).cloned(),
+                st.relays.contains_key(peer),
+            )
+        };
         let mut attempts = tokio::task::JoinSet::new();
         for (i, addr) in ordered.iter().copied().enumerate() {
             let endpoint = self.endpoint.clone();
             let client = client.clone();
-            let delay = self.cfg.dial_stagger * i as u32;
+            let mut delay = self.cfg.dial_stagger * i as u32;
+            // A punched address answers only once the peer's punch has
+            // opened its NAT: a first packet sooner would be dropped, and
+            // QUIC resends it only a second later.
+            if let Some((_, at)) = punched.as_ref().filter(|(a, _)| a.contains(&addr)) {
+                delay = delay.max((*at + PUNCH_SETTLE).saturating_duration_since(started));
+            }
             attempts.spawn(async move {
                 tokio::time::sleep(delay).await;
+                let connecting = endpoint
+                    .connect_with(client, addr, tls::SERVER_NAME)
+                    .map_err(|e| (addr, e.to_string()))?;
+                connecting.await.map_err(|e| (addr, e.to_string()))
+            });
+        }
+        // Project 2 §7: the blind relay, once direct paths had their chance
+        // and the session is registered.
+        if relayed {
+            let inner = Arc::downgrade(self);
+            let endpoint = self.endpoint.clone();
+            let client = client.clone();
+            let peer = peer.to_string();
+            let after = self.cfg.relay_after;
+            attempts.spawn(async move {
+                tokio::time::sleep(after).await;
+                let addr = loop {
+                    let Some(inner) = inner.upgrade() else {
+                        return Err((SocketAddr::from(([0, 0, 0, 0], 0)), "shut down".into()));
+                    };
+                    let relay = inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .relays
+                        .get(&peer)
+                        .map(|r| r.synthetic);
+                    match relay {
+                        Some(Some(addr)) => break addr,
+                        Some(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+                        None => {
+                            return Err((SocketAddr::from(([0, 0, 0, 0], 0)), "no relay".into()))
+                        }
+                    }
+                };
                 let connecting = endpoint
                     .connect_with(client, addr, tls::SERVER_NAME)
                     .map_err(|e| (addr, e.to_string()))?;
@@ -1075,10 +1573,12 @@ impl Inner {
             }
         };
         attempts.abort_all();
-        let conn = self.adopt(conn, true, pin)?;
+        let conn = self.adopt(conn, Some((peer, pin, certs)))?;
         self.install(&conn, peer);
-        let medium =
-            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        let medium = netinfo::medium_towards(
+            traversal::canonical(conn.conn.remote_address()),
+            &netinfo::local_interfaces(),
+        );
         let mut st = self.state.lock().unwrap();
         self.emit(
             &mut st,
@@ -1092,21 +1592,72 @@ impl Inner {
     }
 
     /// Track a new connection and serve the streams the peer opens on it.
+    /// `dialed` is the peer we dialed, the pin we dialed it with and whether
+    /// a certificate may stand in for that pin; None for a connection the
+    /// peer dialed.
     fn adopt(
         self: &Arc<Self>,
         conn: quinn::Connection,
-        dialed_by_us: bool,
-        pin: [u8; 32],
+        dialed: Option<(&str, [u8; 32], bool)>,
     ) -> Result<Arc<Conn>, LinkError> {
+        let dialed_by_us = dialed.is_some();
         let peer_spki = tls::peer_spki_sha256(&conn).ok_or(LinkError::PinMismatch)?;
-        if dialed_by_us && peer_spki != pin {
-            conn.close(codes::varint(codes::NOT_ALLOWED), b"");
-            return Err(LinkError::PinMismatch);
+        let (trust, offline) = {
+            let st = self.state.lock().unwrap();
+            (st.trust.clone(), st.offline)
+        };
+        // Verifier path 2 (B3): only with trust; a certificate that does not
+        // verify simply leaves the connection on path 1.
+        let cert = trust
+            .as_ref()
+            .and_then(|t| tls::peer_certificate(&conn).and_then(|der| t.verify_peer(&der).ok()));
+        if let Some((peer, pin, certs)) = dialed {
+            let certified = certs && cert.as_ref().is_some_and(|c| c.device_id == peer);
+            if peer_spki != pin && !certified {
+                conn.close(codes::varint(codes::NOT_ALLOWED), b"");
+                return Err(LinkError::PinMismatch);
+            }
+        }
+        if let Some(c) = &cert {
+            let mut st = self.state.lock().unwrap();
+            if st.revoked.contains(&c.serial) {
+                drop(st);
+                conn.close(
+                    codes::varint(codes::REVOKED),
+                    codes::name(codes::REVOKED).as_bytes(),
+                );
+                return Err(LinkError::Refused {
+                    code: codes::REVOKED,
+                    message: "revoked".into(),
+                });
+            }
+            if !st.reported.contains(&c.cert_sha256)
+                && st.seen.len() < SEEN_MAX
+                && !st.seen.iter().any(|s| s.cert_sha256 == c.cert_sha256)
+            {
+                let seen_at_ms = trust.as_ref().map(|t| t.now_ms()).unwrap_or_default();
+                st.seen.push(SeenCertificate {
+                    serial: c.serial.clone(),
+                    device_id: c.device_id.clone(),
+                    cert_sha256: c.cert_sha256,
+                    seen_at_ms,
+                });
+            }
+        }
+        let presented_until_ms = trust.as_ref().map(|t| t.own().not_after_ms);
+        if offline && cert.is_none() {
+            conn.close(
+                codes::varint(codes::WITHDRAWN),
+                codes::name(codes::WITHDRAWN).as_bytes(),
+            );
+            return Err(LinkError::Withdrawn);
         }
         let c = Arc::new(Conn {
             id: conn.stable_id(),
             conn,
             peer_spki,
+            cert,
+            presented_until_ms,
             dialed_by_us,
             device: Mutex::new(None),
             incoming: AtomicUsize::new(0),
@@ -1148,6 +1699,7 @@ impl Inner {
                     let backend_pin = st.candidates.get(peer).and_then(|s| {
                         s.get(&CandidateSource::Backend)
                             .or_else(|| s.get(&CandidateSource::Project))
+                            .or_else(|| s.get(&CandidateSource::Lease))
                             .map(|(_, p)| *p)
                     });
                     if backend_pin == Some(conn.peer_spki) {
@@ -1230,6 +1782,9 @@ impl Inner {
                     st.allow
                         .matching(&conn.peer_spki, &header.from_device_id, &header.purpose);
                 if candidates.is_empty() {
+                    if !header.grant.is_empty() {
+                        return self.authorise_grant(&st, conn, header, registered);
+                    }
                     return Err((codes::NOT_ALLOWED, "no allow entry"));
                 }
                 let mut refusal = codes::SCOPE_REFUSED;
@@ -1240,6 +1795,7 @@ impl Inner {
                                 registered.handler.clone(),
                                 registered.limits,
                                 Some((id, entry)),
+                                None,
                             ))
                         }
                         Err(code) => refusal = code,
@@ -1266,10 +1822,49 @@ impl Inner {
                 registered
                     .handler
                     .check(None, header)
-                    .map(|()| (registered.handler.clone(), registered.limits, None))
+                    .map(|()| (registered.handler.clone(), registered.limits, None, None))
                     .map_err(|code| (code, "refused by the purpose"))
             }
         }
+    }
+
+    /// A stream with no matching entry that carries a grant (B3): the
+    /// opener must hold a valid, unrevoked CA certificate for the device id
+    /// it claims, and the grant must be for it, us and this purpose now.
+    fn authorise_grant(
+        &self,
+        st: &State,
+        conn: &Conn,
+        header: &StreamHeader,
+        registered: &Registered,
+    ) -> Result<Authorised, (u32, &'static str)> {
+        let Some(trust) = st.trust.as_ref() else {
+            return Err((codes::GRANT_INVALID, "no trust"));
+        };
+        let now = trust.now_ms();
+        let Some(cert) = conn.cert.as_ref().filter(|_| conn.certified_at(now)) else {
+            return Err((codes::GRANT_INVALID, "opener not certified"));
+        };
+        if st.revoked.contains(&cert.serial) {
+            return Err((codes::REVOKED, "revoked"));
+        }
+        if cert.device_id != header.from_device_id {
+            return Err((codes::NOT_ALLOWED, "device id differs from the certificate"));
+        }
+        let grant = grant::check(&header.grant, trust, &cert.device_id, &header.purpose)
+            .map_err(|_| (codes::GRANT_INVALID, "grant invalid"))?;
+        registered
+            .handler
+            .check_grant(&grant, header)
+            .map(|()| {
+                (
+                    registered.handler.clone(),
+                    registered.limits,
+                    None,
+                    Some(grant),
+                )
+            })
+            .map_err(|code| (code, "refused by the purpose"))
     }
 
     fn reserve(&self, bytes: usize) -> Option<Reservation<'_>> {
@@ -1310,7 +1905,7 @@ impl Drop for Reservation<'_> {
 async fn accept_loop(inner: Weak<Inner>, endpoint: quinn::Endpoint) {
     while let Some(incoming) = endpoint.accept().await {
         let Some(inner) = inner.upgrade() else { return };
-        if !inner.allow_handshake(incoming.remote_address().ip()) {
+        if !inner.allow_handshake(traversal::canonical(incoming.remote_address()).ip()) {
             incoming.refuse();
             continue;
         }
@@ -1319,7 +1914,7 @@ async fn accept_loop(inner: Weak<Inner>, endpoint: quinn::Endpoint) {
                 return;
             };
             let Ok(conn) = connecting.await else { return };
-            let _ = inner.adopt(conn, false, [0; 32]);
+            let _ = inner.adopt(conn, None);
         });
     }
 }
@@ -1412,7 +2007,7 @@ async fn serve_stream(
         let _ = send.finish();
         let _ = recv.stop(codes::varint(code));
     };
-    let (handler, limits, entry) = match inner.authorise(&conn, &header) {
+    let (handler, limits, entry, grant) = match inner.authorise(&conn, &header) {
         Ok(found) => found,
         Err((code, why)) => {
             eprintln!(
@@ -1435,8 +2030,10 @@ async fn serve_stream(
     };
     if conn.device().is_none() {
         inner.install(&conn, &header.from_device_id);
-        let medium =
-            netinfo::medium_towards(conn.conn.remote_address(), &netinfo::local_interfaces());
+        let medium = netinfo::medium_towards(
+            traversal::canonical(conn.conn.remote_address()),
+            &netinfo::local_interfaces(),
+        );
         let mut st = inner.state.lock().unwrap();
         if st.by_device.get(&header.from_device_id) == Some(&conn.id) {
             inner.emit(
@@ -1463,6 +2060,7 @@ async fn serve_stream(
         stream_id,
         Accepted {
             entry_id: entry.as_ref().map(|(id, _)| *id),
+            grant_exp: grant.as_ref().map(|g| g.exp),
             reset: reset_tx,
         },
     );
@@ -1472,11 +2070,13 @@ async fn serve_stream(
         purpose: header.purpose.clone(),
         context: header.context.clone(),
         entry: entry.map(|(_, e)| e),
+        grant,
+        peer_cert: conn.cert.clone(),
         send,
         recv,
         max_frame: limits.max_frame,
         connection_id: conn.id,
-        remote: conn.conn.remote_address(),
+        remote: traversal::canonical(conn.conn.remote_address()),
     };
     let reset = {
         let serve = handler.serve(&mut stream);
@@ -1504,10 +2104,13 @@ async fn reaper(inner: Weak<Inner>) {
             st.conns
                 .values()
                 .filter(|c| {
-                    let held = c.device().is_some_and(|d| {
-                        st.allow.any_for_peer(&d) || st.warm.get(&d).is_some_and(|w| !w.is_empty())
-                    });
-                    !held
+                    // Only the side that dialed reaps (project 2 §7, N27): a
+                    // requester holds its connection to a leased provider,
+                    // which serves on grants and holds nothing itself. If the
+                    // dialer goes, QUIC's idle timeout still closes it here.
+                    let held = c.device().is_some_and(|d| st.holds(&d));
+                    c.dialed_by_us
+                        && !held
                         && !c.busy()
                         && c.last_activity.lock().unwrap().elapsed() >= inner.cfg.idle_timeout
                 })
@@ -1516,6 +2119,44 @@ async fn reaper(inner: Weak<Inner>) {
         };
         for c in idle {
             c.conn.close(codes::varint(codes::NONE), b"idle");
+        }
+    }
+}
+
+/// Offline (revision 3.2): reset grant streams whose grant has expired and
+/// close connections whose peer certificate has, on the corrected clock.
+async fn b3_watch(inner: Weak<Inner>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let Some(inner) = inner.upgrade() else { return };
+        let (resets, expired) = {
+            let st = inner.state.lock().unwrap();
+            let Some(trust) = st.trust.as_ref().filter(|_| st.offline) else {
+                continue;
+            };
+            let now = trust.now_ms();
+            let resets: Vec<watch::Sender<Option<u32>>> = st
+                .accepted
+                .values()
+                .filter(|a| a.grant_exp.is_some_and(|exp| exp * 1000 <= now))
+                .map(|a| a.reset.clone())
+                .collect();
+            let expired: Vec<Arc<Conn>> = st
+                .conns
+                .values()
+                .filter(|c| !c.certified_at(now))
+                .cloned()
+                .collect();
+            (resets, expired)
+        };
+        for reset in resets {
+            let _ = reset.send(Some(codes::GRANT_INVALID));
+        }
+        for c in expired {
+            c.conn.close(
+                codes::varint(codes::WITHDRAWN),
+                codes::name(codes::WITHDRAWN).as_bytes(),
+            );
         }
     }
 }

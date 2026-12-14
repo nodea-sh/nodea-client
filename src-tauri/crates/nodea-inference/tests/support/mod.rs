@@ -795,6 +795,15 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "crates/nodea-node/tests/p2p_runtime_tests.rs",
         ],
     ),
+    // Not an engine capability: B3 lives in crates/nodea-p2p (pki, grant,
+    // links) and its node glue in crates/nodea-node, tested there.
+    (
+        "p2p_cert_v1",
+        &[
+            "crates/nodea-p2p tests (pki, grant, tls, tests/b3.rs)",
+            "crates/nodea-node/tests/b3_tests.rs",
+        ],
+    ),
     // Not an engine capability either: the engine's part is the link's
     // message limit (contract_slice::the_head_chunks_by_its_links_message_limit);
     // the direct transport is nodea-node's.
@@ -805,6 +814,28 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "crates/nodea-node/src/direct.rs unit tests (golden against the relay)",
             "crates/nodea-node/tests/pool_links_tests.rs",
             "crates/nodea-node/tests/direct_stage_tests.rs",
+        ],
+    ),
+    // Not an engine capability: the provider runs the same generate_streaming
+    // as a dispatched request (covered by contract_chat); infer/1, leases and
+    // receipts are nodea-node's and nodea-p2p's.
+    (
+        "infer_direct_v1",
+        &[
+            "contract_chat::plain_chat_streams_and_stops",
+            "crates/nodea-p2p/src/receipt.rs unit tests (golden against the backend)",
+            "crates/nodea-node/src/leases.rs unit tests",
+            "crates/nodea-node/tests/infer_tests.rs",
+        ],
+    ),
+    // Not an engine capability: the link's socket (STUN, punches, the blind
+    // relay) is nodea-p2p's, the messages nodea-node's.
+    (
+        "p2p_traversal_v1",
+        &[
+            "crates/nodea-p2p/tests/traversal.rs",
+            "crates/nodea-node/tests/p2p_runtime_tests.rs (reflector, punch, relay)",
+            "crates/nodea-node/tests/infer_tests.rs (BLIND_RELAY receipt)",
         ],
     ),
 ];

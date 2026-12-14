@@ -225,3 +225,36 @@ async fn a_plain_request_with_no_model_loaded_fails_back_to_the_backend() {
     assert_eq!(texts[0].request_id, "req-9");
     assert!(texts[0].error.is_some());
 }
+
+/// P2P project 2 §5.2: with `public_api_disabled` the node serves nothing
+/// nodea dispatches, even if nodea sent it, and says why with a code.
+#[tokio::test]
+async fn public_api_disabled_refuses_what_nodea_dispatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = NodeCore::new(dir.path().to_path_buf());
+    core.p2p
+        .handle(nodea_node::protocol::P2pMessage::OrgPolicy(
+            nodea_node::proto::OrgPolicy {
+                private_data_plane: true,
+                public_api_disabled: true,
+                ..Default::default()
+            },
+        ))
+        .await;
+    let (tx, mut rx) = mpsc::channel(16);
+    node::handle_message(
+        &core,
+        &Recorder::default(),
+        &tx,
+        DEVICE,
+        chat("req-9", "hi"),
+    )
+    .await;
+    let sent = rx.recv().await.unwrap();
+    let Some(stream_events_request::Msg::GeneratedText(t)) = sent.msg else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(t.request_id, "req-9");
+    assert_eq!(t.error_code.as_deref(), Some("public_api_disabled"));
+    assert!(rx.try_recv().is_err(), "nothing else was sent");
+}

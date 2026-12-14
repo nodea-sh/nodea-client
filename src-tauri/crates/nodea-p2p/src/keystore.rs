@@ -10,7 +10,7 @@ use std::io;
 
 /// SubjectPublicKeyInfo for an uncompressed P-256 point, up to the point:
 /// SEQUENCE { SEQUENCE { id-ecPublicKey, prime256v1 }, BIT STRING (66 bytes) }.
-const P256_SPKI_PREFIX: [u8; 26] = [
+pub(crate) const P256_SPKI_PREFIX: [u8; 26] = [
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
@@ -53,7 +53,7 @@ impl DeviceKey {
             .expect("a key just generated parses")
     }
 
-    fn from_pkcs8(pkcs8: Vec<u8>, storage: &'static str) -> io::Result<Self> {
+    pub(crate) fn from_pkcs8(pkcs8: Vec<u8>, storage: &'static str) -> io::Result<Self> {
         let pair = EcdsaKeyPair::from_pkcs8(
             &ECDSA_P256_SHA256_ASN1_SIGNING,
             &pkcs8,
@@ -88,6 +88,27 @@ impl DeviceKey {
     pub fn key_storage(&self) -> &'static str {
         self.storage
     }
+
+    /// ES256 over `message`, ASN.1 DER (P2P project 2 §8: usage receipts).
+    pub fn sign(&self, message: &[u8]) -> io::Result<Vec<u8>> {
+        let rng = SystemRandom::new();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.pkcs8, &rng)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("device key: {e}")))?;
+        pair.sign(&rng, message)
+            .map(|sig| sig.as_ref().to_vec())
+            .map_err(|e| io::Error::other(format!("signing: {e}")))
+    }
+}
+
+/// Whether `signature` (ES256, ASN.1 DER) over `message` is by the P-256
+/// key whose SubjectPublicKeyInfo is `spki_der`.
+pub fn verify(spki_der: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let Some(point) = spki_der.strip_prefix(P256_SPKI_PREFIX.as_slice()) else {
+        return false;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, point)
+        .verify(message, signature)
+        .is_ok()
 }
 
 fn generate_pkcs8() -> io::Result<Vec<u8>> {

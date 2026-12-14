@@ -46,11 +46,28 @@ pub fn node_capabilities() -> Vec<String> {
         // over sealed mDNS, probes candidates and reports links. The backend
         // sends nothing P2P to a node without it.
         "p2p_link_v1".to_string(),
+        // Base B3 (nodea docs/p2p-shared-base.md appendix A, revision 3.2):
+        // asks for a CA certificate for its device key, applies DeviceCert
+        // and PeerRevocations, accepts peers on verifier path 2 and streams
+        // on signed grants, keeps certified links when the backend is gone,
+        // and reports the peer certificates it saw. The backend sends no B3
+        // message to a node without it.
+        "p2p_cert_v1".to_string(),
         // P2P project 1 (nodea docs/p2p-project-1-pool-links.md): applies
         // PoolLinks, reports PoolLinkStatus, and runs a stage_transport=DIRECT
         // pooled request member to member on pool_stage/1. The backend sends
         // DIRECT only to a pool whose members all have it.
         "pool_direct_v1".to_string(),
+        // P2P project 2 (nodea docs/p2p-project-2-private-data-plane.md §4):
+        // serves infer/1 on a lease grant and signs receipts, and as a
+        // requester applies RouteLease and LeaseWithdraw, sends LeaseRequest
+        // and LeaseInterest, and reports UsageReceipts. The backend issues no
+        // lease to or for a node without it.
+        "infer_direct_v1".to_string(),
+        // P2P project 2 §7 (P2.7): learns its reflexive address from the
+        // reflector in DiscoveryKey and advertises it, obeys PunchRequest and
+        // joins RelaySession. `nodea-node --traversal off` drops it.
+        "p2p_traversal_v1".to_string(),
     ]
 }
 
@@ -79,7 +96,10 @@ mod tests {
             "llama_cpp_engine",
             "layer_split_v1",
             "p2p_link_v1",
+            "p2p_cert_v1",
             "pool_direct_v1",
+            "infer_direct_v1",
+            "p2p_traversal_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

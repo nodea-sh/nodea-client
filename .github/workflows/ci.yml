@@ -458,7 +458,9 @@ jobs:
   #
   # OPT-IN, not a required per-PR gate: runs on a manual dispatch (Actions >
   # CI > Run workflow, choosing the nodea branch) or on a pull request labelled
-  # `pipeline`. Needs the NODEA_REPO_TOKEN secret (read access to nodea-sh/nodea).
+  # `pipeline`. Needs the NODEA_DEPLOY_KEY secret: the private half of a
+  # read-only deploy key on nodea-sh/nodea (this repo is public, so not a
+  # personal token, which reaches every repo its owner can).
   # Locally, with nodea checked out next to this repo:
   #   (cd src-tauri && cargo run -p nodea-inference --bin fetch-test-models -- --only smoke)
   #   cd ../nodea && . backend/.venv/bin/activate && \
@@ -483,7 +485,8 @@ jobs:
         with:
           repository: nodea-sh/nodea
           ref: ${{ inputs.nodea_ref || 'main' }}
-          token: ${{ secrets.NODEA_REPO_TOKEN }}
+          ssh-key: ${{ secrets.NODEA_DEPLOY_KEY }}
+          persist-credentials: false
           path: nodea
 
       - uses: dtolnay/rust-toolchain@stable

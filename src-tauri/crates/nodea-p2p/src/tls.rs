@@ -2,8 +2,15 @@
 //! a dialer that accepts only the pinned key, and an acceptor that accepts any
 //! certificate (TLS proves possession) and records its key. Both still check
 //! the TLS 1.3 handshake signature as normal. No webpki chain in B1.
+//!
+//! B3 (appendix A): once the device holds a CA certificate it presents that
+//! instead (same key, so pins still match), and a dialer whose pin does not
+//! match still accepts the peer on verifier path 2: a certificate that
+//! chains to a trusted root, names the same org and the device dialed.
+//! Revocation is checked by `PeerLinks` on the established connection.
 
 use crate::keystore::{sha256, DeviceKey};
+use crate::pki::Trust;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -49,15 +56,40 @@ fn algorithms() -> WebPkiSupportedAlgorithms {
 #[derive(Debug)]
 pub struct PinVerifier {
     pin: [u8; 32],
+    fallback: Option<Fallback>,
     mismatch: Arc<AtomicBool>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
+/// Verifier path 2 for a dial (B3): the device dialed, checked against the
+/// trust store when its key is not the pin.
+#[derive(Clone, Debug)]
+pub struct Fallback {
+    pub trust: Arc<Trust>,
+    pub device_id: String,
+}
+
+impl Fallback {
+    fn accepts(&self, cert: &CertificateDer<'_>) -> bool {
+        self.trust
+            .verify_peer(cert)
+            .is_ok_and(|peer| peer.device_id == self.device_id)
+    }
+}
+
 impl PinVerifier {
     pub fn new(pin: [u8; 32]) -> (Arc<Self>, Arc<AtomicBool>) {
+        Self::with_fallback(pin, None)
+    }
+
+    pub fn with_fallback(
+        pin: [u8; 32],
+        fallback: Option<Fallback>,
+    ) -> (Arc<Self>, Arc<AtomicBool>) {
         let mismatch = Arc::new(AtomicBool::new(false));
         let verifier = Arc::new(Self {
             pin,
+            fallback,
             mismatch: mismatch.clone(),
             algorithms: algorithms(),
         });
@@ -74,7 +106,12 @@ impl ServerCertVerifier for PinVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        if spki_sha256(end_entity)? == self.pin {
+        if spki_sha256(end_entity)? == self.pin
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|f| f.accepts(end_entity))
+        {
             Ok(ServerCertVerified::assertion())
         } else {
             self.mismatch.store(true, Ordering::SeqCst);
@@ -172,8 +209,41 @@ pub fn server_config(key: &DeviceKey) -> Result<QuicServerConfig, Box<dyn std::e
     Ok(QuicServerConfig::try_from(server_tls(key)?)?)
 }
 
+/// [`server_config`], presenting `presented` (our CA certificate, B3)
+/// instead of a self-signed one when given.
+pub fn server_config_with(
+    key: &DeviceKey,
+    presented: Option<&CertificateDer<'static>>,
+) -> Result<QuicServerConfig, Box<dyn std::error::Error>> {
+    Ok(QuicServerConfig::try_from(server_tls_with(
+        key, presented,
+    )?)?)
+}
+
+/// The certificate to present for `key`: `presented` when given, else a
+/// fresh self-signed one.
+fn identity(
+    key: &DeviceKey,
+    presented: Option<&CertificateDer<'static>>,
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), rcgen::Error> {
+    match presented {
+        Some(cert) => Ok((
+            cert.clone(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.pkcs8_der().to_vec())),
+        )),
+        None => certificate(key),
+    }
+}
+
 fn server_tls(key: &DeviceKey) -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
-    let (cert, private) = certificate(key)?;
+    server_tls_with(key, None)
+}
+
+fn server_tls_with(
+    key: &DeviceKey,
+    presented: Option<&CertificateDer<'static>>,
+) -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
+    let (cert, private) = identity(key, presented)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(RecordVerifier::new())
@@ -193,11 +263,32 @@ pub fn client_config(
     Ok((QuicClientConfig::try_from(config)?, mismatch))
 }
 
+/// [`client_config`] for B3: presents `presented` when given and accepts a
+/// peer on path 2 through `fallback` when its key is not `pin`.
+pub fn client_config_with(
+    key: &DeviceKey,
+    pin: [u8; 32],
+    presented: Option<&CertificateDer<'static>>,
+    fallback: Option<Fallback>,
+) -> Result<(QuicClientConfig, Arc<AtomicBool>), Box<dyn std::error::Error>> {
+    let (config, mismatch) = client_tls_with(key, pin, presented, fallback)?;
+    Ok((QuicClientConfig::try_from(config)?, mismatch))
+}
+
 type ClientTls = (rustls::ClientConfig, Arc<AtomicBool>);
 
 fn client_tls(key: &DeviceKey, pin: [u8; 32]) -> Result<ClientTls, Box<dyn std::error::Error>> {
-    let (cert, private) = certificate(key)?;
-    let (verifier, mismatch) = PinVerifier::new(pin);
+    client_tls_with(key, pin, None, None)
+}
+
+fn client_tls_with(
+    key: &DeviceKey,
+    pin: [u8; 32],
+    presented: Option<&CertificateDer<'static>>,
+    fallback: Option<Fallback>,
+) -> Result<ClientTls, Box<dyn std::error::Error>> {
+    let (cert, private) = identity(key, presented)?;
+    let (verifier, mismatch) = PinVerifier::with_fallback(pin, fallback);
     let mut config = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -206,6 +297,13 @@ fn client_tls(key: &DeviceKey, pin: [u8; 32]) -> Result<ClientTls, Box<dyn std::
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.enable_early_data = false;
     Ok((config, mismatch))
+}
+
+/// The peer's certificate on an established connection.
+pub fn peer_certificate(conn: &quinn::Connection) -> Option<CertificateDer<'static>> {
+    let identity = conn.peer_identity()?;
+    let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    certs.first().cloned()
 }
 
 /// The peer's key hash on an established connection.
@@ -336,6 +434,97 @@ mod tests {
         let key = DeviceKey::ephemeral();
         assert_eq!(server_tls(&key).unwrap().max_early_data_size, 0);
         assert!(!client_tls(&key, [0; 32]).unwrap().0.enable_early_data);
+    }
+
+    mod b3 {
+        use super::*;
+        use crate::pki::{Clock, Trust};
+        use crate::testing::TestCa;
+        use std::time::{Duration, SystemTime};
+
+        fn trust(ca: &TestCa, key: &DeviceKey) -> Arc<Trust> {
+            let cert = ca.issue(
+                key,
+                "dev-a",
+                7,
+                SystemTime::now() - Duration::from_secs(60),
+                24,
+            );
+            Arc::new(
+                Trust::new(
+                    "dev-a",
+                    key,
+                    cert,
+                    vec![ca.root_der.clone()],
+                    vec![],
+                    Clock::System,
+                )
+                .unwrap(),
+            )
+        }
+
+        fn issued(ca: &TestCa, key: &DeviceKey, device: &str, org: i64) -> CertificateDer<'static> {
+            CertificateDer::from(ca.issue(
+                key,
+                device,
+                org,
+                SystemTime::now() - Duration::from_secs(60),
+                24,
+            ))
+        }
+
+        #[test]
+        fn a_stale_pin_still_accepts_the_certified_device_dialed() {
+            let ca = TestCa::new();
+            let me = DeviceKey::ephemeral();
+            let peer = DeviceKey::ephemeral();
+            let name = ServerName::try_from(SERVER_NAME).unwrap();
+            let fallback = Fallback {
+                trust: trust(&ca, &me),
+                device_id: "dev-b".into(),
+            };
+            let (verifier, mismatch) = PinVerifier::with_fallback([9; 32], Some(fallback));
+            let cert = issued(&ca, &peer, "dev-b", 7);
+            assert!(verifier
+                .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+                .is_ok());
+            assert!(!mismatch.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn the_fallback_refuses_another_device_org_or_ca() {
+            let ca = TestCa::new();
+            let rogue = TestCa::new();
+            let me = DeviceKey::ephemeral();
+            let peer = DeviceKey::ephemeral();
+            let name = ServerName::try_from(SERVER_NAME).unwrap();
+            let fallback = Fallback {
+                trust: trust(&ca, &me),
+                device_id: "dev-b".into(),
+            };
+            for cert in [
+                issued(&ca, &peer, "dev-c", 7),
+                issued(&ca, &peer, "dev-b", 8),
+                issued(&rogue, &peer, "dev-b", 7),
+                certificate(&peer).unwrap().0,
+            ] {
+                let (verifier, mismatch) =
+                    PinVerifier::with_fallback([9; 32], Some(fallback.clone()));
+                assert!(verifier
+                    .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+                    .is_err());
+                assert!(mismatch.load(Ordering::SeqCst));
+            }
+        }
+
+        #[test]
+        fn a_certified_server_still_matches_its_pin() {
+            let ca = TestCa::new();
+            let server = DeviceKey::ephemeral();
+            let cert = issued(&ca, &server, "dev-b", 7);
+            let (client, _) = client_tls(&DeviceKey::ephemeral(), server.spki_sha256()).unwrap();
+            assert!(handshake(client, server_tls_with(&server, Some(&cert)).unwrap()).is_ok());
+        }
     }
 
     #[test]

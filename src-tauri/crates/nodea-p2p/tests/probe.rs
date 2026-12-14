@@ -473,3 +473,68 @@ async fn a_rate_limited_reprobe_keeps_the_link_up() {
         assert_eq!(l.map(|l| l.state), Some(LinkState::Up as i32));
     }
 }
+
+/// Two certified devices of org 7 (B3), each with its own trust.
+fn certified_pair(key: &DiscoveryKey) -> ((PeerLinks, Prober), (PeerLinks, Prober)) {
+    use nodea_p2p::pki::{Clock, Trust};
+    use nodea_p2p::testing::{GrantKey, TestCa};
+    let ca = TestCa::new();
+    let grants = GrantKey::new();
+    let certified = |id: &str| {
+        let device_key = DeviceKey::ephemeral();
+        let cert = ca.issue_now(&device_key, id, 7);
+        let trust = Trust::new(
+            id,
+            &device_key,
+            cert,
+            vec![ca.root_der.clone()],
+            vec![grants.entry()],
+            Clock::System,
+        )
+        .unwrap();
+        let (links, prober) = node_with(id, key, |_| {}, fast(), device_key);
+        links.set_trust(Some(trust)).unwrap();
+        (links, prober)
+    };
+    (certified("dev-a"), certified("dev-b"))
+}
+
+#[tokio::test]
+async fn a_certificate_does_not_stand_in_for_a_wrong_mdns_pin() {
+    // An mDNS announcement names a key that is not dev-b's. Even with both
+    // devices certified, a pair found only by mDNS must match its pin, in
+    // either direction: dev-b dialing dev-a does not make dev-b usable to
+    // dev-a under the wrong pin (base §6.4; e2e test_fake_mdns_key_not_direct).
+    let key = org_key(1);
+    let ((a, pa), (b, _pb)) = certified_pair(&key);
+    a.add_candidates(
+        "dev-b",
+        CandidateSource::Mdns,
+        vec![b.local_addr().unwrap()],
+        DeviceKey::ephemeral().spki_sha256(),
+    );
+    introduce(&b, &a, CandidateSource::Mdns);
+    let l = report_for(&pa, "dev-b", LinkState::Down).await;
+    assert_eq!(l.down_reason.as_deref(), Some("pin_mismatch"));
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let l = pa
+            .report()
+            .into_iter()
+            .find(|l| l.peer_device_id == "dev-b");
+        assert_ne!(l.map(|l| l.state), Some(LinkState::Up as i32));
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_stands_in_for_a_stale_backend_pin() {
+    let key = org_key(1);
+    let ((a, pa), (b, _pb)) = certified_pair(&key);
+    a.add_candidates(
+        "dev-b",
+        CandidateSource::Backend,
+        vec![b.local_addr().unwrap()],
+        DeviceKey::ephemeral().spki_sha256(),
+    );
+    report_for(&pa, "dev-b", LinkState::Up).await;
+}

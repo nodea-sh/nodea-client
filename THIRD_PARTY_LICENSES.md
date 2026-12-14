@@ -647,6 +647,7 @@ Used by:
 
 Used by:
 
+- coset 0.4.2 (https://github.com/google/coset)
 - embed_plist 1.2.2 (https://github.com/nvzqz/embed-plist-rs)
 - encoding_rs 0.8.35 (https://github.com/hsivonen/encoding_rs)
 - iri-string 0.7.10 (https://github.com/lo48576/iri-string)
@@ -1625,6 +1626,7 @@ Used by:
 
 Used by:
 
+- zerocopy-derive 0.8.30 (https://github.com/google/zerocopy)
 - zerocopy 0.8.30 (https://github.com/google/zerocopy)
 
 ```text
@@ -2048,6 +2050,9 @@ Used by:
 
 Used by:
 
+- ciborium-io 0.2.2 (https://github.com/enarx/ciborium)
+- ciborium-ll 0.2.2 (https://github.com/enarx/ciborium)
+- ciborium 0.2.2 (https://github.com/enarx/ciborium)
 - quinn-proto 0.11.19 (https://github.com/quinn-rs/quinn)
 - quinn-udp 0.5.16 (https://github.com/quinn-rs/quinn)
 - quinn 0.11.12 (https://github.com/quinn-rs/quinn)
@@ -7351,6 +7356,8 @@ limitations under the License.
 
 Used by:
 
+- asn1-rs-derive 0.6.0 (https://github.com/rusticata/asn1-rs.git)
+- asn1-rs 0.7.2 (https://github.com/rusticata/asn1-rs.git)
 - async-channel 2.5.0 (https://github.com/smol-rs/async-channel)
 - async-executor 1.14.1 (https://github.com/smol-rs/async-executor)
 - async-io 2.6.0 (https://github.com/smol-rs/async-io)
@@ -7377,6 +7384,7 @@ Used by:
 - core-graphics 0.25.0 (https://github.com/servo/core-foundation-rs)
 - crossbeam-channel 0.5.15 (https://github.com/crossbeam-rs/crossbeam)
 - crossbeam-utils 0.8.21 (https://github.com/crossbeam-rs/crossbeam)
+- der-parser 10.0.0 (https://github.com/rusticata/der-parser.git)
 - displaydoc 0.2.5 (https://github.com/yaahc/displaydoc)
 - either 1.15.0 (https://github.com/rayon-rs/either)
 - equivalent 1.0.2 (https://github.com/indexmap-rs/equivalent)
@@ -7405,6 +7413,7 @@ Used by:
 - indexmap 1.9.3 (https://github.com/bluss/indexmap)
 - indexmap 2.13.0 (https://github.com/indexmap-rs/indexmap)
 - itertools 0.12.1 (https://github.com/rust-itertools/itertools)
+- lazy_static 1.5.1 (https://github.com/rust-lang-nursery/lazy-static.rs)
 - libappindicator 0.9.0
 - linux-raw-sys 0.11.0 (https://github.com/sunfishcode/linux-raw-sys)
 - lock_api 0.4.14 (https://github.com/Amanieu/parking_lot)
@@ -7413,7 +7422,10 @@ Used by:
 - match_cfg 0.1.0 (https://github.com/gnzlbg/match_cfg)
 - mime 0.3.17 (https://github.com/hyperium/mime)
 - muda 0.20.0 (https://github.com/tauri-apps/muda)
+- num-bigint 0.4.8 (https://github.com/rust-num/num-bigint)
+- num-integer 0.1.47 (https://github.com/rust-num/num-integer)
 - num-traits 0.2.19 (https://github.com/rust-num/num-traits)
+- oid-registry 0.8.1 (https://github.com/rusticata/oid-registry.git)
 - once_cell 1.21.3 (https://github.com/matklad/once_cell)
 - openssl-probe 0.1.6 (https://github.com/alexcrichton/openssl-probe)
 - openssl-probe 0.2.2 (https://github.com/rustls/openssl-probe)
@@ -7430,6 +7442,7 @@ Used by:
 - regex-syntax 0.8.8 (https://github.com/rust-lang/regex)
 - regex 1.12.2 (https://github.com/rust-lang/regex)
 - ring 0.17.14 (https://github.com/briansmith/ring)
+- rusticata-macros 4.1.0 (https://github.com/rusticata/rusticata-macros.git)
 - rustix 1.1.2 (https://github.com/bytecodealliance/rustix)
 - rustls-native-certs 0.8.5 (https://github.com/rustls/rustls-native-certs)
 - rustls-pemfile 1.0.4 (https://github.com/rustls/pemfile)
@@ -7450,6 +7463,8 @@ Used by:
 - stable_deref_trait 1.2.1 (https://github.com/storyyeller/stable_deref_trait)
 - string_cache 0.9.0 (https://github.com/servo/string-cache)
 - syn 1.0.109 (https://github.com/dtolnay/syn)
+- system-configuration-sys 0.6.0 (https://github.com/mullvad/system-configuration-rs)
+- system-configuration 0.6.1 (https://github.com/mullvad/system-configuration-rs)
 - tar 0.4.46 (https://github.com/composefs/tar-rs)
 - tempfile 3.23.0 (https://github.com/Stebalien/tempfile)
 - tendril 0.5.0 (https://github.com/servo/html5ever)
@@ -7461,6 +7476,7 @@ Used by:
 - web_atoms 0.2.3 (https://github.com/servo/html5ever)
 - window-vibrancy 0.8.1 (https://github.com/tauri-apps/tauri-plugin-vibrancy)
 - wry 0.57.1 (https://github.com/tauri-apps/wry)
+- x509-parser 0.18.1 (https://github.com/rusticata/x509-parser.git)
 - xattr 1.6.1 (https://github.com/Stebalien/xattr)
 - yasna 0.6.0 (https://github.com/qnighy/yasna.rs)
 
@@ -7675,6 +7691,7 @@ Used by:
 
 - bit-set 0.8.0 (https://github.com/contain-rs/bit-set)
 - bit-vec 0.8.0 (https://github.com/contain-rs/bit-vec)
+- minimal-lexical 0.2.1 (https://github.com/Alexhuszagh/minimal-lexical)
 
 ```text
                               Apache License
@@ -10583,6 +10600,7 @@ Used by:
 - nodea-proto 0.1.0
 - nodea-usage 0.1.0
 - anyhow 1.0.100 (https://github.com/dtolnay/anyhow)
+- asn1-rs-impl 0.2.0 (https://github.com/rusticata/asn1-rs.git)
 - async-trait 0.1.92 (https://github.com/dtolnay/async-trait)
 - dirs-sys 0.5.0 (https://github.com/dirs-dev/dirs-sys-rs)
 - dirs 7.0.0 (https://codeberg.org/dirs/dirs-rs)
@@ -10594,6 +10612,7 @@ Used by:
 - erased-serde 0.4.11 (https://github.com/dtolnay/erased-serde)
 - fdeflate 0.3.7 (https://github.com/image-rs/fdeflate)
 - field-offset 0.3.6 (https://github.com/Diggsey/rust-field-offset)
+- half 2.7.1 (https://github.com/VoidStarKat/half-rs)
 - ident_case 1.0.1 (https://github.com/TedDriggs/ident_case)
 - itoa 1.0.18 (https://github.com/dtolnay/itoa)
 - libappindicator-sys 0.9.0
@@ -12332,6 +12351,36 @@ THE SOFTWARE.
 
 Used by:
 
+- nom 7.1.3 (https://github.com/Geal/nom)
+
+```text
+Copyright (c) 2014-2019 Geoffroy Couprie
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+```
+
+### MIT License
+
+Used by:
+
 - hyper 0.14.32 (https://github.com/hyperium/hyper)
 
 ```text
@@ -13317,6 +13366,37 @@ SOFTWARE.
 
 Used by:
 
+- natpmp 0.5.0 (https://github.com/fengyc/natpmp)
+
+```text
+MIT License
+
+Copyright (c) 2018 Feng Yingcai
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+Used by:
+
 - ico 0.6.0 (https://github.com/mdsteele/rust-ico)
 
 ```text
@@ -13579,6 +13659,37 @@ Used by:
 MIT License
 
 Copyright (c) 2023 Sean Larkin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License
+
+Used by:
+
+- netdev 0.31.0 (https://github.com/shellrow/netdev)
+
+```text
+MIT License
+
+Copyright (c) 2024 shellrow
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -14161,6 +14272,38 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+
+```
+
+### MIT License
+
+Used by:
+
+- data-encoding 2.11.1 (https://github.com/ia0/data-encoding)
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015-2020 Julien Cretin
+Copyright (c) 2017-2020 Google Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ```
 
