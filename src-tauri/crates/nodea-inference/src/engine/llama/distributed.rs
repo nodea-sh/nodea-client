@@ -17,10 +17,10 @@
 //! that drops or repeats a message fails the request instead of corrupting it.
 
 use super::chat::ChatInputs;
-use super::generate::{run_pooled, Plan};
+use super::generate::{check_fits, run_pooled, Plan};
 use super::logits_source::LogitsSource;
 use super::slice::{Hidden, ModelSlice, StageOutput, StageRole, StageSession};
-use crate::types::{ChatTurn, GenerationOptions, GenerationOutcome, TokenUpdate};
+use crate::types::{ChatTurn, GenerationError, GenerationOptions, GenerationOutcome, TokenUpdate};
 use llama_cpp_4::context::LlamaContext;
 use llama_cpp_4::model::AddBos;
 use llama_cpp_4::sampling::LlamaSampler;
@@ -139,7 +139,7 @@ pub fn run_head(
     options: &GenerationOptions,
     n_ctx: u32,
     link: &mut dyn StageLink,
-) -> Result<(), String> {
+) -> Result<(), GenerationError> {
     let mut stage = open_as(slice, n_ctx, StageRole::Head)?;
     let prompt = stage
         .prepare(turns, options)
@@ -148,6 +148,9 @@ pub fn run_head(
     if prompt.is_empty() {
         return Err("the prompt rendered to no tokens".into());
     }
+    // Fail before any hidden state moves: the tail would reject it too, but
+    // only after the head had prefilled the whole prompt through the pool.
+    check_fits(prompt.len(), n_ctx.min(slice.n_ctx()))?;
 
     let chunk_rows = prefill_chunk_tokens(slice.info().n_embd, link.max_message_bytes()) as usize;
     let n_chunks = prompt.len().div_ceil(chunk_rows);
@@ -336,9 +339,11 @@ fn run_tail(
     cancel: &CancellationToken,
     link: &mut dyn StageLink,
     tx: &tokio::sync::mpsc::Sender<TokenUpdate>,
-) -> Result<GenerationOutcome, String> {
+) -> Result<GenerationOutcome, GenerationError> {
     if options.n.unwrap_or(1) > 1 {
-        return Err("n > 1 is not supported for a pooled model".into());
+        return Err(GenerationError::invalid_request(
+            "n > 1 is not supported for a pooled model",
+        ));
     }
     let n_ctx = n_ctx.min(slice.n_ctx());
     let stage = open_as(slice, n_ctx, StageRole::Tail)?;
@@ -346,7 +351,8 @@ fn run_tail(
     // The tail renders the request itself, for its grammar/stop/parse state and
     // to check the head's prompt length (§8.3).
     let model = slice.model();
-    let inputs = ChatInputs::from_request(turns, options)?;
+    let inputs =
+        ChatInputs::from_request(turns, options).map_err(GenerationError::invalid_request)?;
     let params = inputs.apply_params(model.add_bos_token(), model.add_eos_token());
     let applied = slice
         .templates()
@@ -374,7 +380,7 @@ fn run_tail(
     // a cancellation, not a failure.
     match outcome {
         Err(_) if cancel.is_cancelled() => Ok(GenerationOutcome::Cancelled),
-        other => other,
+        other => Ok(other?),
     }
 }
 
@@ -390,13 +396,15 @@ pub async fn generate_tail_streaming<L, F>(
     cancel: &CancellationToken,
     mut link: L,
     mut callback: F,
-) -> Result<GenerationOutcome, String>
+) -> Result<GenerationOutcome, GenerationError>
 where
     L: StageLink + Send + 'static,
     F: FnMut(TokenUpdate) -> Result<(), String>,
 {
     if turns.is_empty() {
-        return Err("No messages in chat request".to_string());
+        return Err(GenerationError::invalid_request(
+            "No messages in chat request",
+        ));
     }
     let turns = turns.to_vec();
     let options = options.clone();
@@ -411,7 +419,7 @@ where
         if let Err(error) = callback(update) {
             drop(rx);
             let _ = task.await;
-            return Err(error);
+            return Err(error.into());
         }
     }
     task.await

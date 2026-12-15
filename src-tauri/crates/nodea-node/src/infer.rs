@@ -109,6 +109,7 @@ impl Generator for ModelGenerator {
             let mm = self.model_manager.lock().await;
             mm.generate_streaming(&turns, &options, &cancel, on_update)
                 .await
+                .map_err(|e| e.to_string())
         })
     }
 }
@@ -269,11 +270,14 @@ impl InferHandler {
             }
         };
         if !sent_last {
-            let mut end = wire::generation_error(
+            let end = wire::generation_error(
                 &ctx.request_id,
-                failure.map(|f| f.0).unwrap_or("Generation ended"),
+                &nodea_inference::GenerationError {
+                    code: failure.map(|f| f.1),
+                    message: failure.map(|f| f.0).unwrap_or("Generation ended").into(),
+                    prompt_tokens: None,
+                },
             );
-            end.error_code = failure.map(|f| f.1.to_string());
             let _ = stream.write_frame(&end.encode_to_vec()).await;
         }
         let mut r = UsageReceipt {

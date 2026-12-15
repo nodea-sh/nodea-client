@@ -111,6 +111,15 @@ jobs:
           NODEA_REQUIRE_TEST_MODELS: '1'
         run: cargo test -p nodea-inference
 
+      # The node's tests that load a real model (LoadModel, the context it
+      # reports, refusing a prompt longer than it) skip in the rust job, which
+      # fetches no models. They need only the smoke model, fetched above.
+      - name: cargo test -p nodea-node (real models)
+        working-directory: src-tauri
+        env:
+          NODEA_REQUIRE_TEST_MODELS: '1'
+        run: cargo test -p nodea-node --test node_tests --test model_manager_tests
+
       # The harness bench_compare.py drives: one short run proves it still
       # builds against the crate's API and writes the JSON the script reads.
       # Only `decode`: this is a debug build on the CPU, where the long-prompt

@@ -1,6 +1,8 @@
 //! The llama.cpp engine, through `llama-cpp-4`.
 
 mod chat;
+mod context_fit;
+mod decoder;
 mod distributed;
 mod generate;
 mod logits_source;
@@ -11,8 +13,8 @@ mod stop;
 mod utf8;
 
 use crate::types::{
-    ChatTurn, GenerationOptions, GenerationOutcome, LoadOptions, ModelInfo, RenderedPrompt,
-    TokenUpdate,
+    ChatTurn, GenerationError, GenerationOptions, GenerationOutcome, LoadOptions, ModelInfo,
+    RenderedPrompt, TokenUpdate,
 };
 use chat::ChatInputs;
 use llama_cpp_4::chat::{ChatParams, ChatTemplates};
@@ -88,6 +90,8 @@ fn take_last_error() -> String {
 
 /// A loaded model, its chat templates and the context size it runs with.
 pub struct Model {
+    // Declared first so it drops first: the context goes before the model.
+    decoder: decoder::Decoder,
     inner: Arc<Inner>,
 }
 
@@ -152,17 +156,22 @@ impl Model {
         options: &GenerationOptions,
         cancel: &CancellationToken,
         mut callback: F,
-    ) -> Result<GenerationOutcome, String>
+    ) -> Result<GenerationOutcome, GenerationError>
     where
         F: FnMut(TokenUpdate) -> Result<(), String>,
     {
         if turns.is_empty() {
-            return Err("No messages in chat request".to_string());
+            return Err(GenerationError::invalid_request(
+                "No messages in chat request",
+            ));
         }
 
         // Everything that can reject the request does so here, before a
-        // single token is generated.
-        let inputs = ChatInputs::from_request(turns, options)?;
+        // single token is generated. A request the chat layer cannot accept
+        // (tool_choice naming a tool that is not there, an unknown
+        // reasoning_effort) is the request's fault, not the node's.
+        let inputs =
+            ChatInputs::from_request(turns, options).map_err(GenerationError::invalid_request)?;
         let applied = self.inner.apply(&inputs)?;
         let plan = generate::Plan::new(&self.inner, &inputs, applied, options)?;
 
@@ -174,17 +183,20 @@ impl Model {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let inner = self.inner.clone();
         let cancel = cancel.clone();
-        let task = tokio::task::spawn_blocking(move || generate::run(&inner, &plan, &cancel, &tx));
+        let task = self
+            .decoder
+            .submit(move |whole| generate::run(&inner, whole, &plan, &cancel, &tx))?;
 
         while let Some(update) = rx.recv().await {
             if let Err(error) = callback(update) {
                 drop(rx);
                 let _ = task.await;
-                return Err(error);
+                return Err(error.into());
             }
         }
         task.await
-            .map_err(|e| format!("Generation panicked: {e}"))?
+            .map_err(|_| "Generation panicked".to_string())?
+            .map_err(GenerationError::from)
     }
 
     /// Generate a response by running `slices` as a stage chain in process,
@@ -202,15 +214,18 @@ impl Model {
         options: &GenerationOptions,
         cancel: &CancellationToken,
         mut callback: F,
-    ) -> Result<GenerationOutcome, String>
+    ) -> Result<GenerationOutcome, GenerationError>
     where
         F: FnMut(TokenUpdate) -> Result<(), String>,
     {
         if turns.is_empty() {
-            return Err("No messages in chat request".to_string());
+            return Err(GenerationError::invalid_request(
+                "No messages in chat request",
+            ));
         }
 
-        let inputs = ChatInputs::from_request(turns, options)?;
+        let inputs =
+            ChatInputs::from_request(turns, options).map_err(GenerationError::invalid_request)?;
         let applied = self.inner.apply(&inputs)?;
         let plan = generate::Plan::new(&self.inner, &inputs, applied, options)?;
         let n_ctx = self.inner.n_ctx;
@@ -226,11 +241,12 @@ impl Model {
             if let Err(error) = callback(update) {
                 drop(rx);
                 let _ = task.await;
-                return Err(error);
+                return Err(error.into());
             }
         }
         task.await
             .map_err(|e| format!("Generation panicked: {e}"))?
+            .map_err(GenerationError::from)
     }
 }
 
@@ -258,12 +274,13 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         }
     })?;
 
-    let n_ctx_train = model.n_ctx_train();
-    let n_ctx = if n_ctx_train > 0 {
-        options.n_ctx.min(n_ctx_train)
-    } else {
-        options.n_ctx
-    };
+    let n_ctx = context_fit::resolve(
+        backend,
+        path,
+        options.n_gpu_layers,
+        options.n_ctx,
+        model.n_ctx_train(),
+    );
 
     let templates = ChatTemplates::from_model(&model, None)
         .map_err(|e| format!("Failed to load model: it has no usable chat template: {e}"))?;
@@ -275,10 +292,13 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         n_ctx,
     };
     inner.info = describe(&inner);
+    let inner = Arc::new(inner);
+    // The context is allocated here, not per request, so a load that cannot
+    // hold it fails now rather than on the first request.
+    let decoder =
+        decoder::Decoder::start(inner.clone()).map_err(|e| format!("Failed to load model: {e}"))?;
     eprintln!("Model loaded successfully! {:?}", inner.info);
-    Ok(Model {
-        inner: Arc::new(inner),
-    })
+    Ok(Model { decoder, inner })
 }
 
 /// What the model can do, probed once at load.

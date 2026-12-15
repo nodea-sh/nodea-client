@@ -4,12 +4,12 @@
 //!   cargo run -p nodea-inference --bin nodea-infer -- \
 //!     --model smoke|tools|lfm2|gemma3|/path/to/file.gguf \
 //!     --request request.json | --prompt "text" \
-//!     [--n-ctx 4096] [--gpu-layers N] [--format jsonl|pretty] [--show-prompt] [--bench]
+//!     [--n-ctx 4096|fit|fit:MB] [--gpu-layers N] [--format jsonl|pretty] [--show-prompt] [--bench]
 //!
 //! No Tauri, no gRPC server, no GPU required (`--gpu-layers 0`).
 
 use nodea_inference::proto::GeneratedText;
-use nodea_inference::{request, test_models, wire, LoadOptions, Model};
+use nodea_inference::{request, test_models, wire, ContextSize, LoadOptions, Model, MIN_CONTEXT};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 const USAGE: &str =
     "usage: nodea-infer --model <name|path.gguf> (--request <file.json> | --prompt <text>)
-                   [--n-ctx N] [--gpu-layers N] [--format jsonl|pretty] [--pretty]
+                   [--n-ctx N|fit|fit:MB] [--gpu-layers N] [--format jsonl|pretty] [--pretty]
                    [--show-prompt] [--bench]
 
   --model        a test model name from tests/models.toml (smoke, tools, lfm2, gemma3)
@@ -47,13 +47,32 @@ struct Args {
     bench: bool,
 }
 
+/// `--n-ctx`: a number of tokens, or `fit` for the app's behaviour (the
+/// largest context that fits free memory, at least 8,192). `fit:MB` also
+/// keeps weights + KV cache within MB megabytes, as the node's budget does.
+fn parse_context(value: &str) -> Result<ContextSize, String> {
+    let fit = |budget_mb| ContextSize::Fit {
+        min: MIN_CONTEXT,
+        budget_mb,
+    };
+    match value.split_once(':') {
+        _ if value == "fit" => Ok(fit(None)),
+        Some(("fit", mb)) => Ok(fit(Some(
+            mb.parse().map_err(|e| format!("--n-ctx fit:MB: {e}"))?,
+        ))),
+        _ => Ok(ContextSize::Fixed(
+            value.parse().map_err(|e| format!("--n-ctx: {e}"))?,
+        )),
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         model: String::new(),
         request: None,
         prompt: None,
         load: LoadOptions {
-            n_ctx: 4096,
+            n_ctx: ContextSize::Fixed(4096),
             ..LoadOptions::default()
         },
         format: Format::Jsonl,
@@ -67,7 +86,7 @@ fn parse_args() -> Result<Args, String> {
             "--model" => args.model = value()?,
             "--request" => args.request = Some(PathBuf::from(value()?)),
             "--prompt" => args.prompt = Some(value()?),
-            "--n-ctx" => args.load.n_ctx = value()?.parse().map_err(|e| format!("--n-ctx: {e}"))?,
+            "--n-ctx" => args.load.n_ctx = parse_context(&value()?)?,
             "--gpu-layers" => {
                 args.load.n_gpu_layers =
                     value()?.parse().map_err(|e| format!("--gpu-layers: {e}"))?
@@ -267,5 +286,5 @@ async fn run(args: Args) -> Result<(), String> {
         );
     }
 
-    outcome.map(|_| ())
+    outcome.map(|_| ()).map_err(|e| e.to_string())
 }

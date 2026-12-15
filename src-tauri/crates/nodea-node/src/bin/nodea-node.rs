@@ -306,6 +306,19 @@ async fn main() {
     );
     // Outlives every connection, so a reconnect finds the model still loaded.
     let core = NodeCore::new(args.cache_dir.clone()).with_p2p(p2p);
+    if let Some(mb) = args.memory_mb {
+        // Size contexts for the memory this node reports, not the machine's.
+        core.model_manager
+            .lock()
+            .await
+            .set_budget_mb(nodea_node::memory::budget_mb(
+                &nodea_node::memory::MemoryReport {
+                    total_memory_mb: mb,
+                    available_memory_mb: mb,
+                    accelerator_memory_mb: None,
+                },
+            ));
+    }
     if let Err(e) = start_local_endpoint(&args, &core.p2p) {
         eprintln!("nodea-node: {e}");
         std::process::exit(1);
@@ -363,14 +376,14 @@ async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
     };
     // What is already resident, as a registry key, so the backend adopts a
     // warm node after a reconnect instead of reloading it.
-    let loaded_model_ref = core
-        .model_manager
-        .lock()
-        .await
+    let manager = core.model_manager.lock().await;
+    let loaded_model_n_ctx = manager.loaded_n_ctx();
+    let loaded_model_ref = manager
         .loaded_model_path()
         .and_then(|path| path.file_name())
         .and_then(|name| name.to_str())
         .and_then(|name| catalogue::registry_key(&args.cache_dir, name));
+    drop(manager);
     DeviceIdentity {
         device_id: args.device_id.clone(),
         device_type: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
@@ -388,6 +401,7 @@ async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
         loaded_model_ref,
         cached_model_refs: catalogue::cached_model_refs(&args.cache_dir),
         holdings: catalogue::scan_holdings(&args.cache_dir),
+        loaded_model_n_ctx,
     }
 }
 
