@@ -107,3 +107,28 @@ describe('ApiClient token refresh', () => {
     expect(listener).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('ApiClient generated tokens', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    invoke.mockResolvedValue(undefined)
+    fetchMock = vi.fn().mockResolvedValue(ok([]))
+    vi.stubGlobal('fetch', fetchMock)
+    apiClient.setToken('t')
+  })
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  const url = () => String(fetchMock.mock.calls[0][0])
+
+  it('asks for all of the user\'s devices by default', async () => {
+    await apiClient.getGeneratedTokens('1d')
+    expect(url()).toMatch(/\/v1\/generated-tokens-ts\?range=1d$/)
+  })
+
+  it('narrows the series to one device', async () => {
+    await apiClient.getGeneratedTokens('1d', 'dev 1')
+    expect(url()).toMatch(/\/v1\/generated-tokens-ts\?range=1d&device_id=dev%201$/)
+  })
+})

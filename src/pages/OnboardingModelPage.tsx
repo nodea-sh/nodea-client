@@ -40,9 +40,9 @@ export function OnboardingModelPage() {
 
   // Nothing to set up: a member can't add models, and an organization that
   // already has one doesn't need this step.
-  if (!isAdmin || hasModels) return <Navigate to="/node" replace />
+  if (!isAdmin || hasModels) return <Navigate to="/status" replace />
 
-  const start = () => navigate('/node', { replace: true })
+  const start = () => navigate('/status', { replace: true })
 
   const addSelected = async () => {
     if (!selected) return

@@ -4,16 +4,19 @@
 mod app_updater;
 mod auth;
 mod grpc_client;
+mod popover;
 
 // The node's core lives in the library (see lib.rs) so integration tests can
 // reach it; these re-exports keep `crate::…` paths working in the binary.
 pub use ai4all_tauri::{devlog, model_manager, openai_request, proto, protocol, reconnect, status};
 
+use ai4all_tauri::power::{self, PowerSettings, PowerView};
 use ai4all_tauri::token_store::{StoredTokens, TokenStore};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent, Wry};
 use tokio::sync::Mutex;
 
@@ -70,6 +73,22 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 
     if let Some(tray) = app.tray_by_id("main") {
         tray.set_menu(Some(menu))?;
+        // A left click opens the popover (popover.rs); the menu stays on the
+        // right click. Linux reports no tray clicks, so it keeps the menu on
+        // both.
+        #[cfg(not(target_os = "linux"))]
+        tray.set_show_menu_on_left_click(false)?;
+        tray.on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            } = event
+            {
+                popover::toggle(tray.app_handle(), rect);
+            }
+        });
     }
     app.manage(TrayItems {
         status,
@@ -175,8 +194,10 @@ fn handle_menu_event(app_handle: &tauri::AppHandle, event: MenuEvent) {
                             .await;
                     }
                     TrayToggle::Resume => {
-                        let _ =
-                            connect_grpc(app_handle.state::<AppState>(), app_handle.clone()).await;
+                        let state = app_handle.state::<AppState>();
+                        let _ = state.power.set_paused_for_battery(false);
+                        let _ = connect_grpc(state, app_handle.clone()).await;
+                        emit_power(&app_handle, None);
                     }
                 }
 
@@ -258,6 +279,8 @@ struct AppState {
     /// The P2P shared base. Default options only: the test switches of
     /// `nodea-node --p2p-test` cannot be set in the app.
     p2p: ai4all_tauri::p2p::P2pRuntime,
+    /// Settings › Only while plugged in (power.rs).
+    power: Arc<PowerSettings>,
     /// Settings › Local API (P2P project 2 §4.7).
     local_api: Arc<ai4all_tauri::local_api::LocalApiService>,
 }
@@ -1264,6 +1287,157 @@ fn get_or_create_device_id(app_handle: &tauri::AppHandle) -> String {
     }
 }
 
+/// Passed by a launch at login; see the autostart plugin in main().
+const AUTOSTART_ARG: &str = "--autostart";
+/// How often the battery is read.
+const POWER_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn emit_power(app_handle: &tauri::AppHandle, on_battery: Option<Option<bool>>) {
+    let state = app_handle.state::<AppState>();
+    let reading = on_battery.unwrap_or_else(power::read_on_battery);
+    let _ = app_handle.emit("power-changed", state.power.view(reading));
+}
+
+/// Pauses or resumes sharing for the battery, as power::decide says.
+async fn apply_power(app_handle: &tauri::AppHandle, on_battery: bool, entered_battery: bool) {
+    let state = app_handle.state::<AppState>();
+    let sharing = matches!(
+        *state.connection_status.lock().await,
+        status::ConnectionStatus::Connected
+            | status::ConnectionStatus::Connecting
+            | status::ConnectionStatus::Error { .. }
+    );
+    let action = power::decide(
+        state.power.plugged_in_only(),
+        on_battery,
+        entered_battery,
+        state.power.paused_for_battery(),
+        sharing,
+    );
+    match action {
+        power::Action::None => return,
+        power::Action::Pause => {
+            // Drains a pool part first, like the user's own pause.
+            let _ = drain_and_disconnect_grpc(state.clone(), app_handle.clone()).await;
+            let _ = state.power.set_paused_for_battery(true);
+            // Power first: the app reads the pause as "on battery" when the
+            // sharing change arrives.
+            emit_power(app_handle, Some(Some(on_battery)));
+            let _ = app_handle.emit("sharing-changed", false);
+        }
+        power::Action::Resume => {
+            // Not signed in yet (right after launch): kept for the next reading.
+            if connect_grpc(state.clone(), app_handle.clone())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = state.power.set_paused_for_battery(false);
+            let _ = app_handle.emit("sharing-changed", true);
+        }
+    }
+    refresh_tray(&state, app_handle).await;
+    emit_power(app_handle, Some(Some(on_battery)));
+}
+
+/// Reads the battery for as long as the app runs. Only a change from power to
+/// battery pauses (power::decide), so sharing the user resumed on battery
+/// stays on.
+async fn watch_power(app_handle: tauri::AppHandle) {
+    let mut last: Option<bool> = None;
+    let mut ticks = tokio::time::interval(POWER_POLL);
+    loop {
+        ticks.tick().await;
+        let reading = tokio::task::spawn_blocking(power::read_on_battery)
+            .await
+            .ok()
+            .flatten();
+        let Some(on_battery) = reading else { continue };
+        let entered_battery = on_battery && last == Some(false);
+        let changed = last != Some(on_battery);
+        last = Some(on_battery);
+        apply_power(&app_handle, on_battery, entered_battery).await;
+        if changed {
+            emit_power(&app_handle, Some(Some(on_battery)));
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_power_state(state: tauri::State<'_, AppState>) -> Result<PowerView, String> {
+    let reading = tokio::task::spawn_blocking(power::read_on_battery)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(state.power.view(reading))
+}
+
+#[tauri::command]
+async fn set_plugged_in_only(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    on: bool,
+) -> Result<PowerView, String> {
+    state.power.set_plugged_in_only(on)?;
+    let reading = tokio::task::spawn_blocking(power::read_on_battery)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Turning it on while on battery counts as going on battery now; turning
+    // it off resumes a pause it made.
+    if let Some(on_battery) = reading {
+        apply_power(&app_handle, on_battery, on && on_battery).await;
+    }
+    emit_power(&app_handle, Some(reading));
+    Ok(state.power.view(reading))
+}
+
+/// The app starting on battery with the setting on: it does not connect, and
+/// plugging in starts sharing (see useNodePhase's first connection).
+#[tauri::command]
+async fn hold_sharing_for_battery(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    state.power.set_paused_for_battery(true)?;
+    emit_power(&app_handle, None);
+    let _ = app_handle.emit("sharing-changed", false);
+    Ok(())
+}
+
+/// The user resumed sharing: the battery pause is theirs to end, and plugging
+/// in later has nothing to resume.
+#[tauri::command]
+async fn clear_battery_pause(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    if state.power.paused_for_battery() {
+        state.power.set_paused_for_battery(false)?;
+        emit_power(&app_handle, None);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_main_window(app_handle: tauri::AppHandle) {
+    popover::hide(&app_handle);
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn hide_tray_popover(app_handle: tauri::AppHandle) {
+    popover::hide(&app_handle);
+}
+
+#[tauri::command]
+fn quit_app(app_handle: tauri::AppHandle) {
+    // A ready update installs on the way out, as with the tray's Quit.
+    app_handle.exit(0);
+}
+
 fn main() {
     tauri::Builder::default()
         // Must be the first plugin. On Windows and Linux a nodea:// link
@@ -1280,6 +1454,10 @@ fn main() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![AUTOSTART_ARG]),
+        ))
         .setup(|app| {
             use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -1388,7 +1566,10 @@ fn main() {
                 device_key,
                 p2p,
                 local_api,
+                power: Arc::new(PowerSettings::new(&app_data_dir)),
             });
+            app.manage(popover::PopoverState::default());
+            tauri::async_runtime::spawn(watch_power(app.handle().clone()));
 
             build_tray(app)?;
 
@@ -1420,7 +1601,13 @@ fn main() {
             // Keep running behind the tray on close/quit instead of exiting -
             // only the tray's own "Quit" item (see handle_menu_event) performs
             // a real app_handle.exit(0).
+            // A launch at login (Settings > Open at login) starts in the menu
+            // bar; any other launch opens the window, which starts hidden in
+            // tauri.conf.json so the login launch never flashes it.
             if let Some(window) = app.get_webview_window("main") {
+                if !std::env::args().any(|a| a == AUTOSTART_ARG) {
+                    let _ = window.show();
+                }
                 window.clone().on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
@@ -1462,6 +1649,13 @@ fn main() {
             get_local_api,
             set_local_api_enabled,
             regenerate_local_token,
+            get_power_state,
+            set_plugged_in_only,
+            hold_sharing_for_battery,
+            clear_battery_pause,
+            open_main_window,
+            hide_tray_popover,
+            quit_app,
             app_updater::get_update_state,
             app_updater::check_for_updates,
             app_updater::restart_to_update

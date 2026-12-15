@@ -31,7 +31,7 @@ export function LoginPage() {
   const { login, signupWithInvitation, loginWithGoogle } = useAuth()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  const redirectTo = searchParams.get('redirect') || '/node'
+  const redirectTo = searchParams.get('redirect') || '/status'
 
   const isInvitedSignup = !!(invitationDetails && invitationToken)
 
@@ -73,7 +73,7 @@ export function LoginPage() {
         await signupWithInvitation(invitationToken, email, password)
         sessionStorage.removeItem('pending_invitation_token')
         sessionStorage.removeItem('just_signed_up')
-        navigate('/node')
+        navigate('/status')
         return
       }
 

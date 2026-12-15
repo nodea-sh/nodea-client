@@ -44,6 +44,16 @@
   --n-bar-5: #8a7dcf;
   --n-bar-6: #9184d9;
 
+  /* ---- Status (health) ------------------------------------------------
+   * Meaning only: ok = sharing and healthy, warn = degraded or retrying,
+   * bad = blocked and needs the user. Purple stays brand / getting ready. */
+  --n-ok: #6fcf97;
+  --n-ok-soft: rgba(111, 207, 151, 0.14);
+  --n-warn: #e7b85c;
+  --n-warn-soft: rgba(231, 184, 92, 0.14);
+  --n-bad: #ef7b7b;
+  --n-bad-soft: rgba(239, 123, 123, 0.14);
+
   /* ---- Accent tints (interaction) ------------------------------------- */
   --n-tint-row: rgba(145, 132, 217, 0.05);
   --n-tint-hover: rgba(145, 132, 217, 0.08);
@@ -133,6 +143,13 @@ button { font-family: var(--n-font); }
   50%      { opacity: 0.35; transform: scale(0.82); }
 }
 @keyframes noc-spin { to { transform: rotate(360deg); } }
+@keyframes noc-ping {
+  0%   { transform: scale(1); opacity: 0.55; }
+  80%, 100% { transform: scale(2.6); opacity: 0; }
+}
+@keyframes noc-flow {
+  to { background-position: 24px 0; }
+}
 @keyframes noc-slide {
   0%   { transform: translateX(-100%); }
   100% { transform: translateX(320%); }
@@ -141,9 +158,11 @@ button { font-family: var(--n-font); }
 .n-pulse { animation: noc-pulse 2.4s ease-in-out infinite; }
 .n-spin  { animation: noc-spin 1.1s linear infinite; }
 .n-slide { animation: noc-slide 1.3s ease-in-out infinite; }
+.n-ping  { animation: noc-ping 2.2s cubic-bezier(0, 0, 0.2, 1) infinite; }
+.n-flow  { animation: noc-flow 1.2s linear infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .n-pulse, .n-spin, .n-slide { animation: none; }
+  .n-pulse, .n-spin, .n-slide, .n-ping, .n-flow { animation: none; }
 }
 
 /* ---- Scrollbars ------------------------------------------------------- */

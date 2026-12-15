@@ -2,6 +2,7 @@
 // This simulates the status indicator behavior without a real backend
 
 import type { PoolView } from './api'
+import { demoSearch } from '@/lib/demoSearch'
 
 interface ConnectionStatus {
   type: 'Disconnected' | 'Connecting' | 'Connected' | 'Error' | 'Refused'
@@ -176,6 +177,20 @@ const simulateModelLifecycle = () => {
   }, 5000)
 }
 
+const power = { plugged_in_only: true, paused_for_battery: false }
+
+function powerView() {
+  const params = new URLSearchParams(demoSearch())
+  const hasBattery = params.get('battery') !== 'none'
+  const onBattery = hasBattery && params.get('power') === 'battery'
+  return {
+    has_battery: hasBattery,
+    on_battery: onBattery,
+    plugged_in_only: power.plugged_in_only,
+    paused_for_battery: power.paused_for_battery || (onBattery && power.plugged_in_only && params.get('phase') === 'paused'),
+  }
+}
+
 // Mock Tauri invoke
 export const mockInvoke = async <T>(command: string, args?: any): Promise<T> => {
   console.log(`[Mock Tauri] Invoking command: ${command}`, args)
@@ -258,6 +273,33 @@ export const mockInvoke = async <T>(command: string, args?: any): Promise<T> => 
       console.log('[Mock Tauri] restart_to_update')
       return undefined as unknown as T
 
+    // Settings › Only while plugged in. ?power=battery puts the demo laptop on
+    // battery; ?battery=none makes it a desktop.
+    case 'get_power_state':
+      return powerView() as unknown as T
+
+    case 'set_plugged_in_only':
+      power.plugged_in_only = Boolean((args as { on?: boolean } | undefined)?.on)
+      if (!power.plugged_in_only) power.paused_for_battery = false
+      emitEvent('power-changed', powerView())
+      return powerView() as unknown as T
+
+    case 'hold_sharing_for_battery':
+      power.paused_for_battery = true
+      emitEvent('power-changed', powerView())
+      return undefined as unknown as T
+
+    case 'clear_battery_pause':
+      power.paused_for_battery = false
+      emitEvent('power-changed', powerView())
+      return undefined as unknown as T
+
+    case 'open_main_window':
+    case 'hide_tray_popover':
+    case 'quit_app':
+      console.log(`[Mock Tauri] ${command}`)
+      return undefined as unknown as T
+
     case 'get_model_cache_info':
       return {
         path: '~/Library/Application Support/Nodea/models',
@@ -304,7 +346,7 @@ const FORCED_BYTES_PER_SEC = 32 * 1024 ** 2
 const FORCED_LOAD_MS = 12_400
 
 const getForcedPhase = (): string | null => {
-  return new URLSearchParams(window.location.search).get('phase')
+  return new URLSearchParams(demoSearch()).get('phase')
 }
 
 /**
@@ -339,7 +381,7 @@ export const demoPool = (): { model_ref: string; pool: PoolView } | null => {
   const status = phase === 'pool-serving' ? 'ready' : phase === 'pool-degraded' ? 'degraded' : 'forming'
   const self = phase === 'part-downloading' ? 'downloading' : phase === 'part-loading' ? 'loading' : 'ready'
   // ?link=relay: the hops are down and the pool goes through Nodea (US-069).
-  const relayed = new URLSearchParams(window.location.search).get('link') === 'relay'
+  const relayed = new URLSearchParams(demoSearch()).get('link') === 'relay'
   const hop = (from: number, to: number) => relayed
     ? { from_position: from, to_position: to, link: 'down', medium: null, rtt_us: null, reason: 'unreachable' }
     : { from_position: from, to_position: to, link: 'up', medium: 'ethernet', rtt_us: 300, reason: null }
@@ -369,7 +411,7 @@ export const demoPool = (): { model_ref: string; pool: PoolView } | null => {
 const MOCK_UPDATE_VERSION = '26.11.3'
 
 const getForcedUpdate = () => {
-  switch (new URLSearchParams(window.location.search).get('update')) {
+  switch (new URLSearchParams(demoSearch()).get('update')) {
     case 'downloading':
       return { state: 'downloading', version: MOCK_UPDATE_VERSION, progress: 40 }
     case 'ready':
@@ -386,9 +428,11 @@ const getForcedUpdate = () => {
  * an idle GPU otherwise. Used by tests/node.spec.ts.
  */
 const getForcedUsage = () => {
-  const params = new URLSearchParams(window.location.search)
+  const params = new URLSearchParams(demoSearch())
   const raw = params.get('usage')
-  const percent = raw === 'none' ? null : Number(raw ?? 0)
+  // No ?usage= (or ?usage=live): a value that moves, so the demo looks alive.
+  const live = 34 + 18 * Math.sin(Date.now() / 5000) + Math.random() * 10
+  const percent = raw === 'none' ? null : raw === null || raw === 'live' ? live : Number(raw)
   return { source: params.get('usageSource') === 'cpu' ? 'cpu' : 'gpu', percent }
 }
 
@@ -397,8 +441,9 @@ const getForcedUsage = () => {
  * otherwise. Used by tests/node.spec.ts.
  */
 const getForcedP2p = () => {
-  const p2p = new URLSearchParams(window.location.search).get('p2p')
-  return { active: p2p !== null, connected_peers: 0, os_denied: p2p === 'os_denied' }
+  const p2p = new URLSearchParams(demoSearch()).get('p2p')
+  const peers = Number(new URLSearchParams(demoSearch()).get('peers') ?? (p2p === null ? 0 : 2))
+  return { active: p2p !== null, connected_peers: peers, os_denied: p2p === 'os_denied' }
 }
 
 /**
@@ -409,7 +454,7 @@ const getForcedP2p = () => {
  */
 let localTokens = 0
 const nextLocalToken = () => `nodea_local_demo${String(++localTokens).padStart(4, '0')}token${localTokens}f9a`
-const localApiParam = new URLSearchParams(window.location.search).get('localApi')
+const localApiParam = new URLSearchParams(demoSearch()).get('localApi')
 const localApi = {
   enabled: localApiParam === 'on' || localApiParam === 'private',
   token: nextLocalToken(),

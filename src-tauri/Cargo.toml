@@ -33,7 +33,7 @@ nodea-inference = { path = "crates/nodea-inference" }
 nodea-node = { path = "crates/nodea-node" }
 nodea-p2p = { path = "crates/nodea-p2p" }
 nodea-usage = { path = "crates/nodea-usage" }
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-deep-link = "2"
 # Opens the web console from Settings > Account; scoped in capabilities/.
 tauri-plugin-opener = "2"
@@ -43,6 +43,11 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 # In-app updates; driven from Rust only (src/updater.rs), so the frontend gets
 # no updater permission in capabilities/.
 tauri-plugin-updater = "2"
+# Settings > Open at login. A login launch passes --autostart and starts in the
+# menu bar without the window (see main.rs).
+tauri-plugin-autostart = "2"
+# Settings > Only while plugged in: whether a laptop runs on battery (power.rs).
+starship-battery = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }

@@ -67,10 +67,13 @@ function axisLabels(stats: TokenStatsResponse[], range: ChartRange): string[] {
  * Renders the backend's buckets as-is, one bar each (oldest first); the range
  * is owned by the caller because it decides what gets fetched.
  */
-export function ThroughputChart({ stats, range, onRangeChange }: {
+export function ThroughputChart({ stats, range, onRangeChange, title, className = 'mt-[26px]' }: {
   stats: TokenStatsResponse[]
   range: ChartRange
   onRangeChange: (range: ChartRange) => void
+  /** Replaces the default "Throughput" label, next to the range picker. */
+  title?: React.ReactNode
+  className?: string
 }) {
   const rates = useMemo(() => perMinute(stats, range), [stats, range])
   const top = niceMax(Math.max(...rates, 0))
@@ -78,11 +81,13 @@ export function ThroughputChart({ stats, range, onRangeChange }: {
   const labels = useMemo(() => axisLabels(stats, range), [stats, range])
 
   return (
-    <div className="mt-[26px]">
+    <div className={className}>
       <div className="flex items-center justify-between gap-3">
-        <span className="text-[14px] font-semibold leading-none text-[var(--n-text-2)]">
-          Throughput <span className="font-normal text-[var(--n-text-3)]">· tokens / min</span>
-        </span>
+        {title ?? (
+          <span className="text-[14px] font-semibold leading-none text-[var(--n-text-2)]">
+            Throughput <span className="font-normal text-[var(--n-text-3)]">· tokens / min</span>
+          </span>
+        )}
         <span className="flex gap-0.5 rounded-[7px] bg-[var(--n-sidebar)] p-0.5">
           {(['1h', '1d', '1w'] as ChartRange[]).map((r) => (
             <button key={r} onClick={() => onRangeChange(r)}
@@ -98,13 +103,13 @@ export function ThroughputChart({ stats, range, onRangeChange }: {
         </span>
       </div>
 
-      <div className="mt-3.5 flex gap-2">
+      <div className="mt-3 flex gap-2">
         <div data-testid="throughput-axis"
-             className="flex h-24 w-9 shrink-0 flex-col justify-between text-right text-[11px] leading-none text-[var(--n-text-4)] tabular-nums">
+             className="flex h-20 w-9 shrink-0 flex-col justify-between text-right text-[11px] leading-none text-[var(--n-text-4)] tabular-nums">
           {[top, top / 2, 0].map((v) => <span key={v} className="-my-[5px]">{compact.format(v)}</span>)}
         </div>
 
-        <div className="relative flex h-24 flex-1 items-end gap-[3px]">
+        <div className="relative flex h-20 flex-1 items-end gap-[3px]">
           {[0, 50, 100].map((p) => (
             <div key={p} className="pointer-events-none absolute inset-x-0 border-t border-dashed border-[var(--n-line-strong)]"
                  style={{ bottom: `${p}%` }} />

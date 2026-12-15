@@ -50,6 +50,7 @@
     }
   },
   "app": {
+    "macOSPrivateApi": true,
     "withGlobalTauri": false,
     "security": {
       "csp": null
@@ -62,11 +63,14 @@
     "windows": [
       {
         "label": "main",
+        "visible": false,
         "fullscreen": false,
         "resizable": true,
         "title": "",
-        "width": 1200,
-        "height": 800,
+        "width": 920,
+        "height": 480,
+        "minWidth": 760,
+        "minHeight": 480,
         "url": "?demo=false",
         "decorations": true,
         "titleBarStyle": "Overlay",

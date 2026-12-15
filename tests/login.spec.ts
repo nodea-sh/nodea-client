@@ -68,7 +68,7 @@ test.describe('Login Page', () => {
     expect(page.url()).not.toContain('/login')
     // Proves the redirect landed in the authenticated shell rather than
     // bouncing straight back out of ProtectedRoute.
-    await expect(page.locator('nav a:has-text("Node")')).toBeVisible()
+    await expect(page.getByRole('navigation').getByRole('link', { name: 'Status' })).toBeVisible()
   })
 
   test('should link to the dedicated signup page', async ({ page }) => {
