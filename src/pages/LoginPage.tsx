@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-do
 import { useAuth } from '@/contexts/AuthContext'
 import { apiClient } from '@/lib/api'
 import type { PasswordResetLoginState } from './ResetPasswordPage'
+import { AuthAlert, AuthField, AuthLayout, GoogleMark, authLink, authPrimaryButton, authSecondaryButton } from '@/components/AuthLayout'
 
 // Only accounts created before signups could log in unconfirmed still get
 // this from Supabase; confirming (or resending) the link unblocks them.
@@ -116,88 +117,62 @@ export function LoginPage() {
     }
   }
 
+  const subtitle = error ? <AuthAlert>{error}</AuthAlert>
+    : searchParams.get('account') === 'deleted' ? <span role="status" className="text-[var(--n-text-2)]">This account was deleted. This device stopped sharing compute.</span>
+    : resetState?.passwordReset ? <span role="status" className="text-[var(--n-text-2)]">Your password was changed. Sign in with your new password.</span>
+    : isInvitedSignup ? <>Joining <strong className="text-[var(--n-text-2)]">{invitationDetails?.organizationName}</strong> as {invitationDetails?.role}.</>
+    : "This device joins your organization's network."
+
   return (
-    <div className="flex h-screen flex-col justify-center bg-[var(--n-bg)] px-[54px]">
-      <div className="n-drag absolute left-0 right-0 top-0 h-[46px]" data-tauri-drag-region />
-
-      <span className="flex h-[34px] w-[34px] items-center justify-center rounded-[10px] bg-[var(--n-accent)] text-[16px] font-semibold leading-none text-[var(--n-bg)]">
-        N
-      </span>
-
-      <h2 className="mb-1.5 mt-[22px] text-[25px] font-semibold leading-[1.25] tracking-[-0.02em] text-[var(--n-text)]">
-        {isInvitedSignup ? 'Create your account' : 'Welcome back'}
-      </h2>
-      {searchParams.get('account') === 'deleted' && (
-        <p role="status" className="mb-3 max-w-[360px] text-[14.5px] leading-[1.5] text-[var(--n-text-2)]">
-          This account was deleted. This device stopped sharing compute.
-        </p>
+    <AuthLayout title={isInvitedSignup ? `Join ${invitationDetails?.organizationName} on Nodea` : 'Sign in to Nodea'}
+                subtitle={subtitle}>
+      {!isInvitedSignup && (
+        <>
+          <button type="button" onClick={handleGoogleLogin} disabled={loading} className={authSecondaryButton}>
+            <GoogleMark /> Continue with Google
+          </button>
+          <div className="my-3.5 flex items-center gap-2.5 text-[12px] text-[var(--n-text-4)] before:h-px before:flex-1 before:bg-[var(--n-line-strong)] after:h-px after:flex-1 after:bg-[var(--n-line-strong)]">
+            or
+          </div>
+        </>
       )}
-      {resetState?.passwordReset && (
-        <p role="status" className="mb-3 max-w-[360px] text-[14.5px] leading-[1.5] text-[var(--n-text-2)]">
-          Your password was changed. Sign in with your new password.
-        </p>
-      )}
-      <p className="mb-[22px] max-w-[360px] text-[14.5px] leading-[1.5] text-[var(--n-text-3)]">
-        {isInvitedSignup
-          ? <>Joining <strong className="text-[var(--n-text-2)]">{invitationDetails?.organizationName}</strong> as {invitationDetails?.role}.</>
-          : 'Sign in and this device joins the network.'}
-      </p>
 
-      <form onSubmit={submit} className="flex max-w-[360px] flex-col gap-2">
+      <form onSubmit={submit} className="flex flex-col gap-3">
         {unconfirmed && (
-          <div className="rounded-[8px] border border-[var(--n-border)] bg-[var(--n-sidebar)] p-3 text-[14px] leading-[1.5]">
+          <div className="rounded-[8px] border border-[var(--n-border)] bg-[var(--n-sidebar)] p-3 text-[13px] leading-[1.5]">
             <p className="font-semibold text-[var(--n-text)]">Please confirm your email</p>
-            <p className="mt-1 text-[var(--n-text-3)]">Check your inbox for a confirmation link before signing in.</p>
+            <p className="mt-0.5 text-[var(--n-text-3)]">Check your inbox for a confirmation link before signing in.</p>
             {resent ? (
-              <p className="mt-1.5 text-[var(--n-text-3)]">Confirmation email resent.</p>
+              <p className="mt-1 text-[var(--n-text-3)]">Confirmation email resent.</p>
             ) : (
-              <button type="button" onClick={handleResendConfirmation} disabled={resending}
-                      className="mt-1.5 text-[var(--n-accent-400)] hover:text-[var(--n-accent-300)]">
+              <button type="button" onClick={handleResendConfirmation} disabled={resending} className={`mt-1 ${authLink}`}>
                 {resending ? 'Resending…' : 'Resend confirmation email'}
               </button>
             )}
           </div>
         )}
 
-        {error && <p role="alert" className="text-[13.5px] leading-[1.4] text-[var(--n-text-2)]">{error}</p>}
+        <AuthField id="email" label="Email" type="email" value={email}
+                   onChange={(e) => !invitationDetails && setEmail(e.target.value)}
+                   readOnly={!!invitationDetails} required autoFocus autoComplete="email"
+                   placeholder="you@company.com" />
+        <AuthField id="password" label="Password" type="password" value={password}
+                   onChange={(e) => setPassword(e.target.value)}
+                   required autoComplete={isInvitedSignup ? 'new-password' : 'current-password'}
+                   aside={!isInvitedSignup && (
+                     <Link to="/forgot-password" state={{ email }} className={authLink}>Forgot password?</Link>
+                   )} />
 
-        <input id="email" type="email" value={email}
-               onChange={(e) => !invitationDetails && setEmail(e.target.value)}
-               readOnly={!!invitationDetails} required autoFocus
-               placeholder="you@company.com"
-               className="rounded-[8px] border border-[var(--n-border)] bg-[var(--n-sidebar)] px-3 py-2.5 text-[15px] leading-[1.2] text-[var(--n-text)] outline-none placeholder:text-[var(--n-text-4)] focus:border-[var(--n-accent-800)] disabled:opacity-60" />
-        <input id="password" type="password" value={password}
-               onChange={(e) => setPassword(e.target.value)}
-               required placeholder="Password"
-               className="rounded-[8px] border border-[var(--n-border)] bg-[var(--n-sidebar)] px-3 py-2.5 text-[15px] leading-[1.2] text-[var(--n-text)] outline-none placeholder:text-[var(--n-text-4)] focus:border-[var(--n-accent-800)]" />
-
-        <button type="submit" disabled={loading}
-                className="mt-1.5 rounded-[8px] border border-[var(--n-accent)] bg-transparent px-3 py-2.5 text-[15px] font-semibold leading-[1.2] text-[var(--n-accent-300)] transition-colors hover:bg-[rgba(145,132,217,.14)] disabled:opacity-45">
-          {loading ? 'Signing in…' : isInvitedSignup ? 'Sign up' : 'Sign in'}
+        <button type="submit" disabled={loading} className={`mt-1 ${authPrimaryButton}`}>
+          {loading ? (isInvitedSignup ? 'Creating account…' : 'Signing in…') : isInvitedSignup ? 'Create account' : 'Sign in'}
         </button>
-
-        {!isInvitedSignup && (
-          <p className="mt-1 text-[13.5px] leading-none text-[var(--n-text-3)]">
-            Don't have an account?{' '}
-            <Link to="/signup" className="font-medium text-[var(--n-accent-400)] hover:text-[var(--n-accent-300)]">
-              Sign up
-            </Link>
-            {' · '}
-            <Link to="/forgot-password" state={{ email }}
-                  className="font-medium text-[var(--n-accent-400)] hover:text-[var(--n-accent-300)]">
-              Forgot password?
-            </Link>
-          </p>
-        )}
       </form>
 
-      <div className="mt-3.5 text-[13.5px] leading-none text-[var(--n-text-3)]">
-        or{' '}
-        <button onClick={handleGoogleLogin} disabled={loading}
-                className="text-[var(--n-accent)] hover:text-[var(--n-accent-300)]">
-          continue with Google
-        </button>
-      </div>
-    </div>
+      {!isInvitedSignup && (
+        <p className="mt-4 text-center text-[13px] text-[var(--n-text-3)]">
+          New to Nodea? <Link to="/signup" className={authLink}>Create an account</Link>
+        </p>
+      )}
+    </AuthLayout>
   )
 }
