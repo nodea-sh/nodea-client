@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { useOutletContext } from 'react-router-dom'
+import { useLocation } from 'react-router-dom'
 import { invoke } from '@tauri-apps/api/core'
+import { ArrowsClockwise, Check, Code, Copy, Eye, EyeSlash } from '@phosphor-icons/react'
 import { useAuth } from '@/contexts/AuthContext'
-import { AccountSection } from '@/components/account/AccountSection'
 import {
   Dialog,
   DialogContent,
@@ -15,7 +15,10 @@ import { maskToken, snippet, SNIPPET_LABELS, type SnippetKind, useLocalApi } fro
 import { apiClient } from '@/lib/api'
 import { isDemoMode, mockInvoke } from '@/lib/mockTauri'
 import { isTauriApp } from '@/lib/platform'
-import type { NodeState } from '@/hooks/useNodePhase'
+import { useShell } from '@/hooks/useShell'
+import { usePower } from '@/hooks/usePower'
+import { isOpenAtLogin, setOpenAtLogin } from '@/lib/autostart'
+import { WEB_CONSOLE_URL, openInBrowser } from '@/lib/webConsole'
 import { version as appVersion } from '../../package.json'
 
 interface ModelCacheInfo {
@@ -28,9 +31,12 @@ function formatGB(bytes: number): string {
 }
 
 export function SettingsPage() {
-  const node = useOutletContext<NodeState>()
-  const { logout } = useAuth()
+  const { node } = useShell()
+  const { user, logout } = useAuth()
   const [cache, setCache] = useState<ModelCacheInfo | null>(null)
+  const power = usePower()
+  const [atLogin, setAtLogin] = useOpenAtLogin()
+  const { hash } = useLocation()
 
   useEffect(() => {
     const demo = isDemoMode()
@@ -38,6 +44,10 @@ export function SettingsPage() {
       .then(setCache)
       .catch(console.error)
   }, [])
+
+  useEffect(() => {
+    if (hash) document.getElementById(hash.slice(1))?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [hash])
 
   const revealCache = () => {
     if (!cache) return
@@ -49,30 +59,71 @@ export function SettingsPage() {
   }
 
   return (
-    <div className="p-[30px]">
-      <h1 className="mb-6 text-[26px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--n-text)]">
-        Settings
-      </h1>
+    <div className="mx-auto grid max-w-[860px] grid-cols-2 items-start gap-x-3 px-6 py-4">
+      <div className="flex flex-col gap-4">
+        <Group title="Sharing">
+          <Row title="Share compute" description="Offer spare capacity to your organization."
+               control={<Switch label="Share compute" on={node.sharing}
+                                onChange={(on) => (on ? node.setSharing(true) : node.requestPause())} />} />
+          <Row title="Only while plugged in"
+               description={power.view && !power.view.has_battery ? 'No battery on this device.' : 'Pause on battery, resume on power.'}
+               control={<Switch label="Only while plugged in" on={power.view?.plugged_in_only ?? false}
+                                disabled={!power.view?.has_battery} onChange={power.setPluggedInOnly} />} />
+          <Row title="Open at login" description="Start in the menu bar so sharing resumes."
+               control={<Switch label="Open at login" on={atLogin ?? false} disabled={atLogin === null}
+                                onChange={setAtLogin} />} />
+        </Group>
 
-      <div className="flex flex-col gap-0.5">
-        <NodeNameRow />
-        <Row title="Share compute" description="Whenever this device is awake and plugged in."
-             control={<Switch label="Share compute" on={node.sharing}
-                              onChange={(on) => (on ? node.setSharing(true) : node.requestPause())} />} />
-        <Row last title="Model cache"
-             description={cache ? `${formatGB(cache.size_bytes)} in ${cache.path}` : 'Calculating…'}
-             control={<GhostButton onClick={revealCache} disabled={!cache}>Reveal</GhostButton>} />
+        <Group title="This device">
+          <NodeNameRow />
+          <Row title="Model cache"
+               description={cache ? <span title={cache.path}>{formatGB(cache.size_bytes)} · {cache.path}</span> : 'Calculating…'}
+               control={<GhostButton onClick={revealCache} disabled={!cache}>Reveal</GhostButton>} />
+        </Group>
       </div>
 
-      <LocalApiSection model={node.orgModelRef} />
+      <div className="flex flex-col gap-4">
+        <LocalApiSection model={node.orgModelRef} />
 
-      <AccountSection />
-
-      <div className="mt-[26px] flex items-center justify-between border-t border-[var(--n-line)] pt-[18px]">
-        <span className="text-[13.5px] leading-[1.5] text-[var(--n-text-4)]">Nodea {appVersion}</span>
-        <GhostButton onClick={logout}>Sign out</GhostButton>
+        <Group title="Account">
+          <Row title={user?.email ?? 'Signed in'} description="Team, models and keys live on the web."
+               control={<GhostButton onClick={() => openInBrowser(WEB_CONSOLE_URL)}>Web console</GhostButton>} />
+          <Row title={`Nodea ${appVersion}`} description="Updates install when you restart."
+               control={<GhostButton onClick={logout}>Sign out</GhostButton>} />
+        </Group>
       </div>
     </div>
+  )
+}
+
+/* Settings › Open at login; null until read. */
+function useOpenAtLogin(): [boolean | null, (on: boolean) => void] {
+  const [on, setOn] = useState<boolean | null>(null)
+  useEffect(() => {
+    isOpenAtLogin().then(setOn).catch((err) => {
+      console.error(err)
+      setOn(false)
+    })
+  }, [])
+  const set = (next: boolean) => {
+    const previous = on
+    setOn(next)
+    setOpenAtLogin(next).catch((err) => {
+      console.error(err)
+      setOn(previous)
+    })
+  }
+  return [on, set]
+}
+
+function Group({ title, children, id }: { title: string; children: React.ReactNode; id?: string }) {
+  return (
+    <section id={id} aria-label={title} className="scroll-mt-6">
+      <h2 className="mb-2 px-1 text-[12.5px] font-semibold text-[var(--n-text-3)]">{title}</h2>
+      <div className="divide-y divide-[var(--n-line)] rounded-[14px] border border-[var(--n-line)] bg-[var(--n-sidebar)]">
+        {children}
+      </div>
+    </section>
   )
 }
 
@@ -85,6 +136,7 @@ function LocalApiSection({ model }: { model: string | null }) {
   const [confirming, setConfirming] = useState(false)
   const [copied, setCopied] = useState<string | null>(null)
   const [served, setServed] = useState<string | null>(null)
+  const [codeOpen, setCodeOpen] = useState(false)
 
   // The snippet names a model by its registry ref, as the API expects; one a
   // device serves right now answers it, an enabled one not yet loaded may not.
@@ -100,64 +152,79 @@ function LocalApiSection({ model }: { model: string | null }) {
   const copy = (what: string, text: string) => {
     navigator.clipboard.writeText(text).then(() => setCopied(what)).catch(console.error)
   }
-  const copyLabel = (what: string) => (copied === what ? 'Copied' : 'Copy')
   const serving = view.enabled && view.url && view.token
   const problem = error ?? view.error
 
   return (
-    <section aria-labelledby="local-api-heading" className="mt-[26px]">
-      <h2 id="local-api-heading" className="mb-2.5 text-[15px] font-semibold leading-none text-[var(--n-text)]">
-        Local API
-      </h2>
-      <div className="flex flex-col gap-0.5">
-        <Row first last={!serving} title="Local API"
-             description={
-               <>
-                 Only apps you run on this computer can use this. For other computers, use a gateway.
-                 {problem && <span role="alert" className="mt-1.5 block text-[var(--n-text-2)]">{problem}</span>}
-               </>
-             }
-             control={<Switch label="Local API" on={view.enabled} onChange={(on) => { setShown(false); setEnabled(on) }} />} />
-        {serving && (
-          <>
-            <Row title="Base URL" description={<code data-testid="local-api-url">{view.url}</code>}
-                 control={<GhostButton onClick={() => copy('url', view.url!)}>{copyLabel('url')}</GhostButton>} />
-            <Row title="Token"
-                 description={<code data-testid="local-api-token">{shown ? view.token : maskToken(view.token!)}</code>}
-                 control={
-                   <span className="flex flex-none gap-2">
-                     <GhostButton onClick={() => setShown(!shown)}>{shown ? 'Hide' : 'Show'}</GhostButton>
-                     <GhostButton onClick={() => copy('token', view.token!)}>{copyLabel('token')}</GhostButton>
-                     <GhostButton onClick={() => setConfirming(true)}>Regenerate</GhostButton>
-                   </span>
-                 } />
-            <div className="border border-[var(--n-line)] bg-[var(--n-sidebar)] px-[18px] py-4"
-                 style={{ borderRadius: '2px 2px 10px 10px' }}>
-              <div role="tablist" aria-label="Snippets" className="mb-3 flex gap-2">
-                {(Object.keys(SNIPPET_LABELS) as SnippetKind[]).map((k) => (
-                  <button key={k} role="tab" aria-selected={kind === k} onClick={() => setKind(k)}
-                          className="rounded-[6px] px-2.5 py-1 text-[13.5px] font-semibold"
-                          style={{
-                            color: kind === k ? 'var(--n-text)' : 'var(--n-text-4)',
-                            background: kind === k ? 'var(--n-mute-4)' : 'transparent',
-                          }}>
-                    {SNIPPET_LABELS[k]}
-                  </button>
-                ))}
-              </div>
-              <pre data-testid="local-api-snippet"
-                   className="overflow-x-auto whitespace-pre rounded-[8px] bg-[var(--n-bg,transparent)] p-3 text-[13px] leading-[1.5] text-[var(--n-text-2)]">
-                {snippet(kind, view.url!, shown ? view.token! : maskToken(view.token!), modelRef)}
-              </pre>
-              <div className="mt-3 flex justify-end">
-                <GhostButton onClick={() => copy('snippet', snippet(kind, view.url!, view.token!, modelRef))}>
-                  {copied === 'snippet' ? 'Copied' : 'Copy snippet'}
-                </GhostButton>
-              </div>
-            </div>
-          </>
-        )}
-      </div>
+    <Group id="local-api" title="Local API">
+      <Row title="Local API"
+           description={problem
+             ? <span role="alert" className="text-[var(--n-text-2)]">{problem}</span>
+             : 'For apps on this computer only.'}
+           control={<Switch label="Local API" on={view.enabled} onChange={(on) => { setShown(false); setEnabled(on) }} />} />
+      {serving && (
+        <>
+          <Row title="Base URL" description={<code data-testid="local-api-url">{view.url}</code>}
+               control={
+                 <IconButton label={copied === 'url' ? 'Copied' : 'Copy URL'} onClick={() => copy('url', view.url!)}>
+                   {copied === 'url' ? <Check size={15} /> : <Copy size={15} />}
+                 </IconButton>
+               } />
+          <Row title="Token"
+               description={<code data-testid="local-api-token">{shown ? view.token : maskToken(view.token!)}</code>}
+               control={
+                 <span className="flex flex-none gap-0.5">
+                   <IconButton label={shown ? 'Hide token' : 'Show token'} onClick={() => setShown(!shown)}>
+                     {shown ? <EyeSlash size={15} /> : <Eye size={15} />}
+                   </IconButton>
+                   <IconButton label={copied === 'token' ? 'Copied' : 'Copy token'} onClick={() => copy('token', view.token!)}>
+                     {copied === 'token' ? <Check size={15} /> : <Copy size={15} />}
+                   </IconButton>
+                   <IconButton label="Regenerate token" onClick={() => setConfirming(true)}>
+                     <ArrowsClockwise size={15} />
+                   </IconButton>
+                 </span>
+               } />
+          <button type="button" onClick={() => setCodeOpen(true)}
+                  className="flex w-full items-center gap-2 px-4 py-3 text-left text-[13px] font-semibold text-[var(--n-accent-300)] transition-colors hover:bg-[var(--n-tint-hover)]"
+                  style={{ borderRadius: '0 0 14px 14px' }}>
+            <Code size={15} /> Connect an app
+            <span className="ml-auto text-[12px] font-normal text-[var(--n-text-4)]">Python · JS · env · curl</span>
+          </button>
+        </>
+      )}
+
+      <Dialog open={codeOpen} onOpenChange={setCodeOpen}>
+        <DialogContent className="max-w-[600px]">
+          <DialogHeader>
+            <DialogTitle>Connect an app</DialogTitle>
+            <DialogDescription>Any OpenAI-compatible client works. Point it at this computer.</DialogDescription>
+          </DialogHeader>
+          <div role="tablist" aria-label="Snippets" className="flex gap-1.5">
+            {(Object.keys(SNIPPET_LABELS) as SnippetKind[]).map((k) => (
+              <button key={k} role="tab" aria-selected={kind === k} onClick={() => setKind(k)}
+                      className="rounded-[6px] px-2.5 py-1 text-[13px] font-semibold"
+                      style={{
+                        color: kind === k ? 'var(--n-text)' : 'var(--n-text-4)',
+                        background: kind === k ? 'var(--n-mute-4)' : 'transparent',
+                      }}>
+                {SNIPPET_LABELS[k]}
+              </button>
+            ))}
+          </div>
+          {serving && (
+            <pre data-testid="local-api-snippet"
+                 className="max-h-[300px] overflow-auto whitespace-pre rounded-[8px] bg-[var(--n-sidebar)] p-3 text-[12.5px] leading-[1.5] text-[var(--n-text-2)]">
+              {snippet(kind, view.url!, shown ? view.token! : maskToken(view.token!), modelRef)}
+            </pre>
+          )}
+          <DialogFooter>
+            <GhostButton onClick={() => serving && copy('snippet', snippet(kind, view.url!, view.token!, modelRef))}>
+              {copied === 'snippet' ? 'Copied' : 'Copy snippet'}
+            </GhostButton>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogContent>
@@ -177,7 +244,7 @@ function LocalApiSection({ model }: { model: string | null }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </section>
+    </Group>
   )
 }
 
@@ -258,23 +325,23 @@ function NodeNameRow() {
   }
 
   if (node.state !== 'ready') {
-    return <Row first title="Node name" description={NODE_NAME_STATUS[node.state]} control={null} />
+    return <Row title="Node name" description={NODE_NAME_STATUS[node.state]} control={null} />
   }
 
   if (draft === null) {
-    return <Row first title="Node name" description={node.name}
+    return <Row title="Node name" description={node.name}
                 control={<GhostButton onClick={startEditing}>Rename</GhostButton>} />
   }
 
   return (
     <form onSubmit={save} onKeyDown={(e) => e.key === 'Escape' && cancel()}>
-      <Row first title="Node name"
+      <Row title="Node name"
            description={
              <>
                <input value={draft} autoFocus aria-label="Node name" maxLength={MAX_NODE_NAME_LENGTH}
                       disabled={busy} onChange={(e) => setDraft(e.target.value)}
-                      className="w-full min-w-[240px] rounded-[8px] border border-[var(--n-mute-4)] bg-transparent px-2.5 py-1.5 text-[14px] text-[var(--n-text)] outline-none focus:border-[var(--n-mute-2)]" />
-               {error && <span role="alert" className="mt-1.5 block text-[13.5px] text-[var(--n-text-2)]">{error}</span>}
+                      className="w-full min-w-0 rounded-[7px] border border-[var(--n-mute-4)] bg-transparent px-2 py-1 text-[13.5px] text-[var(--n-text)] outline-none focus:border-[var(--n-mute-2)]" />
+               {error && <span role="alert" className="mt-1 block text-[12.5px] text-[var(--n-text-2)]">{error}</span>}
              </>
            }
            control={
@@ -287,28 +354,35 @@ function NodeNameRow() {
   )
 }
 
-function Row({
-  title, description, control, first, last,
-}: {
-  title: string; description: React.ReactNode; control: React.ReactNode; first?: boolean; last?: boolean
+function Row({ title, description, control }: {
+  title: React.ReactNode; description: React.ReactNode; control: React.ReactNode
 }) {
-  const radius = first ? '10px 10px 2px 2px' : last ? '2px 2px 10px 10px' : '2px'
   return (
-    <div className="flex items-center justify-between gap-5 border border-[var(--n-line)] bg-[var(--n-sidebar)] px-[18px] py-4"
-         style={{ borderRadius: radius }}>
-      <span>
-        <span className="block text-[15px] font-semibold leading-[1.3] text-[var(--n-text)]">{title}</span>
-        <span className="mt-1 block text-[14px] leading-[1.5] text-[var(--n-text-3)]">{description}</span>
+    <div className="flex min-h-[52px] items-center justify-between gap-4 px-4 py-2">
+      <span className="min-w-0">
+        <span className="block truncate text-[13.5px] font-semibold leading-[1.3] text-[var(--n-text)]">{title}</span>
+        <span className="mt-0.5 block truncate text-[12.5px] leading-[1.45] text-[var(--n-text-4)]">{description}</span>
       </span>
       {control}
     </div>
   )
 }
 
-function Switch({ label, on, onChange }: { label: string; on: boolean; onChange: (v: boolean) => void }) {
+function IconButton({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button role="switch" aria-label={label} aria-checked={on} onClick={() => onChange(!on)}
-            className="relative inline-block h-5 w-9 flex-none rounded-[10px] transition-colors duration-[180ms]"
+    <button type="button" aria-label={label} title={label} onClick={onClick}
+            className="grid h-7 w-7 flex-none place-items-center rounded-[7px] text-[var(--n-text-4)] transition-colors hover:bg-[var(--n-tint-hover)] hover:text-[var(--n-text-2)]">
+      {children}
+    </button>
+  )
+}
+
+function Switch({ label, on, onChange, disabled }: {
+  label: string; on: boolean; onChange: (v: boolean) => void; disabled?: boolean
+}) {
+  return (
+    <button role="switch" aria-label={label} aria-checked={on} disabled={disabled} onClick={() => onChange(!on)}
+            className="relative inline-block h-5 w-9 flex-none rounded-[10px] transition-colors duration-[180ms] disabled:opacity-40"
             style={{ background: on ? 'var(--n-accent-700)' : 'var(--n-border)' }}>
       <span className="absolute top-0.5 h-4 w-4 rounded-full transition-[left,background] duration-[180ms]"
             style={{ left: on ? 18 : 2, background: on ? 'var(--n-accent-200)' : 'var(--n-text-4)' }} />
@@ -321,7 +395,7 @@ function GhostButton({ children, onClick, disabled, type = 'button' }: {
 }) {
   return (
     <button type={type} onClick={onClick} disabled={disabled}
-      className="flex-none rounded-[8px] border border-[var(--n-mute-4)] px-[13px] py-[7px] text-[14px] font-semibold leading-none text-[var(--n-text-4)] transition-colors hover:border-[var(--n-mute-2)] hover:text-[var(--n-text-2)]">
+      className="flex-none rounded-[7px] border border-[var(--n-mute-4)] px-[11px] py-[6px] text-[13px] font-semibold leading-none text-[var(--n-text-4)] transition-colors hover:border-[var(--n-mute-2)] hover:text-[var(--n-text-2)]">
       {children}
     </button>
   )

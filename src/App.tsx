@@ -1,4 +1,5 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, MemoryRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
+import { artifactRoute, IS_ARTIFACT } from './lib/demoScenarios'
 import { Toaster } from './components/ui/sonner'
 import { AuthProvider } from './contexts/AuthContext'
 import { ProtectedRoute } from './components/ProtectedRoute'
@@ -12,23 +13,34 @@ import { ConfirmEmailPage } from './pages/ConfirmEmailPage'
 import { AcceptInvitationPage } from './pages/AcceptInvitationPage'
 import { OnboardingPage } from './pages/OnboardingPage'
 import { OnboardingModelPage } from './pages/OnboardingModelPage'
-import { NodePage } from './pages/NodePage'
-import { FleetPage } from './pages/FleetPage'
 import { SettingsPage } from './pages/SettingsPage'
-import { ModelsPage } from './pages/ModelsPage'
-import { ApiKeysPage } from './pages/ApiKeysPage'
-import { TeamPage } from './pages/TeamPage'
+import { StatusPage } from './pages/StatusPage'
+import { ActivityPage } from './pages/ActivityPage'
+import { TrayPage } from './pages/TrayPage'
 import { DevLogsPage } from './pages/DevLogsPage'
 import { PlaygroundPage } from './pages/PlaygroundPage'
+
+/** Redirect keeping the query string (demo mode reads its scenario from it). */
+function KeepQuery({ to }: { to: string }) {
+  const { search } = useLocation()
+  return <Navigate to={{ pathname: to, search }} replace />
+}
 
 /* Removed routes: /rewards, /usage, /devices/:deviceId.
  * Those live in the web console now. Playground and Dev Logs survive as
  * DEV-only debug tools (see Sidebar.tsx) - not part of the shipped app. */
 
+/* The artifact build can't use real paths: it keeps the route in memory and
+ * starts on the screen its #hash names. */
+function Router({ children }: { children: React.ReactNode }) {
+  if (!IS_ARTIFACT) return <BrowserRouter>{children}</BrowserRouter>
+  return <MemoryRouter initialEntries={[artifactRoute().tray ? '/tray' : '/status']}>{children}</MemoryRouter>
+}
+
 function App() {
   return (
     <AuthProvider>
-      <BrowserRouter>
+      <Router>
         <DeepLinkListener />
         <Routes>
           <Route path="/login" element={<LoginPage />} />
@@ -61,21 +73,22 @@ function App() {
               </ProtectedRoute>
             }
           >
-            <Route index element={<Navigate to="/node" replace />} />
-            <Route path="node" element={<NodePage />} />
-            <Route path="fleet" element={<FleetPage />} />
-            <Route path="models" element={<ModelsPage />} />
-            <Route path="api-keys" element={<ApiKeysPage />} />
-            <Route path="team" element={<TeamPage />} />
+            <Route index element={<KeepQuery to="/status" />} />
+            <Route path="status" element={<StatusPage />} />
+            <Route path="activity" element={<ActivityPage />} />
             <Route path="settings" element={<SettingsPage />} />
             {import.meta.env.DEV && <Route path="playground" element={<PlaygroundPage />} />}
             {import.meta.env.DEV && <Route path="dev-logs" element={<DevLogsPage />} />}
           </Route>
 
-          <Route path="*" element={<Navigate to="/node" replace />} />
+          {/* The menu-bar popover (a tray window in the app) */}
+          <Route path="/tray" element={<ProtectedRoute><TrayPage /></ProtectedRoute>} />
+
+          {/* Fleet, Models, API keys and Team moved to the web console; /node is now /status. */}
+          <Route path="*" element={<KeepQuery to="/status" />} />
         </Routes>
         <Toaster />
-      </BrowserRouter>
+      </Router>
     </AuthProvider>
   )
 }

@@ -19,6 +19,7 @@ function node(phase: NodePhase, overrides: Partial<NodeState> = {}): NodeState {
     retry: vi.fn(),
     orgHasModels: true,
     orgModelRef: null,
+    pausedForBattery: false,
     ...overrides,
   }
 }

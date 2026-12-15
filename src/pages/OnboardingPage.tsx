@@ -23,7 +23,7 @@ export function OnboardingPage() {
   // ProtectedRoute keeps here on purpose until they finish.
   useEffect(() => {
     if (organization && !isCreating && sessionStorage.getItem('just_signed_up') !== 'true') {
-      navigate('/node', { replace: true })
+      navigate('/status', { replace: true })
     }
   }, [organization, isCreating, navigate])
 
@@ -48,7 +48,7 @@ export function OnboardingPage() {
       // loading. Nothing to set up.
       if ((err as { status?: number }).status === 422) {
         await refreshOrganization()
-        navigate('/node', { replace: true })
+        navigate('/status', { replace: true })
         return
       }
       console.error('Failed to create organization:', err)

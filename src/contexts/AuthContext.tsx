@@ -5,6 +5,7 @@ import { apiClient, Organization } from '../lib/api'
 import { isTauriApp } from '../lib/platform'
 import { isDemoMode } from '../lib/demoMode'
 import { providerNameFromToken, resolveDisplayName } from '../lib/displayName'
+import { demoSearch } from '@/lib/demoSearch'
 
 // Initialize Supabase client for web mode
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || ''
@@ -62,7 +63,7 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined)
 // mockTauri's ?phase=). Demo mode is admin by default; the override exists so
 // tests can walk the app as an ordinary member.
 const demoRole = (): 'admin' | 'standard' =>
-  new URLSearchParams(window.location.search).get('role') === 'standard' ? 'standard' : 'admin'
+  new URLSearchParams(demoSearch()).get('role') === 'standard' ? 'standard' : 'admin'
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
@@ -257,7 +258,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       // ?account=new is an account that has never had an organization (see
       // mockApi.ts), which onboarding creates.
-      if (new URLSearchParams(window.location.search).get('account') !== 'new') {
+      if (new URLSearchParams(demoSearch()).get('account') !== 'new') {
         setOrganization({
           id: 1,
           name: 'Demo Organization',

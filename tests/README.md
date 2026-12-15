@@ -38,12 +38,16 @@ Playwright starts the dev server itself (`webServer` in
 
 | Spec | Covers |
 |---|---|
-| `node.spec.ts` | Node page and sidebar status widget across every lifecycle phase, and the sharing toggle |
-| `node-pool.spec.ts` | A pool member's Node page (part download, load, waiting for members, serving a part, degraded pool) and the pause confirmation dialog (`?phase=part-*\|pool-*`) |
-| `fleet.spec.ts` | Fleet page listing and device detail |
+| `status.spec.ts` | Status page and the titlebar's status label across every lifecycle phase, the Share compute switch, Vitals, the Connection path and its fix callouts, the `/node` → `/status` redirect and the titlebar tabs |
+| `node-pool.spec.ts` | A pool member's Status page (part download, load, waiting for members, serving a part, degraded pool) and the pause confirmation dialog (`?phase=part-*\|pool-*`) |
+| `tray-settings-pause.spec.ts` | Pausing a pool member from the tray menu, the tray popover and the Settings switch (US-066) |
+| `tray.spec.ts` | The menu-bar popover (`/tray`): status, tokens served, Share compute, Open Nodea, Settings, Restart to Update and Quit |
+| `activity.spec.ts` | Activity page: served total and throughput chart ranges, GPU, Local API, reconnects and the event log |
+| `local-api.spec.ts` | Settings › Local API: the switch, URL, token (show, copy, regenerate) and the Connect an app snippets |
 | `login.spec.ts` | Login form rendering, the failure path, a successful sign-in redirect, the signup link and the Google button |
-| `settings.spec.ts` | Settings rows, the absence of controls with no backend support, app version and sign out |
-| `updates.spec.ts` | The sidebar's "Update ready · Restart" item (pinned with `?update=`), dismissing it, the restart message, "Check for updates" and the once-only "Updated to" toast |
+| `settings.spec.ts` | Settings groups, Only while plugged in (`?battery=none`), Open at login, node rename, model cache, the Account group and sign out |
+| `account.spec.ts` | The titlebar's account menu and membership changes made in the web console |
+| `updates.spec.ts` | The titlebar's "Update ready · Restart" chip (pinned with `?update=`), dismissing it, the restart message, the account menu's "Check for updates" and the once-only "Updated to" toast |
 
 ## What this does not cover
 

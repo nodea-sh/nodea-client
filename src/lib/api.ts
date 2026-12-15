@@ -498,8 +498,10 @@ class ApiClient {
     return this.fetch<TokenStatsResponse[]>(`/v1/token-stats?range=${range}`)
   }
 
-  async getGeneratedTokens(range: TokenStatsRange = '1h'): Promise<TokenStatsResponse[]> {
-    return this.fetch<TokenStatsResponse[]>(`/v1/generated-tokens-ts?range=${range}`)
+  /** Tokens the user's devices served; `deviceId` narrows it to one of them. */
+  async getGeneratedTokens(range: TokenStatsRange = '1h', deviceId?: string): Promise<TokenStatsResponse[]> {
+    const device = deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : ''
+    return this.fetch<TokenStatsResponse[]>(`/v1/generated-tokens-ts?range=${range}${device}`)
   }
 
   // Completions

@@ -155,7 +155,7 @@ export function NodeStatusWidget({ node }: { node: NodeState }) {
 /* US-066: pausing a pool member stops the pooled model until the pool is
  * repaired. Confirming drains (requests in progress finish), then leaves;
  * cancelling changes nothing. */
-function PausePoolDialog({ open, modelName, onCancel, onConfirm }: {
+export function PausePoolDialog({ open, modelName, onCancel, onConfirm }: {
   open: boolean
   modelName: string
   onCancel: () => void
