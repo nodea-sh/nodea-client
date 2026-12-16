@@ -147,7 +147,9 @@ pub struct LoadOptions {
 }
 
 /// The KV cache's element type. `Q8_0` takes about half the memory of `F16`
-/// for a small slowdown; llama.cpp turns flash attention on for it.
+/// for a small slowdown. A quantized V cache needs flash attention, which the
+/// context leaves on automatic: where that turns out off, a `Q8_0` context
+/// fails to build, and the caller should fall back to `F16`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvCacheType {
     #[default]
