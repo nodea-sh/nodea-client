@@ -108,7 +108,7 @@ pub fn retry_delay_secs(attempt: u32) -> u64 {
 /// established and then closed - a deploy, a revoked or superseded session -
 /// proves the server was reachable moments ago, so it starts a fresh backoff
 /// instead of inheriting every earlier attempt's: without this, a device that
-/// had lived through a few deploys waited the full cap after each one (#241).
+/// had lived through a few deploys waited the full cap after each one.
 pub fn attempt_after_failure(attempt: u32, was_established: bool) -> u32 {
     if was_established {
         1

@@ -509,7 +509,7 @@ pub async fn connect_and_stream_with_server(
     // `cancel_token` - which only a user disconnect or shutdown cancels - so
     // after a server-side close (a deploy, a revoked session) it outlived its
     // stream. Two failures followed from that one cause: it wrote Error over
-    // the *next* connection's Connected about 15s later (#241), and each
+    // the *next* connection's Connected about 15s later, and each
     // reconnect left another orphan writing to a closed channel whose "3
     // consecutive failures" tore down the new connection as fast as it was
     // made, so a backend restart could park the node in a permanent reconnect
@@ -901,7 +901,7 @@ mod tests {
         assert!(!should_skip_retry(&status::ConnectionStatus::Connected));
     }
 
-    // ---- run_heartbeat: a heartbeat lives and dies with its connection (#241) ----
+    // ---- run_heartbeat: a heartbeat lives and dies with its connection ----
 
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc as StdArc;
@@ -922,7 +922,7 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_stops_without_reporting_once_its_connection_ended() {
-        // The #241 case: the server closed the stream, so the receiver is gone
+        // The case that matters: the server closed the stream, so the receiver is gone
         // and every send fails. The connection's scope is cancelled as the
         // connection function returns, as its drop guard does.
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(4);

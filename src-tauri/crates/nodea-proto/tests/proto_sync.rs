@@ -1,11 +1,11 @@
-//! `protos/service.proto` lives in nodea and here, and the two copies must be
-//! byte-for-byte the same (p2p shared base §9). Both repos pin the same
-//! SHA-256: change the proto in both, then this constant in both
-//! (nodea: backend/tests/unit/test_proto_stubs.py, PROTO_SHA256).
+//! `protos/service.proto` lives in the backend and here, and the two copies
+//! must be byte-for-byte the same (p2p shared base §9). Both repos pin the same
+//! SHA-256: change the proto in both, then this constant in both (the backend
+//! pins it in its proto stub test).
 
 use sha2::{Digest, Sha256};
 
-const PROTO_SHA256: &str = "9624d5d98a894b0e73e42a042d3b75c0e9604446ce95ccc36612e9f8589e76b4";
+const PROTO_SHA256: &str = "d37f921e7245c83b95e37956ebea5daa597d64dc43085ad7c152673a34a9c35c";
 
 #[test]
 fn proto_matches_the_hash_pinned_in_both_repos() {
@@ -17,16 +17,16 @@ fn proto_matches_the_hash_pinned_in_both_repos() {
         .collect();
     assert_eq!(
         digest, PROTO_SHA256,
-        "service.proto changed: sync nodea/protos/service.proto and update PROTO_SHA256 in both repos"
+        "service.proto changed: sync the backend's protos/service.proto and update PROTO_SHA256 in both repos"
     );
 }
 
 /// `protos/validation_cases.json` (P2P project 2, D3): what the public API
-/// makes of chat completions bodies, generated in nodea and copied here byte
+/// makes of chat completions bodies, generated in the backend and copied here byte
 /// for byte; nodea-inference's openai_request must pass every case. Pinned in
-/// nodea too (backend/tests/unit/test_validation_cases.py).
+/// the backend too.
 const VALIDATION_CASES_SHA256: &str =
-    "2919054b3b2ec8818006d5c88a8fb51fc450c52eb713da22141d60a452d75d75";
+    "4101e206b3365363b212961a7d9e2088083044867154e23664f66441f6122f03";
 
 #[test]
 fn validation_cases_match_the_hash_pinned_in_both_repos() {
@@ -41,6 +41,6 @@ fn validation_cases_match_the_hash_pinned_in_both_repos() {
         .collect();
     assert_eq!(
         digest, VALIDATION_CASES_SHA256,
-        "validation_cases.json changed: copy nodea/protos/validation_cases.json and update the pin in both repos"
+        "validation_cases.json changed: copy the backend's protos/validation_cases.json and update the pin in both repos"
     );
 }

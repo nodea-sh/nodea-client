@@ -393,7 +393,7 @@ async fn a_direct_request_runs_member_to_member() {
     to_head.route(classify(end_stage("r1"))).await;
     to_tail.route(classify(end_stage("r1"))).await;
 
-    // What the relay would have built (nodea test_pool_relay.py): the prompt
+    // What the relay would have built: the prompt
     // in chunks at rows 0 and 2, then one row per step at rows 3, 4; each
     // token for step k + 1 at the rows the tail has.
     assert_eq!(
@@ -683,7 +683,7 @@ async fn a_peer_that_stops_reading_is_backpressure() {
 
 #[test]
 fn the_codes_are_the_backends() {
-    // nodea backend/services/pool_relay.py
+    // The backend's pool relay codes.
     assert_eq!(POOL_LINK_FAILED, "pool_link_failed");
     assert_eq!(POOL_BACKPRESSURE, "pool_backpressure");
 }

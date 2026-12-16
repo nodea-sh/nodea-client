@@ -11,8 +11,7 @@
 // client's cadence is a 5s `interval` with no branch to test, and what the
 // server does with a ping - stamping, throttling the write, and reaping a
 // device that stops - is asserted in
-// backend/tests/integration/test_connection_liveness.py against a real
-// stream. The reconnect decisions a missed heartbeat leads to are below.
+// the backend's own tests against a real stream. The reconnect decisions a missed heartbeat leads to are below.
 
 use nodea_node::reconnect::{
     attempt_after_failure, graceful_close_outcome, is_auth_error, is_device_limit_error,

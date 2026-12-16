@@ -732,8 +732,7 @@ mod tests {
     }
 
     /// The allowlist must not drift from the shared fixture, which is committed
-    /// byte-identical into the backend too (`backend/fixtures/splittable_archs.json`,
-    /// read by `services.model_pooling`). The backend's own drift test guards its
+    /// byte-identical into the backend too. The backend's own drift test guards its
     /// copy against the same fixture, so together they pin both sides (§8.1).
     #[test]
     fn splittable_archs_match_the_shared_fixture() {

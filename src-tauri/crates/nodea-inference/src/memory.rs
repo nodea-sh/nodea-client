@@ -1,7 +1,7 @@
 //! What this node reports about its memory in the DeviceIdentity handshake.
 //!
-//! The backend derives the budget a model must fit in from these three figures
-//! (`backend/memory_budget.py`); this module only measures honestly.
+//! The backend derives the budget a model must fit in from these three figures;
+//! this module only measures honestly.
 //!
 //! - `total_memory_mb` / `available_memory_mb` come from `sysinfo` on every
 //!   platform. On Windows `sysinfo` reads them with `GlobalMemoryStatusEx`

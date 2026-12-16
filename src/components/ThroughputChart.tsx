@@ -5,7 +5,7 @@ export type ChartRange = TokenStatsRange
 
 const AXIS_LABELS = 5
 
-/** Bucket width in minutes per range (backend/repositories/events.py TOKENS_TS_RANGES). */
+/** Bucket width in minutes per range (the backend's TOKENS_TS_RANGES). */
 const BUCKET_MINUTES: Record<ChartRange, number> = { '1h': 2, '1d': 60, '1w': 360 }
 
 const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })

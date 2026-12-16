@@ -53,7 +53,7 @@ interface AuthContextType {
 
 // How often to re-check the account while the app is open. Nothing else the
 // desktop does fails after a leave elsewhere (the device stream is accepted
-// without an organization), so the app has to ask (#241).
+// without an organization), so the app has to ask.
 const MEMBERSHIP_CHECK_MS = 60_000
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined)

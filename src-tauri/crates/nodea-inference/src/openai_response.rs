@@ -1,5 +1,4 @@
-//! A node's `GeneratedText` stream as the public API answers it (nodea
-//! `backend/inference_dispatch.py` `Dispatch.events`, and `openai_api.py`'s
+//! A node's `GeneratedText` stream as the public API answers it (its
 //! streaming and non-streaming handlers): the local endpoint answers a
 //! request served by a peer, or relayed through nodea, in the same shape and
 //! with the same statuses (P2P project 2 §4.4).

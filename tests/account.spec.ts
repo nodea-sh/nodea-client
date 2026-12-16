@@ -1,8 +1,8 @@
 import { test, expect, type Page } from '@playwright/test'
 
 /**
- * The titlebar's account menu and the app's reactions to membership changes
- * (#212, #241), driven through demo mode: `?demo=true&account=<state>` pins
+ * The titlebar's account menu and the app's reactions to membership changes,
+ * driven through demo mode: `?demo=true&account=<state>` pins
  * the account (see src/lib/mockApi.ts), with no backend or login. Leaving the
  * organization and deleting the account happen in the web console now; the
  * Settings › Account group is covered in tests/settings.spec.ts.

@@ -11,7 +11,7 @@
 //!   relay's DATA frames come back to quinn as if from it. TLS stays end to
 //!   end between the devices: the relay never sees content.
 //!
-//! The frames are the backend's (`nodea/backend/services/traversal.py`):
+//! The frames are the backend's relay's:
 //! `0xD7 0x01 token` REGISTER, `0xD7 0x02 sid` REGISTERED, `0xD7 0x03 sid
 //! data` DATA; on TCP each is prefixed with its length (2 bytes, big endian).
 //! A hole punch is `0xD7 0x04` and 16 random bytes, sent to a peer's
@@ -629,7 +629,7 @@ mod tests {
         assert!(!is_synthetic(&"255.255.255.255:443".parse().unwrap()));
     }
 
-    /// The backend's golden answer (services/traversal.py binding_response
+    /// The backend's golden answer (its binding response
     /// for 203.0.113.7:40123, transaction b"t" * 12).
     #[test]
     fn a_binding_success_names_the_mapped_address() {
