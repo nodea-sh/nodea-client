@@ -84,13 +84,13 @@ fn thread_counts(all_on_gpu: bool, physical: usize, logical: usize) -> (i32, i32
 
 #[cfg(test)]
 mod tests {
-    use super::{performance_cores, thread_counts};
+    use super::thread_counts;
 
     #[test]
     #[cfg(target_os = "macos")]
     fn a_mac_reports_its_performance_cores() {
         let all = std::thread::available_parallelism().unwrap().get();
-        let performance = performance_cores().expect("macOS reports hw.perflevel0");
+        let performance = super::performance_cores().expect("macOS reports hw.perflevel0");
         assert!((1..=all).contains(&performance), "{performance} of {all}");
     }
 
