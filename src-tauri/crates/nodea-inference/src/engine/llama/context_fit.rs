@@ -14,6 +14,7 @@
 //!
 //! Neither estimate allocates anything: both read the GGUF with `no_alloc`.
 
+use super::context::ContextSettings;
 use super::logits_source::context_params;
 use crate::types::ContextSize;
 use llama_cpp_4::fit::{fit_params, get_device_memory_data, FitParams};
@@ -40,6 +41,7 @@ pub(super) fn resolve(
     n_gpu_layers: u32,
     size: ContextSize,
     n_ctx_train: u32,
+    settings: &ContextSettings,
 ) -> u32 {
     let (min, budget_mb) = match size {
         ContextSize::Fixed(n) => return clamp_to_trained(n, n_ctx_train),
@@ -52,8 +54,9 @@ pub(super) fn resolve(
 
     let (free, budget) = {
         let _one_at_a_time = ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
-        let free = fit_free(backend, path, n_gpu_layers, min, n_ctx_train);
-        let budget = budget_mb.and_then(|mb| fit_budget(path, n_gpu_layers, mb, min, n_ctx_train));
+        let free = fit_free(backend, path, n_gpu_layers, min, n_ctx_train, settings);
+        let budget =
+            budget_mb.and_then(|mb| fit_budget(path, n_gpu_layers, mb, min, n_ctx_train, settings));
         (free, budget)
     };
     let chosen = choose_context(free, budget, min, n_ctx_train);
@@ -77,10 +80,11 @@ fn fit_free(
     n_gpu_layers: u32,
     min: u32,
     n_ctx_train: u32,
+    settings: &ContextSettings,
 ) -> Option<u32> {
     let request = FitParams::default()
         .with_model_params(LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers))
-        .with_context_params(context_params(None))
+        .with_context_params(context_params(None, settings))
         .with_n_ctx_min(min)
         .with_log_level(llama_cpp_sys_4::GGML_LOG_LEVEL_ERROR);
     match fit_params(backend, path, request) {
@@ -108,13 +112,14 @@ fn fit_budget(
     budget_mb: u32,
     min: u32,
     n_ctx_train: u32,
+    settings: &ContextSettings,
 ) -> Option<u32> {
     let model_params = LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers);
     let used = |n_ctx: u32| -> Option<u64> {
         let report = get_device_memory_data(
             path,
             &model_params,
-            &context_params(Some(n_ctx)),
+            &context_params(Some(n_ctx), settings),
             llama_cpp_sys_4::GGML_LOG_LEVEL_ERROR,
         )
         .map_err(|error| eprintln!("Could not project memory at {n_ctx} tokens: {error}"))

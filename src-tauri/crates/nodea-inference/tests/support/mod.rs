@@ -17,8 +17,8 @@ use nodea_inference::slice::{
     StageLink,
 };
 use nodea_inference::{
-    request, test_models, wire, ContextSize, GenerationError, GenerationOutcome, LoadOptions,
-    Model, RenderedPrompt,
+    request, test_models, wire, ContextSize, GenerationError, GenerationOutcome, KvCacheType,
+    LoadOptions, Model, RenderedPrompt,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -42,6 +42,7 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
 pub const FIXTURE_LOAD: LoadOptions = LoadOptions {
     n_ctx: ContextSize::Fixed(FIXTURE_CTX),
     n_gpu_layers: 0,
+    kv_cache: KvCacheType::F16,
 };
 
 /// The context FIXTURE_LOAD loads with, in tokens.

@@ -1,6 +1,7 @@
 //! The llama.cpp engine, through `llama-cpp-4`.
 
 mod chat;
+mod context;
 mod context_fit;
 mod decoder;
 mod distributed;
@@ -99,6 +100,7 @@ pub(super) struct Inner {
     model: LlamaModel,
     templates: ChatTemplates,
     n_ctx: u32,
+    context: context::ContextSettings,
     info: ModelInfo,
 }
 
@@ -274,12 +276,14 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         }
     })?;
 
+    let settings = context::ContextSettings::new(&model, &options);
     let n_ctx = context_fit::resolve(
         backend,
         path,
         options.n_gpu_layers,
         options.n_ctx,
         model.n_ctx_train(),
+        &settings,
     );
 
     let templates = ChatTemplates::from_model(&model, None)
@@ -290,6 +294,7 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         model,
         templates,
         n_ctx,
+        context: settings,
     };
     inner.info = describe(&inner);
     let inner = Arc::new(inner);

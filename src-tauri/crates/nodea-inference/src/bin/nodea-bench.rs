@@ -38,6 +38,7 @@ const SCHEMA: u32 = 1;
 const SCENARIOS: &[&str] = &[
     "prefill",
     "decode",
+    "long_decode",
     "single",
     "multi_turn",
     "tool_loop",
@@ -45,7 +46,7 @@ const SCENARIOS: &[&str] = &[
 ];
 
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
-                   [--scenarios prefill,decode,single,multi_turn,tool_loop,concurrent]
+                   [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,concurrent]
                    [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N]
                    [--label name] [--out file.json]
 
@@ -54,6 +55,8 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
   --scenarios  comma-separated, default all:
                  prefill     4 prompts of ~1,400 tokens, one output token each: prompt tokens/s
                  decode      a short prompt and 256 output tokens: output tokens/s
+                 long_decode the same for 4,096 output tokens; slower than decode
+                             means a per-token cost that grows with the reply
                  single      one request over a ~450-token document
                  multi_turn  a 10-turn chat; the history grows every turn
                  tool_loop   5 agent steps with tools and growing tool results
@@ -294,6 +297,13 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
             256,
             false,
         )]],
+        "long_decode" => vec![vec![chat(
+            vec![user(
+                "Count from 1 to 5000, one number per line, with no other text.",
+            )],
+            4096,
+            false,
+        )]],
         "single" => vec![vec![chat(
             vec![user(&format!("{DOCUMENT}\n\n{}", QUESTIONS[0]))],
             128,
@@ -499,7 +509,7 @@ async fn run_scenario(
     let total_s = sum("total_ms") / 1000.0;
     match name {
         "prefill" => run["prefill_tps"] = json!(sum("prompt_tokens") / total_s),
-        "decode" => run["decode_tps"] = json!(sum("completion_tokens") / total_s),
+        "decode" | "long_decode" => run["decode_tps"] = json!(sum("completion_tokens") / total_s),
         _ => {}
     }
     run["requests"] = json!(requests);

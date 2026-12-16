@@ -7,6 +7,7 @@
 //! `sampling::build`, grammar, stop matching, logprobs and `GeneratedText`
 //! assembly as whole-model generation, never a copy.
 
+use super::context::ContextSettings;
 use super::slice::{ModelSlice, StageOutput, StageRole, StageSession, N_BATCH};
 use super::{backend, Inner};
 use llama_cpp_4::context::params::LlamaContextParams;
@@ -38,15 +39,15 @@ pub(super) trait LogitsSource {
 }
 
 /// The parameters of a whole-model context of `n_ctx` tokens (None: let
-/// llama.cpp choose, as a fit does). Shared with the memory estimate, so it
-/// projects the context the decoder really allocates.
-pub(super) fn context_params(n_ctx: Option<u32>) -> LlamaContextParams {
-    let threads = threads();
-    LlamaContextParams::default()
-        .with_n_ctx(n_ctx.and_then(NonZeroU32::new))
-        .with_n_batch(N_BATCH)
-        .with_n_threads(threads)
-        .with_n_threads_batch(threads)
+/// llama.cpp choose, as a fit does), with this load's threads and KV cache
+/// type. Shared with the memory estimate, so it projects the context the
+/// decoder really allocates.
+pub(super) fn context_params(n_ctx: Option<u32>, settings: &ContextSettings) -> LlamaContextParams {
+    settings.apply(
+        LlamaContextParams::default()
+            .with_n_ctx(n_ctx.and_then(NonZeroU32::new))
+            .with_n_batch(N_BATCH),
+    )
 }
 
 /// One llama context over the whole model. The decoder allocates it once, at
@@ -55,18 +56,21 @@ pub(super) struct WholeModel<'m> {
     ctx: LlamaContext<'m>,
     pos: i32,
     logits_at: i32,
+    /// The one-token batch `advance` refills every step.
+    step: LlamaBatch,
 }
 
 impl<'m> WholeModel<'m> {
     pub(super) fn new(inner: &'m Inner) -> Result<Self, String> {
         let ctx = inner
             .model
-            .new_context(backend(), context_params(Some(inner.n_ctx)))
+            .new_context(backend(), context_params(Some(inner.n_ctx), &inner.context))
             .map_err(|e| format!("Could not create a llama.cpp context: {e}"))?;
         Ok(Self {
             ctx,
             pos: 0,
             logits_at: 0,
+            step: LlamaBatch::new(1, 1),
         })
     }
 }
@@ -95,12 +99,12 @@ impl LogitsSource for WholeModel<'_> {
     }
 
     fn advance(&mut self, token: LlamaToken) -> Result<(), String> {
-        let mut batch = LlamaBatch::new(1, 1);
-        batch
+        self.step.clear();
+        self.step
             .add(token, self.pos, &[0], true)
             .map_err(|e| format!("Could not batch a token: {e}"))?;
         self.ctx
-            .decode(&mut batch)
+            .decode(&mut self.step)
             .map_err(|e| format!("Decode failed: {e}"))?;
         self.pos += 1;
         self.logits_at = 0;
@@ -215,10 +219,4 @@ impl LogitsSource for SplitModel<'_> {
             .map(|s| LlamaToken(s.token as i32))
             .map_err(|e| e.to_string())
     }
-}
-
-fn threads() -> i32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as i32)
-        .unwrap_or(4)
 }
