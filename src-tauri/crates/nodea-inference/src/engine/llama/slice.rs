@@ -38,9 +38,9 @@ use super::chat::ChatInputs;
 use super::context::ContextSettings;
 pub use super::distributed::{
     generate_tail_streaming, prefill_chunk_tokens, run_head, run_middle, StageEmit, StageInput,
-    StageLink, MAX_STAGE_MESSAGE_BYTES, PREFILL_CHUNK_TOKENS,
+    StageLink, DIRECT_MAX_STAGE_MESSAGE_BYTES, MAX_STAGE_MESSAGE_BYTES, PREFILL_CHUNK_TOKENS,
 };
-use crate::types::{ChatTurn, GenerationOptions, LoadOptions};
+use crate::types::{ChatTurn, GenerationError, GenerationOptions, LoadOptions};
 
 /// Largest batch one forward takes. The capture keeps one tensor per name, so
 /// a batch split into several ubatches would lose all but the last; a single
@@ -270,12 +270,9 @@ fn load_blocking(
     let model = LlamaModel::load_from_file(backend, path, &params)
         .map_err(|e| load_error(e.to_string()))?;
 
-    let n_ctx_train = model.n_ctx_train();
-    let n_ctx = if n_ctx_train > 0 {
-        opts.n_ctx.min(n_ctx_train)
-    } else {
-        opts.n_ctx
-    };
+    // A slice is not fitted (pools keep a fixed context): a
+    // `Fit` loads at its floor.
+    let n_ctx = super::context_fit::clamp_to_trained(opts.n_ctx.floor(), model.n_ctx_train());
 
     let role = role_of(range.start, end, n_layer_all);
     let info = SliceInfo {
@@ -606,7 +603,7 @@ pub async fn generate_pooled_streaming<F>(
     n_ctx: u32,
     cancel: &tokio_util::sync::CancellationToken,
     mut callback: F,
-) -> Result<crate::types::GenerationOutcome, String>
+) -> Result<crate::types::GenerationOutcome, GenerationError>
 where
     F: FnMut(crate::types::TokenUpdate) -> Result<(), String>,
 {
@@ -614,19 +611,22 @@ where
         return Err("a pool needs at least one slice".into());
     }
     if turns.is_empty() {
-        return Err("No messages in chat request".to_string());
+        return Err(GenerationError::invalid_request(
+            "No messages in chat request",
+        ));
     }
 
     // Everything that can reject the request does so here, before a token: the
     // tail's own slice renders (for its parse/grammar state) and provides the
     // vocabulary the decode loop needs.
-    let inputs = ChatInputs::from_request(turns, options)?;
+    let inputs =
+        ChatInputs::from_request(turns, options).map_err(GenerationError::invalid_request)?;
     let turns = turns.to_vec();
     let options = options.clone();
     let cancel = cancel.clone();
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let task = tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || -> Result<_, GenerationError> {
         let n_ctx = n_ctx.min(slices[0].n_ctx);
         let mut stages = Vec::with_capacity(slices.len());
         for slice in &slices {
@@ -664,7 +664,7 @@ where
         if let Err(error) = callback(update) {
             drop(rx);
             let _ = task.await;
-            return Err(error);
+            return Err(error.into());
         }
     }
     task.await
@@ -733,8 +733,7 @@ mod tests {
     }
 
     /// The allowlist must not drift from the shared fixture, which is committed
-    /// byte-identical into the backend too (`backend/fixtures/splittable_archs.json`,
-    /// read by `services.model_pooling`). The backend's own drift test guards its
+    /// byte-identical into the backend too. The backend's own drift test guards its
     /// copy against the same fixture, so together they pin both sides (§8.1).
     #[test]
     fn splittable_archs_match_the_shared_fixture() {

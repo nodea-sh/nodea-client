@@ -18,6 +18,7 @@ import type {
   ConfirmEmailResponse,
 } from './api'
 import { demoPool } from './mockTauri'
+import { demoSearch } from '@/lib/demoSearch'
 
 // Mock data
 const mockApiKeys: ApiKeyResponse[] = [
@@ -283,12 +284,12 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
  *   ?device=new     this device has never connected, so the backend has no
  *                   record of it (GET/PATCH /v1/devices/{id} 404)
  */
-const demoParam = (name: string) => new URLSearchParams(window.location.search).get(name)
+const demoParam = (name: string) => new URLSearchParams(demoSearch()).get(name)
 
 type DemoAccountState = 'member' | 'orgless' | 'new' | 'inactive' | 'deleted' | 'only-admin' | 'last-member'
 
 const demoAccountState = (): DemoAccountState => {
-  const value = new URLSearchParams(window.location.search).get('account')
+  const value = new URLSearchParams(demoSearch()).get('account')
   return (['orgless', 'new', 'inactive', 'deleted', 'only-admin', 'last-member'] as const).find((s) => s === value) ?? 'member'
 }
 
@@ -565,9 +566,10 @@ export class MockApiClient {
     return generateTimeSeriesData(range, 5000)
   }
 
-  async getGeneratedTokens(range: TokenStatsRange = '1h'): Promise<TokenStatsResponse[]> {
+  async getGeneratedTokens(range: TokenStatsRange = '1h', deviceId?: string): Promise<TokenStatsResponse[]> {
     await delay(400)
-    return generateTimeSeriesData(range, 3000)
+    // One device of the demo user's: about a third of their traffic.
+    return generateTimeSeriesData(range, deviceId ? 1000 : 3000)
   }
 
   async createCompletion(_data: { text: string; model: string }): Promise<{ id: string }> {

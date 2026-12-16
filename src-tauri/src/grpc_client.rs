@@ -381,14 +381,14 @@ pub async fn connect_and_stream_with_server(
 
     // What is already resident and on disk, as registry keys, so the backend
     // adopts a warm node instead of reloading it.
-    let loaded_model_ref = state
-        .model_manager
-        .lock()
-        .await
+    let manager = state.model_manager.lock().await;
+    let loaded_model_n_ctx = manager.loaded_n_ctx();
+    let loaded_model_ref = manager
         .loaded_model_path()
         .and_then(|path| path.file_name())
         .and_then(|name| name.to_str())
         .and_then(|name| catalogue::registry_key(&state.model_cache_dir, name));
+    drop(manager);
     let cached_model_refs = catalogue::cached_model_refs(&state.model_cache_dir);
     let holdings = catalogue::scan_holdings(&state.model_cache_dir);
     println!(
@@ -414,19 +414,20 @@ pub async fn connect_and_stream_with_server(
         loaded_model_ref,
         cached_model_refs,
         holdings,
+        loaded_model_n_ctx,
     };
 
-    let identity_request = StreamEventsRequest {
-        msg: Some(stream_events_request::Msg::DeviceIdentity(device_identity)),
-        user_id: String::new(),
-        device_id: device_id.to_string(),
-    };
+    // DeviceIdentity, then DeviceKey (p2p shared base §4.2).
+    let hello = ai4all_tauri::p2p::hello(&device_id, device_identity, state.device_key.as_deref());
 
     println!("Sending DeviceIdentity request for device: {}", device_id);
 
     // Create a stream that starts with the device identity, then chains the receiver
-    let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let outbound = stream::once(async move { identity_request }).chain(receiver_stream);
+    // Everything after the hello passes the telemetry sanitizer (P2P project 2 §5.3).
+    let p2p = state.p2p.clone();
+    let receiver_stream =
+        tokio_stream::wrappers::ReceiverStream::new(rx).map(move |m| p2p.sanitize(m));
+    let outbound = stream::iter(hello).chain(receiver_stream);
 
     let mut request = Request::new(outbound);
     request.metadata_mut().insert(
@@ -495,6 +496,8 @@ pub async fn connect_and_stream_with_server(
 
     // Set connected status
     set_connection_status(&state, &app_handle, status::ConnectionStatus::Connected).await;
+    // P2P follows this session; without it for 60 s, links drop (base §5.1).
+    let _p2p_session = state.p2p.session(tx.clone()).await;
 
     // Fired when the heartbeat task gives up. The receive loop watches it, so
     // a dead heartbeat unwinds the connection into the retry loop instead of
@@ -506,7 +509,7 @@ pub async fn connect_and_stream_with_server(
     // `cancel_token` - which only a user disconnect or shutdown cancels - so
     // after a server-side close (a deploy, a revoked session) it outlived its
     // stream. Two failures followed from that one cause: it wrote Error over
-    // the *next* connection's Connected about 15s later (#241), and each
+    // the *next* connection's Connected about 15s later, and each
     // reconnect left another orphan writing to a closed channel whose "3
     // consecutive failures" tore down the new connection as fast as it was
     // made, so a backend restart could park the node in a permanent reconnect
@@ -785,6 +788,7 @@ async fn handle_server_message(
         stage_sessions: state.stage_sessions.clone(),
         model_cache_dir: state.model_cache_dir.clone(),
         model_switch: state.model_switch.clone(),
+        p2p: state.p2p.clone(),
     };
     let events = AppEvents {
         state: state.clone(),
@@ -897,7 +901,7 @@ mod tests {
         assert!(!should_skip_retry(&status::ConnectionStatus::Connected));
     }
 
-    // ---- run_heartbeat: a heartbeat lives and dies with its connection (#241) ----
+    // ---- run_heartbeat: a heartbeat lives and dies with its connection ----
 
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc as StdArc;
@@ -918,7 +922,7 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_stops_without_reporting_once_its_connection_ended() {
-        // The #241 case: the server closed the stream, so the receiver is gone
+        // The case that matters: the server closed the stream, so the receiver is gone
         // and every send fails. The connection's scope is cancelled as the
         // connection function returns, as its drop guard does.
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(4);

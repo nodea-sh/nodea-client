@@ -43,6 +43,22 @@ jobs:
           python3 scripts/check_updater_key.py --config src-tauri/tauri.conf.json -- \
             npx --yes "@tauri-apps/cli@$CLI" signer sign
 
+      # The build bakes this key into the app, which sends it on every call to
+      # Supabase (sign-in, session refresh). A key Supabase rejects shipped in
+      # v26.12.4 and broke sign-in; this fails first. The key is never printed.
+      - name: Check the Supabase anon key
+        env:
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
+            -H "apikey: $SUPABASE_ANON_KEY" "$SUPABASE_URL/auth/v1/settings")
+          if [ "$status" != 200 ]; then
+            echo "::error::Supabase answered HTTP $status to the release environment's VITE_SUPABASE_ANON_KEY for $SUPABASE_URL: set it to the project's anon key."
+            exit 1
+          fi
+
   version:
     needs: preflight
     # Releases are cut from main only, so a tag never points at an unreviewed

@@ -2,8 +2,12 @@
 //! app's node does - no Tauri, no UI.
 //!
 //!   cargo run -p nodea-node -- \
-//!     --backend http://localhost:50051 --device-id node-a --cache-dir /tmp/node-a \
-//!     [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N]
+//!     --backend http://localhost:50051 --cache-dir /tmp/node-a [--data-dir /tmp/node-a-data] \
+//!     [--device-id node-a] [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N] \
+//!     [--quic-port N] [--mdns on|off] [--local-endpoint-port N]
+//!     [--p2p-test [--p2p-test-announce-fake-key]
+//!      [--p2p-test-announce-as <device-id>] [--p2p-test-no-clock-offset]]
+//!   cargo run -p nodea-node -- --show-local-token [--data-dir <dir>] [--local-endpoint-port N]
 //!
 //! Every message from the backend goes to `node::handle_message`, the same
 //! code the app runs: LoadModel (a whole model, downloaded into the cache dir)
@@ -17,26 +21,56 @@
 
 use futures::stream::{self, StreamExt};
 use nodea_node::catalogue;
+use nodea_node::data_dir;
+use nodea_node::local_endpoint;
 use nodea_node::model_manager::DownloadProgress;
 use nodea_node::node::{self, NodeCore, NodeEvents, PoolPart};
 use nodea_node::proto::ai4_all_service_client::Ai4AllServiceClient;
 use nodea_node::proto::{stream_events_request, DeviceIdentity, Heartbeat, StreamEventsRequest};
 use nodea_node::reconnect;
 use nodea_node::status::ModelStatus;
+use nodea_p2p::keystore::DeviceKey;
 use std::path::PathBuf;
 use std::time::Duration;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig};
 use tonic::Request;
 
-const USAGE: &str = "usage: nodea-node --backend <grpc url> --device-id <id> --cache-dir <dir>
-                  [--token <jwt>] [--memory-mb N]
+const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [--data-dir <dir>]
+                  [--device-id <id>] [--token <jwt>] [--memory-mb N]
+                  [--quic-port N] [--mdns on|off] [--local-endpoint-port N]
+                  [--p2p-test [--p2p-test-announce-fake-key] [--p2p-test-announce-as <id>]
+                              [--p2p-test-no-clock-offset]]
+       nodea-node --show-local-token [--data-dir <dir>] [--local-endpoint-port N]
 
   --backend    the backend's gRPC endpoint, e.g. http://localhost:50051
-  --device-id  this node's device id
   --cache-dir  where models and parts are downloaded or cut to (and found again)
+  --data-dir   where the device id and device key are kept (default ~/.nodea)
+  --device-id  this node's device id; defaults to the one in --data-dir
   --token      the access token; defaults to $NODEA_ACCESS_TOKEN
-  --memory-mb  total memory to report instead of the probed amount";
+  --memory-mb  total memory to report instead of the probed amount
+  --quic-port  UDP port for P2P links (default: chosen by the OS)
+  --mdns       announce and browse over mDNS when P2P is active (default on)
+  --traversal  on|off: reach devices beyond the LAN through the reflector,
+               hole punching and the blind relay nodea offers (default on)
+  --port-mapping
+               on|off: with traversal, ask the router to forward a port to
+               the link with NAT-PMP (default on)
+  --local-endpoint-port
+               serve the Local API, OpenAI-compatible, on 127.0.0.1 at this
+               port (0: chosen by the OS); apps call it with the local token
+  --show-local-token
+               print the Local API's URL and the local token, creating the
+               token on first use, and exit. The token is kept in
+               <data-dir>/local_token, readable by its owner only
+
+Test only (the network e2e harness; never used by the desktop app):
+  --p2p-test   register the echo/1 test purpose and obey the backend's
+               P2PTestCommand, which it sends only with P2P_TEST_PURPOSES=1
+  --p2p-test-announce-fake-key   announce a key that is not this device's
+  --p2p-test-announce-as <id>    announce another device's id, with a fake key
+  --p2p-test-no-clock-offset     check certificates and grants on the system
+                                 clock, ignoring the backend's time";
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -44,14 +78,29 @@ struct Args {
     backend: String,
     device_id: String,
     cache_dir: PathBuf,
+    data_dir: PathBuf,
     token: String,
     memory_mb: Option<u32>,
+    p2p: nodea_node::p2p::P2pOptions,
+    local_endpoint_port: Option<u16>,
 }
 
-fn parse_args() -> Result<Args, String> {
+enum Mode {
+    Run(Box<Args>),
+    ShowLocalToken {
+        data_dir: PathBuf,
+        port: Option<u16>,
+    },
+}
+
+fn parse_args() -> Result<Mode, String> {
     let (mut backend, mut device_id, mut cache_dir) = (None, None, None);
+    let mut data_dir = None;
     let mut token = std::env::var("NODEA_ACCESS_TOKEN").ok();
     let mut memory_mb = None;
+    let mut p2p = nodea_node::p2p::P2pOptions::default();
+    let (mut fake_key, mut announce_as) = (false, None);
+    let (mut local_endpoint_port, mut show_local_token) = (None, false);
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
@@ -59,21 +108,136 @@ fn parse_args() -> Result<Args, String> {
             "--backend" => backend = Some(value()?),
             "--device-id" => device_id = Some(value()?),
             "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
             "--token" => token = Some(value()?),
             "--memory-mb" => {
                 memory_mb = Some(value()?.parse().map_err(|e| format!("--memory-mb: {e}"))?)
             }
+            "--quic-port" => {
+                p2p.quic_port = value()?.parse().map_err(|e| format!("--quic-port: {e}"))?
+            }
+            "--mdns" => {
+                p2p.mdns = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--mdns: expected on or off, got {other:?}")),
+                }
+            }
+            "--traversal" => {
+                p2p.traversal = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--traversal: expected on or off, got {other:?}")),
+                }
+            }
+            "--port-mapping" => {
+                p2p.port_mapping = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => {
+                        return Err(format!("--port-mapping: expected on or off, got {other:?}"))
+                    }
+                }
+            }
+            "--local-endpoint-port" => {
+                local_endpoint_port = Some(
+                    value()?
+                        .parse()
+                        .map_err(|e| format!("--local-endpoint-port: {e}"))?,
+                )
+            }
+            "--show-local-token" => show_local_token = true,
+            "--p2p-test" => p2p.test_mode = true,
+            "--p2p-test-announce-fake-key" => fake_key = true,
+            "--p2p-test-announce-as" => announce_as = Some(value()?),
+            "--p2p-test-no-clock-offset" => p2p.no_clock_offset = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    Ok(Args {
+    let data_dir = match data_dir.or_else(data_dir::default_dir) {
+        Some(dir) => dir,
+        None => return Err("--data-dir is required: no home directory".into()),
+    };
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
+    if show_local_token {
+        return Ok(Mode::ShowLocalToken {
+            data_dir,
+            port: local_endpoint_port,
+        });
+    }
+    // An explicit --device-id wins (the e2e harness names its nodes); the
+    // stored one otherwise, so the id is not something to pass around.
+    let device_id = match device_id {
+        Some(id) => id,
+        None => data_dir::device_id(&data_dir).map_err(|e| format!("device id: {e}"))?,
+    };
+    if (fake_key || announce_as.is_some()) && !p2p.test_mode {
+        return Err("--p2p-test-announce-* need --p2p-test".into());
+    }
+    if p2p.no_clock_offset && !p2p.test_mode {
+        return Err("--p2p-test-no-clock-offset needs --p2p-test".into());
+    }
+    if fake_key || announce_as.is_some() {
+        let fake = nodea_p2p::keystore::DeviceKey::ephemeral().spki_sha256();
+        p2p.announce_as = Some((announce_as.unwrap_or_else(|| device_id.clone()), fake));
+    }
+    Ok(Mode::Run(Box::new(Args {
         backend: backend.ok_or("--backend is required")?,
-        device_id: device_id.ok_or("--device-id is required")?,
+        device_id,
         cache_dir: cache_dir.ok_or("--cache-dir is required")?,
+        data_dir,
         token: token.ok_or("--token or NODEA_ACCESS_TOKEN is required")?,
         memory_mb,
-    })
+        p2p,
+        local_endpoint_port,
+    })))
+}
+
+fn local_token(data_dir: &std::path::Path) -> nodea_node::local_token::LocalToken {
+    nodea_node::local_token::LocalToken::new(nodea_p2p::secret::SecretStore::File(
+        data_dir.join(nodea_node::local_token::SECRET_NAME),
+    ))
+}
+
+/// `--show-local-token`: what an app on this machine needs, on stdout only.
+fn show_local_token(data_dir: &std::path::Path, port: Option<u16>) -> ! {
+    match local_token(data_dir).get_or_create() {
+        Ok(token) => {
+            match port {
+                Some(port) => println!("url: http://127.0.0.1:{port}/v1"),
+                None => println!("url: http://127.0.0.1:<--local-endpoint-port>/v1"),
+            }
+            println!("token: {token}");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("nodea-node: local token in {}: {e}", data_dir.display());
+            std::process::exit(1)
+        }
+    }
+}
+
+/// `--local-endpoint-port`: the Local API, for as long as the process runs.
+fn start_local_endpoint(args: &Args, p2p: &nodea_node::p2p::P2pRuntime) -> Result<(), String> {
+    let Some(port) = args.local_endpoint_port else {
+        return Ok(());
+    };
+    let token = local_token(&args.data_dir)
+        .get_or_create()
+        .map_err(|e| format!("local token in {}: {e}", args.data_dir.display()))?;
+    let listener = local_endpoint::bind(port)
+        .map_err(|e| format!("local endpoint on 127.0.0.1:{port}: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let api = local_endpoint::LocalApi::new(p2p.clone(), token, port);
+    tokio::spawn(async move {
+        if let Err(e) = local_endpoint::serve(listener, api, std::future::pending()).await {
+            eprintln!("nodea-node: local endpoint: {e}");
+        }
+    });
+    // Never the token itself.
+    println!("local API on http://127.0.0.1:{port}/v1 (token: nodea-node --show-local-token)");
+    Ok(())
 }
 
 /// The headless node shows what it does on stdout.
@@ -105,7 +269,8 @@ impl NodeEvents for Console {
 #[tokio::main]
 async fn main() {
     let args = match parse_args() {
-        Ok(args) => args,
+        Ok(Mode::Run(args)) => *args,
+        Ok(Mode::ShowLocalToken { data_dir, port }) => show_local_token(&data_dir, port),
         Err(error) => {
             if !error.is_empty() {
                 eprintln!("{error}\n");
@@ -118,11 +283,49 @@ async fn main() {
         eprintln!("nodea-node: {}: {e}", args.cache_dir.display());
         std::process::exit(1);
     }
+    let device_key = match data_dir::device_key(&args.data_dir) {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("nodea-node: device key in {}: {e}", args.data_dir.display());
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "device key {} ({})",
+        nodea_p2p::keystore::hex(&device_key.spki_sha256()),
+        device_key.key_storage()
+    );
+    if args.p2p.test_mode {
+        println!("P2P TEST MODE: echo/1 registered; obeying P2PTestCommand");
+    }
+    let device_key = std::sync::Arc::new(device_key);
+    let p2p = nodea_node::p2p::P2pRuntime::new(
+        &args.device_id,
+        Some(device_key.clone()),
+        args.p2p.clone(),
+    );
     // Outlives every connection, so a reconnect finds the model still loaded.
-    let core = NodeCore::new(args.cache_dir.clone());
+    let core = NodeCore::new(args.cache_dir.clone()).with_p2p(p2p);
+    if let Some(mb) = args.memory_mb {
+        // Size contexts for the memory this node reports, not the machine's.
+        core.model_manager
+            .lock()
+            .await
+            .set_budget_mb(nodea_node::memory::budget_mb(
+                &nodea_node::memory::MemoryReport {
+                    total_memory_mb: mb,
+                    available_memory_mb: mb,
+                    accelerator_memory_mb: None,
+                },
+            ));
+    }
+    if let Err(e) = start_local_endpoint(&args, &core.p2p) {
+        eprintln!("nodea-node: {e}");
+        std::process::exit(1);
+    }
     let mut attempt = 0;
     loop {
-        match run(&args, &core).await {
+        match run(&args, &core, &device_key).await {
             Ended::Fatal(error) => {
                 eprintln!("nodea-node: {error}");
                 std::process::exit(1);
@@ -173,14 +376,14 @@ async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
     };
     // What is already resident, as a registry key, so the backend adopts a
     // warm node after a reconnect instead of reloading it.
-    let loaded_model_ref = core
-        .model_manager
-        .lock()
-        .await
+    let manager = core.model_manager.lock().await;
+    let loaded_model_n_ctx = manager.loaded_n_ctx();
+    let loaded_model_ref = manager
         .loaded_model_path()
         .and_then(|path| path.file_name())
         .and_then(|name| name.to_str())
         .and_then(|name| catalogue::registry_key(&args.cache_dir, name));
+    drop(manager);
     DeviceIdentity {
         device_id: args.device_id.clone(),
         device_type: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
@@ -188,13 +391,17 @@ async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
         device_model: "nodea-node".to_string(),
         free_memory_mb: total,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: nodea_node::node_capabilities(),
+        capabilities: nodea_node::node_capabilities()
+            .into_iter()
+            .filter(|c| args.p2p.traversal || c != "p2p_traversal_v1")
+            .collect(),
         total_memory_mb: total,
         available_memory_mb: memory.available_memory_mb.min(total),
         accelerator_memory_mb: accelerator,
         loaded_model_ref,
         cached_model_refs: catalogue::cached_model_refs(&args.cache_dir),
         holdings: catalogue::scan_holdings(&args.cache_dir),
+        loaded_model_n_ctx,
     }
 }
 
@@ -206,13 +413,18 @@ async fn connect(backend: &str) -> Result<Channel, String> {
             .tls_config(ClientTlsConfig::new())
             .map_err(|e| format!("invalid TLS config for {backend}: {e}"))?;
     }
+    // The app's keepalive: a backend cut off without a reset (the office
+    // line pulled) ends the stream instead of leaving it open forever.
     endpoint
+        .http2_keep_alive_interval(Duration::from_secs(reconnect::KEEPALIVE_INTERVAL_SECS))
+        .keep_alive_timeout(Duration::from_secs(reconnect::KEEPALIVE_TIMEOUT_SECS))
+        .keep_alive_while_idle(true)
         .connect()
         .await
         .map_err(|e| format!("cannot connect to {backend}: {e}"))
 }
 
-async fn run(args: &Args, core: &NodeCore) -> Ended {
+async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
     let mut client = match connect(&args.backend).await {
         Ok(channel) => Ai4AllServiceClient::new(channel),
         Err(error) => {
@@ -224,12 +436,16 @@ async fn run(args: &Args, core: &NodeCore) -> Ended {
     };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(100);
-    let hello = envelope(
+    // DeviceIdentity, then DeviceKey (p2p shared base §4.2).
+    let hello = nodea_node::p2p::hello(
         &args.device_id,
-        stream_events_request::Msg::DeviceIdentity(identity(args, core).await),
+        identity(args, core).await,
+        Some(device_key),
     );
-    let outbound =
-        stream::once(async move { hello }).chain(tokio_stream::wrappers::ReceiverStream::new(rx));
+    // Everything after the hello passes the telemetry sanitizer (§5.3).
+    let p2p = core.p2p.clone();
+    let outbound = stream::iter(hello)
+        .chain(tokio_stream::wrappers::ReceiverStream::new(rx).map(move |m| p2p.sanitize(m)));
     let mut request = Request::new(outbound);
     let metadata = request.metadata_mut();
     match MetadataValue::try_from(format!("Bearer {}", args.token)) {
@@ -245,6 +461,7 @@ async fn run(args: &Args, core: &NodeCore) -> Ended {
         Err(status) => return Ended::from_status("stream_events refused", status, false),
     };
     println!("connected to {} as {}", args.backend, args.device_id);
+    core.p2p.connected(tx.clone()).await;
 
     let heartbeat = {
         let (tx, device_id) = (tx.clone(), args.device_id.clone());
@@ -278,5 +495,6 @@ async fn run(args: &Args, core: &NodeCore) -> Ended {
         }
     };
     heartbeat.abort();
+    core.p2p.disconnected();
     ended
 }

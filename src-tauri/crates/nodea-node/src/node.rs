@@ -43,6 +43,8 @@ pub struct NodeCore {
     /// the download outside the model_manager lock nothing else would stop two
     /// switches downloading the same file at once.
     pub model_switch: Arc<Mutex<()>>,
+    /// The P2P shared base on this node; disabled until set with `with_p2p`.
+    pub p2p: crate::p2p::P2pRuntime,
 }
 
 impl NodeCore {
@@ -53,7 +55,21 @@ impl NodeCore {
             stage_sessions: Arc::new(StageSessions::new()),
             model_cache_dir: Arc::new(cache_dir),
             model_switch: Arc::new(Mutex::new(())),
+            p2p: crate::p2p::P2pRuntime::disabled(),
         }
+    }
+
+    pub fn with_p2p(mut self, p2p: crate::p2p::P2pRuntime) -> Self {
+        p2p.serve_stages(self.stage_sessions.clone());
+        p2p.serve_inference(
+            Arc::new(crate::infer::ModelGenerator {
+                model_manager: self.model_manager.clone(),
+                cache_dir: (*self.model_cache_dir).clone(),
+            }),
+            self.generations.clone(),
+        );
+        self.p2p = p2p;
+        self
     }
 }
 
@@ -86,8 +102,34 @@ pub async fn handle_message<E: NodeEvents>(
         }),
         outbox: tx.clone(),
         device_id: device_id.to_string(),
+        p2p: core.p2p.clone(),
     };
-    let Some(action) = router.route(protocol::classify(message)).await else {
+    let action = protocol::classify(message);
+    // P2P project 2 §5.2: an org whose policy turns the public API off has
+    // its devices serve none of it, even if nodea dispatched some.
+    if core.p2p.policy().public_api_disabled {
+        if let ServerAction::Generate { request_id, .. } | ServerAction::Stage { request_id, .. } =
+            &action
+        {
+            let error = wire::generation_error(
+                request_id,
+                &nodea_inference::GenerationError {
+                    code: Some("public_api_disabled"),
+                    message: "Your organization turned the public API off for its devices.".into(),
+                    prompt_tokens: None,
+                },
+            );
+            let _ = tx
+                .send(StreamEventsRequest {
+                    msg: Some(stream_events_request::Msg::GeneratedText(error)),
+                    user_id: String::new(),
+                    device_id: device_id.to_string(),
+                })
+                .await;
+            return;
+        }
+    }
+    let Some(action) = router.route(action).await else {
         return;
     };
     match action {
@@ -107,7 +149,7 @@ pub async fn handle_message<E: NodeEvents>(
                 // whatever replaces it.
                 let error = "Node is switching models; retry on another node";
                 events.log("ChatError", error).await;
-                send_generation_error(tx, device_id, &request_id, error).await;
+                send_generation_error(tx, device_id, &request_id, &error.into()).await;
                 return;
             };
 
@@ -245,6 +287,7 @@ pub async fn handle_message<E: NodeEvents>(
         ServerAction::Stage { .. }
         | ServerAction::StageForward(_)
         | ServerAction::EndStage { .. } => {}
+        ServerAction::P2p(message) => core.p2p.handle(message).await,
         ServerAction::Malformed { request_id } => {
             // Log empty/malformed message but don't crash the connection
             let warning_msg = format!(
@@ -262,7 +305,12 @@ pub async fn handle_message<E: NodeEvents>(
 /// Shaped as a GeneratedText with `last` set and `error` populated - the same
 /// shape the backend's own timeout sentinel already produces - so no new
 /// message type or correlation logic is needed.
-async fn send_generation_error(tx: &Outbox, device_id: &str, request_id: &str, error: &str) {
+async fn send_generation_error(
+    tx: &Outbox,
+    device_id: &str,
+    request_id: &str,
+    error: &model_manager::GenerationError,
+) {
     let request = StreamEventsRequest {
         msg: Some(stream_events_request::Msg::GeneratedText(
             wire::generation_error(request_id, error),
@@ -286,9 +334,11 @@ async fn handle_chat_completion<E: NodeEvents>(
     turns: Vec<model_manager::ChatTurn>,
     options: model_manager::GenerationOptions,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), model_manager::GenerationError> {
     if turns.is_empty() {
-        return Err("No messages in chat request".to_string());
+        return Err(model_manager::GenerationError::invalid_request(
+            "No messages in chat request",
+        ));
     }
 
     events
@@ -300,7 +350,7 @@ async fn handle_chat_completion<E: NodeEvents>(
 
     // Check if model is loaded
     if !model_mgr.is_loaded() {
-        return Err("Model not loaded".to_string());
+        return Err("Model not loaded".into());
     }
 
     // Prepare variables for the callback
@@ -408,11 +458,34 @@ impl LoadStatusReporter {
                     load_ms,
                     error,
                     placement,
+                    n_ctx: None,
                 },
             )),
             user_id: String::new(),
             device_id: device_id.to_string(),
         }
+    }
+
+    fn ready_message(
+        model_ref: &str,
+        load_ms: Option<u32>,
+        n_ctx: Option<u32>,
+        device_id: &str,
+        placement: Option<PoolPlacement>,
+    ) -> StreamEventsRequest {
+        let mut message = Self::message(
+            model_ref,
+            "ready",
+            Some(100),
+            load_ms,
+            None,
+            device_id,
+            placement,
+        );
+        if let Some(stream_events_request::Msg::ModelLoadStatus(status)) = &mut message.msg {
+            status.n_ctx = n_ctx;
+        }
+        message
     }
 
     async fn send(
@@ -437,6 +510,23 @@ impl LoadStatusReporter {
         );
         if let Err(e) = self.tx.send(message).await {
             eprintln!("Could not report {} for {}: {}", status, model_ref, e);
+        }
+    }
+
+    /// "ready", with the context the model was loaded with: the
+    /// backend lists it as the model's context_length. `n_ctx` is None for a
+    /// pool part, whose context is fixed and not reported.
+    async fn ready(&self, model_ref: Option<&str>, load_ms: Option<u32>, n_ctx: Option<u32>) {
+        let Some(model_ref) = model_ref else { return };
+        let message = Self::ready_message(
+            model_ref,
+            load_ms,
+            n_ctx,
+            &self.device_id,
+            self.placement.clone(),
+        );
+        if let Err(e) = self.tx.send(message).await {
+            eprintln!("Could not report ready for {}: {}", model_ref, e);
         }
     }
 
@@ -549,9 +639,8 @@ async fn handle_load_model<E: NodeEvents>(
                 load_ms: None,
             })
             .await;
-        reporter
-            .send(registry_key.as_deref(), "ready", Some(100), None, None)
-            .await;
+        let n_ctx = core.model_manager.lock().await.loaded_n_ctx();
+        reporter.ready(registry_key.as_deref(), None, n_ctx).await;
         return Ok(());
     }
 
@@ -739,9 +828,8 @@ async fn handle_load_shard<E: NodeEvents>(
                 load_ms: None,
             })
             .await;
-        reporter
-            .send(registry_key.as_deref(), "ready", Some(100), None, None)
-            .await;
+        let n_ctx = core.model_manager.lock().await.loaded_n_ctx();
+        reporter.ready(registry_key.as_deref(), None, n_ctx).await;
         return Ok(());
     }
 
@@ -939,9 +1027,8 @@ async fn report_reload_event<E: NodeEvents>(
                     load_ms: Some(load_ms),
                 })
                 .await;
-            reporter
-                .send(registry_key, "ready", Some(100), Some(load_ms), None)
-                .await;
+            let n_ctx = core.model_manager.lock().await.loaded_n_ctx();
+            reporter.ready(registry_key, Some(load_ms), n_ctx).await;
         }
         ReloadEvent::Failed { error } => {
             events
@@ -983,14 +1070,9 @@ async fn report_reload_event<E: NodeEvents>(
                 placement: None,
                 ..reporter.clone()
             };
+            let n_ctx = core.model_manager.lock().await.loaded_n_ctx();
             reporter
-                .send(
-                    previous_key.as_deref(),
-                    "ready",
-                    Some(100),
-                    Some(load_ms),
-                    None,
-                )
+                .ready(previous_key.as_deref(), Some(load_ms), n_ctx)
                 .await;
         }
     }
@@ -1022,6 +1104,45 @@ fn describe_token_update(request_id: &str, update: &model_manager::TokenUpdate) 
 mod tests {
     use super::*;
     use crate::proto::LayerRange;
+
+    #[test]
+    fn ready_carries_the_context_the_model_loaded_with() {
+        let message = LoadStatusReporter::ready_message(
+            "qwen3-8b",
+            Some(900),
+            Some(40_960),
+            "device-1",
+            None,
+        );
+        match message.msg {
+            Some(stream_events_request::Msg::ModelLoadStatus(status)) => {
+                assert_eq!(status.status, "ready");
+                assert_eq!(status.progress_pct, Some(100));
+                assert_eq!(status.load_ms, Some(900));
+                assert_eq!(status.n_ctx, Some(40_960));
+            }
+            other => panic!("expected a ModelLoadStatus, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_statuses_carry_no_context() {
+        let message = LoadStatusReporter::message(
+            "qwen3-8b",
+            "loading",
+            Some(50),
+            None,
+            None,
+            "device-1",
+            None,
+        );
+        match message.msg {
+            Some(stream_events_request::Msg::ModelLoadStatus(status)) => {
+                assert_eq!(status.n_ctx, None)
+            }
+            other => panic!("expected a ModelLoadStatus, got {other:?}"),
+        }
+    }
 
     #[test]
     fn a_pool_part_status_carries_its_placement_and_range() {

@@ -16,11 +16,13 @@
 
 mod support;
 
-use nodea_inference::slice::{LayerRange, ModelSlice, SliceError, StageRole};
-use nodea_inference::LoadOptions;
+use nodea_inference::slice::{
+    run_head, LayerRange, ModelSlice, SliceError, StageEmit, StageInput, StageLink, StageRole,
+};
+use nodea_inference::{ContextSize, LoadOptions};
 use support::{
-    assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, relayed_run, req, rt,
-    run, split_run, FIXTURE_LOAD,
+    assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, relayed_run,
+    relayed_run_limited, req, rt, run, split_run, FIXTURE_LOAD,
 };
 
 /// The models the suite can split, with the arch each reports. `smoke` (llama),
@@ -244,6 +246,30 @@ fn the_relayed_pool_matches_the_whole_model() {
     }
 }
 
+/// A link's own message limit sets the head's prefill chunks (P2P project 1
+/// §4.5: 3.5 MB on the relay, 16 MB direct). Over a link that carries only a
+/// few rows per message, every message fits and the pool stays token-exact.
+///
+/// The limit is 4 rows of the widest model here (gemma3, 1152 f32 values a
+/// row), so every model sends its prompt in several chunks. Below 4 rows a
+/// chunk, gemma3 on arm64 CPUs drifts from the whole model's greedy reply
+/// (4 and more match); no real link's limit comes near that, since chunks
+/// stay at 256 rows on 3.5 MB.
+#[test]
+fn the_head_chunks_by_its_links_message_limit() {
+    const FEW_ROWS_BYTES: usize = 4 * 1152 * 4;
+    fn few_rows(
+        name: &str,
+        bounds: &[u32],
+        req: &nodea_inference::proto::ChatCompletionRequest,
+    ) -> support::Run {
+        relayed_run_limited(name, bounds, req, Some(FEW_ROWS_BYTES))
+    }
+    for name in SPLITTABLE {
+        assert_runner_matches_whole(name, 2, &short_request(), few_rows);
+    }
+}
+
 /// The relayed pool with a middle member (`run_middle`) on a prompt over one
 /// prefill chunk, so the head sends it in several chunks, stays token-exact.
 #[test]
@@ -415,11 +441,52 @@ fn splittable_models_load_as_slices() {
                 &path,
                 LayerRange::all(),
                 LoadOptions {
-                    n_ctx: 2048,
+                    n_ctx: ContextSize::Fixed(2048),
                     ..support::FIXTURE_LOAD
                 },
             ))
             .unwrap_or_else(|e| panic!("{name} should load as a slice: {e}"));
         assert!(slice.info().n_layer > 0, "{name}");
     }
+}
+
+/// A link the head must never use: it fails any test that reaches it.
+struct UnusedLink;
+
+impl StageLink for UnusedLink {
+    fn recv(&mut self) -> Result<Option<StageInput>, String> {
+        panic!("the head read from the pool");
+    }
+    fn send(&mut self, _: StageEmit) -> Result<(), String> {
+        panic!("the head sent hidden states");
+    }
+}
+
+#[test]
+fn the_head_rejects_a_prompt_too_long_before_prefilling() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let Some(n_layer) = n_layer("smoke") else {
+        return;
+    };
+    let range = LayerRange {
+        start: 0,
+        end: n_layer / 2,
+    };
+    let head = rt()
+        .block_on(ModelSlice::load(&path, range, FIXTURE_LOAD))
+        .unwrap();
+    let request = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"{}"}}],"max_tokens":8}}"#,
+        "word ".repeat(2000)
+    ));
+    let turns = nodea_inference::request::chat_turns(&request);
+    let options = nodea_inference::request::generation_options(&request);
+
+    let error = run_head(&head, &turns, &options, 512, &mut UnusedLink).unwrap_err();
+
+    assert_eq!(error.code, Some("context_length_exceeded"), "{error}");
+    assert!(error.message.contains("512"), "{error}");
+    assert!(error.prompt_tokens.is_some_and(|n| n > 512), "{error:?}");
 }

@@ -4,12 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  # For the opt-in `pipeline` job below; every other job runs too.
-  workflow_dispatch:
-    inputs:
-      nodea_ref:
-        description: nodea branch the pipeline job runs the backend from
-        default: main
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -19,11 +13,72 @@ concurrency:
 permissions:
   contents: read
 
+# The jobs that build llama.cpp run sccache-action, and llama-cpp-sys-4's
+# build.rs then wraps every C/C++ compile with sccache (it finds it through
+# SCCACHE_PATH). This tells sccache to keep its cache in the Actions cache.
+env:
+  SCCACHE_GHA_ENABLED: 'true'
+
 jobs:
+  # Which parts of the tree a pull request touches, so the jobs it cannot
+  # affect are skipped (a skipped job counts as passed). It runs on pull
+  # requests only: on pushes to main it is skipped and every job runs. The
+  # gated jobs use !cancelled() so they still run when this job was skipped.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      inference: ${{ steps.filter.outputs.inference }}
+      usage: ${{ steps.filter.outputs.usage }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            rust:
+              - 'src-tauri/**'
+              - 'protos/**'
+              - '.env.test'
+              - '.github/workflows/ci.yml'
+            # nodea-inference and everything the inference jobs build or run:
+            # nodea-node and its path dependencies, the proto, the bench script.
+            inference:
+              - 'src-tauri/crates/nodea-inference/**'
+              - 'src-tauri/crates/nodea-node/**'
+              - 'src-tauri/crates/nodea-proto/**'
+              - 'src-tauri/crates/nodea-p2p/**'
+              - 'protos/**'
+              - 'src-tauri/Cargo.toml'
+              - 'src-tauri/Cargo.lock'
+              - 'scripts/bench_compare.py'
+              - '.github/workflows/ci.yml'
+            usage:
+              - 'src-tauri/crates/nodea-usage/**'
+              - 'src-tauri/Cargo.toml'
+              - 'src-tauri/Cargo.lock'
+              - '.github/workflows/ci.yml'
+            # Anything outside the Rust tree and scripts/ (cheap jobs, so this
+            # errs towards running).
+            frontend:
+              - '**'
+              - '!src-tauri/**'
+              - '!protos/**'
+              - '!scripts/**'
+
   # Runs in a 22.04 container so the system libraries Tauri links (webkit2gtk
   # 4.1 and friends) are the same ones the release AppImage is built against,
   # regardless of what the host image becomes.
   rust:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     steps:
@@ -55,6 +110,8 @@ jobs:
           key: cargo-test-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-test-
 
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
       # src-tauri/src/auth.rs uses the hard env!() macro, so with no .env.local
       # the crate does not compile at all. .env.test holds local-stack values.
       - name: Provide compile-time env
@@ -72,10 +129,32 @@ jobs:
         run: df -h / && du -sh src-tauri/target || true
 
   # The model logic on its own: crates/nodea-inference against real GGUFs, with
-  # no Tauri, webkit or .env.local.
+  # no Tauri, webkit or .env.local. This is where the platform-independent
+  # contract suite runs in full on x86; the per-platform jobs below run only
+  # what their backend can change.
+  #
+  # Two shards on separate runners: contract_slice alone took ~35 of this
+  # job's ~50 minutes, so it gets a runner of its own, and `rest` runs every
+  # other test target (found from tests/*.rs, so a new file is picked up).
   inference:
+    name: inference (${{ matrix.shard }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.inference == 'true') }}
     runs-on: ubuntu-latest
     container: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [slice, rest]
+    env:
+      # llama-cpp-sys-4 builds ggml for SSE4.2 only on x86 (portable, what
+      # the release ships), which makes every CPU test here several times
+      # slower. GitHub's x86 runners all have AVX2, so this job compiles the
+      # AVX2 kernels in. Fixed flags rather than -march=native, so sccache
+      # never hands one runner's CPU-specific objects to another. The SSE4.2
+      # build is still exercised by inference-vulkan-linux and the Windows job.
+      CFLAGS: -mavx2 -mfma -mf16c
+      CXXFLAGS: -mavx2 -mfma -mf16c
     steps:
       - name: Install base tooling
         run: |
@@ -94,6 +173,8 @@ jobs:
           key: cargo-inference-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-inference-
 
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
       # About 1.5 GB for all four models. The key is the manifest, so a
       # change to a pinned model refetches.
       - uses: actions/cache@v4
@@ -105,17 +186,47 @@ jobs:
         working-directory: src-tauri
         run: cargo run -p nodea-inference --bin fetch-test-models
 
-      - name: cargo test -p nodea-inference
+      # the_head_chunks_by_its_links_message_limit runs in
+      # inference-vulkan-linux instead: with the AVX2 kernels, lfm2 sent in
+      # chunks of a few rows answers "Paris." where the whole model answers
+      # "Paris" (at 4 and at 8 rows of gemma3). The release ships the SSE4.2
+      # build, where it is token-exact.
+      - name: cargo test -p nodea-inference --test contract_slice
+        if: matrix.shard == 'slice'
         working-directory: src-tauri
         env:
           NODEA_REQUIRE_TEST_MODELS: '1'
-        run: cargo test -p nodea-inference
+        run: cargo test -p nodea-inference --test contract_slice -- --skip the_head_chunks_by_its_links_message_limit
+
+      # Unit tests, binaries, examples and every tests/*.rs but contract_slice.
+      - name: cargo test -p nodea-inference (all but contract_slice)
+        if: matrix.shard == 'rest'
+        working-directory: src-tauri
+        env:
+          NODEA_REQUIRE_TEST_MODELS: '1'
+        run: |
+          tests=$(for f in crates/nodea-inference/tests/*.rs; do
+            t=$(basename "$f" .rs)
+            [ "$t" = contract_slice ] || printf -- '--test %s ' "$t"
+          done)
+          cargo test -p nodea-inference --lib --bins --examples $tests
+
+      # The node's tests that load a real model (LoadModel, the context it
+      # reports, refusing a prompt longer than it) skip in the rust job, which
+      # fetches no models. They need only the smoke model, fetched above.
+      - name: cargo test -p nodea-node (real models)
+        if: matrix.shard == 'rest'
+        working-directory: src-tauri
+        env:
+          NODEA_REQUIRE_TEST_MODELS: '1'
+        run: cargo test -p nodea-node --test node_tests --test model_manager_tests
 
       # The harness bench_compare.py drives: one short run proves it still
       # builds against the crate's API and writes the JSON the script reads.
       # Only `decode`: this is a debug build on the CPU, where the long-prompt
       # scenarios take minutes.
       - name: nodea-bench smoke run
+        if: matrix.shard == 'rest'
         working-directory: src-tauri
         run: |
           cargo run -p nodea-inference --bin nodea-bench -- --model smoke \
@@ -131,6 +242,8 @@ jobs:
   # compiles and links (shaders embedded) and that the suite passes on macOS.
   # Metal inference itself is the manual release check.
   inference-macos:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.inference == 'true' || needs.changes.outputs.usage == 'true') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -144,6 +257,8 @@ jobs:
             ~/.cargo/git
           key: cargo-inference-macos-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-inference-macos-
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
 
       - uses: actions/cache@v4
         with:
@@ -160,7 +275,7 @@ jobs:
           NODEA_REQUIRE_TEST_MODELS: '1'
         run: cargo test -p nodea-inference --features metal
 
-      # Nodea's GPU usage readers (#317) on macOS: the IOKit GPU clients.
+      # Nodea's GPU usage readers on macOS: the IOKit GPU clients.
       - name: cargo test -p nodea-usage
         working-directory: src-tauri
         run: cargo test -p nodea-usage
@@ -170,8 +285,11 @@ jobs:
   # first show up when cutting a release. Runners have no GPU: Linux uses
   # Mesa's software Vulkan device (lavapipe) to run one generation through the
   # Vulkan backend, and both run the CPU path of a Vulkan build, which is what
-  # a user without a usable GPU gets.
+  # a user without a usable GPU gets. This is also the portable SSE4.2 build
+  # the release ships, which the `inference` job (AVX2) does not run.
   inference-vulkan-linux:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.inference == 'true') }}
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     steps:
@@ -201,6 +319,8 @@ jobs:
           key: cargo-inference-vulkan-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-inference-vulkan-
 
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
       - uses: actions/cache@v4
         with:
           path: .cache/test-models
@@ -210,11 +330,23 @@ jobs:
         working-directory: src-tauri
         run: cargo run -p nodea-inference --features vulkan --bin fetch-test-models
 
+      # Not the whole contract suite: on the CPU path a Vulkan build runs the
+      # same code as the `inference` job (ggml never picks the CPU-type
+      # lavapipe device unless told to), so that would only repeat it, at
+      # ~35 minutes. What the Vulkan backend can change is device discovery
+      # and the memory the context is sized from, which is what these cover.
       - name: cargo test -p nodea-inference --features vulkan (CPU path)
         working-directory: src-tauri
         env:
           NODEA_REQUIRE_TEST_MODELS: '1'
-        run: cargo test -p nodea-inference --features vulkan
+        run: cargo test -p nodea-inference --features vulkan --lib --test contract_context --test contract_lifecycle
+
+      # Skipped by the AVX2 `inference (slice)` shard; see there.
+      - name: cargo test -p nodea-inference --features vulkan (chunked head, SSE4.2)
+        working-directory: src-tauri
+        env:
+          NODEA_REQUIRE_TEST_MODELS: '1'
+        run: cargo test -p nodea-inference --features vulkan --test contract_slice -- --exact the_head_chunks_by_its_links_message_limit
 
       - name: One generation on the Vulkan backend (lavapipe)
         working-directory: src-tauri
@@ -231,6 +363,8 @@ jobs:
           grep -q "finish_reason" infer.log
 
   inference-vulkan-windows:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.inference == 'true' || needs.changes.outputs.usage == 'true') }}
     runs-on: windows-latest
     env:
       VULKAN_VERSION: 1.4.309.0
@@ -281,22 +415,32 @@ jobs:
           key: cargo-inference-windows-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-inference-windows-
 
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Fetch the smoke model
         working-directory: src-tauri
         run: cargo run -p nodea-inference --features vulkan --bin fetch-test-models -- --only smoke
 
       # Starts, finds no Vulkan GPU on the runner, and generates on the CPU.
+      # max_tokens is set because the sampling is random and the smoke model
+      # sometimes never stops: with no cap it then fills the 4096-token
+      # context, which took 25 minutes on this runner.
       - name: One generation from the Vulkan build
         working-directory: src-tauri
-        run: cargo run -p nodea-inference --features vulkan --bin nodea-infer -- --model smoke --prompt "Say hello." --format pretty --bench
+        shell: pwsh
+        run: |
+          Set-Content -Path "$env:RUNNER_TEMP\hello.json" -Value '{"messages":[{"role":"user","content":"Say hello."}],"max_tokens":32}'
+          cargo run -p nodea-inference --features vulkan --bin nodea-infer -- --model smoke --request "$env:RUNNER_TEMP\hello.json" --format pretty --bench
 
-      # Nodea's GPU usage readers (#317) on a real Windows host: PDH's GPU
+      # Nodea's GPU usage readers on a real Windows host: PDH's GPU
       # Engine counters, as the Node page reads them.
       - name: cargo test -p nodea-usage
         working-directory: src-tauri
         run: cargo test -p nodea-usage
 
   frontend:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.frontend == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -321,6 +465,8 @@ jobs:
       - run: npm run build
 
   e2e:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.frontend == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -397,6 +543,8 @@ jobs:
         run: git diff --exit-code THIRD_PARTY_LICENSES.md
 
   fmt:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     # Neither fmt nor clippy has ever run in CI, so both are expected to be
     # red on the first cut. They are advisory until that backlog is cleared -
@@ -414,6 +562,8 @@ jobs:
         run: cargo fmt --all --check
 
   clippy:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     continue-on-error: true
@@ -443,84 +593,11 @@ jobs:
           key: cargo-clippy-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-clippy-
 
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Provide compile-time env
         run: cp .env.test .env.local
 
       - name: cargo clippy
         working-directory: src-tauri
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-  # The real two-node end-to-end pooled request (task 028, Q14/ADR-011): two
-  # headless `nodea-node` processes (crates/nodea-node) join a real
-  # nodea backend's pool of the smoke model, and one /v1/chat/completions
-  # through them must match the whole model token for token. The test lives in
-  # nodea (backend/tests/integration/test_pool_e2e_real_node.py).
-  #
-  # OPT-IN, not a required per-PR gate: runs on a manual dispatch (Actions >
-  # CI > Run workflow, choosing the nodea branch) or on a pull request labelled
-  # `pipeline`. Needs the NODEA_REPO_TOKEN secret (read access to nodea-sh/nodea).
-  # Locally, with nodea checked out next to this repo:
-  #   (cd src-tauri && cargo run -p nodea-inference --bin fetch-test-models -- --only smoke)
-  #   cd ../nodea && . backend/.venv/bin/activate && \
-  #     SUPABASE_JWT_SECRET=super-secret-jwt-token-with-at-least-32-characters-long \
-  #     MODEL_POOLING_ENABLED=true python -m pytest backend/tests/integration/test_pool_e2e_real_node.py -v
-  pipeline:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'pipeline')
-    runs-on: ubuntu-22.04
-    steps:
-      # Only nodea-node and nodea-infer are built, neither of which links Tauri,
-      # so llama.cpp's toolchain is all this job needs: no GTK or WebKit.
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev
-
-      - uses: actions/checkout@v4
-        with:
-          path: nodea-client
-
-      - uses: actions/checkout@v4
-        with:
-          repository: nodea-sh/nodea
-          ref: ${{ inputs.nodea_ref || 'main' }}
-          token: ${{ secrets.NODEA_REPO_TOKEN }}
-          path: nodea
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-pipeline-${{ hashFiles('nodea-client/src-tauri/Cargo.lock') }}
-          restore-keys: cargo-pipeline-
-
-      - uses: actions/cache@v4
-        with:
-          path: nodea-client/.cache/test-models
-          key: test-models-smoke-${{ hashFiles('nodea-client/src-tauri/crates/nodea-inference/tests/models.toml') }}
-
-      - name: Provide compile-time env
-        run: cp nodea-client/.env.test nodea-client/.env.local
-
-      - name: Fetch the smoke model
-        working-directory: nodea-client/src-tauri
-        run: cargo run -p nodea-inference --bin fetch-test-models -- --only smoke
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install backend dependencies
-        run: pip install -r nodea/backend/requirements.txt
-
-      # The test builds nodea-node and nodea-infer itself (cargo build),
-      # spawns the two nodes and runs the backend in process (SQLite).
-      - name: Two-node pooled request e2e
-        working-directory: nodea
-        env:
-          NODEA_CLIENT_DIR: ${{ github.workspace }}/nodea-client
-          SUPABASE_JWT_SECRET: super-secret-jwt-token-with-at-least-32-characters-long
-          MODEL_POOLING_ENABLED: 'true'
-        run: python -m pytest backend/tests/integration/test_pool_e2e_real_node.py -v

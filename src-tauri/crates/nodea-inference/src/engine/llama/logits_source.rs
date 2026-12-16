@@ -7,6 +7,7 @@
 //! `sampling::build`, grammar, stop matching, logprobs and `GeneratedText`
 //! assembly as whole-model generation, never a copy.
 
+use super::context::ContextSettings;
 use super::slice::{ModelSlice, StageOutput, StageRole, StageSession, N_BATCH};
 use super::{backend, Inner};
 use llama_cpp_4::context::params::LlamaContextParams;
@@ -37,7 +38,20 @@ pub(super) trait LogitsSource {
     }
 }
 
-/// One llama context over the whole model — the original decode path.
+/// The parameters of a whole-model context of `n_ctx` tokens (None: let
+/// llama.cpp choose, as a fit does), with this load's threads and KV cache
+/// type. Shared with the memory estimate, so it projects the context the
+/// decoder really allocates.
+pub(super) fn context_params(n_ctx: Option<u32>, settings: &ContextSettings) -> LlamaContextParams {
+    settings.apply(
+        LlamaContextParams::default()
+            .with_n_ctx(n_ctx.and_then(NonZeroU32::new))
+            .with_n_batch(N_BATCH),
+    )
+}
+
+/// One llama context over the whole model. The decoder allocates it once, at
+/// load, and every request runs on it in turn.
 pub(super) struct WholeModel<'m> {
     ctx: LlamaContext<'m>,
     pos: i32,
@@ -48,14 +62,9 @@ pub(super) struct WholeModel<'m> {
 
 impl<'m> WholeModel<'m> {
     pub(super) fn new(inner: &'m Inner) -> Result<Self, String> {
-        let params = inner.context.apply(
-            LlamaContextParams::default()
-                .with_n_ctx(NonZeroU32::new(inner.n_ctx))
-                .with_n_batch(N_BATCH),
-        );
         let ctx = inner
             .model
-            .new_context(backend(), params)
+            .new_context(backend(), context_params(Some(inner.n_ctx), &inner.context))
             .map_err(|e| format!("Could not create a llama.cpp context: {e}"))?;
         Ok(Self {
             ctx,
@@ -68,6 +77,9 @@ impl<'m> WholeModel<'m> {
 
 impl LogitsSource for WholeModel<'_> {
     fn prefill(&mut self, prompt: &[LlamaToken]) -> Result<(), String> {
+        // The context outlives the request: start from an empty cache.
+        self.ctx.clear_kv_cache();
+        self.pos = 0;
         let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
         for chunk in prompt.chunks(N_BATCH as usize) {
             batch.clear();

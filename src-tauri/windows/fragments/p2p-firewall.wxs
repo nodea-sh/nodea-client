@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Direct device links (p2p shared base §11): let Nodea receive QUIC (UDP)
+     on private and domain networks only, never on public ones. The rule is
+     scoped to the app binary, added on install and removed on uninstall. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="NodeaP2PFirewall" Guid="5b0e8c71-3f6a-4f0e-9d39-0c4b7c2f8a11" KeyPath="yes">
+        <RegistryValue Root="HKLM" Key="Software\Nodea\P2P" Name="FirewallRule" Type="string" Value="Nodea direct links" />
+      </Component>
+    </DirectoryRef>
+
+    <CustomAction Id="NodeaP2PFirewallRemoveOld" Directory="INSTALLDIR" Execute="deferred" Impersonate="no" Return="ignore"
+      ExeCommand="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule name=&quot;Nodea direct links&quot;" />
+    <CustomAction Id="NodeaP2PFirewallAdd" Directory="INSTALLDIR" Execute="deferred" Impersonate="no" Return="ignore"
+      ExeCommand="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall add rule name=&quot;Nodea direct links&quot; dir=in action=allow protocol=UDP profile=private,domain program=&quot;[INSTALLDIR]Nodea.exe&quot;" />
+    <CustomAction Id="NodeaP2PFirewallRemove" Directory="INSTALLDIR" Execute="deferred" Impersonate="no" Return="ignore"
+      ExeCommand="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule name=&quot;Nodea direct links&quot;" />
+
+    <InstallExecuteSequence>
+      <Custom Action="NodeaP2PFirewallRemoveOld" After="InstallFiles">NOT REMOVE~="ALL"</Custom>
+      <Custom Action="NodeaP2PFirewallAdd" After="NodeaP2PFirewallRemoveOld">NOT REMOVE~="ALL"</Custom>
+      <Custom Action="NodeaP2PFirewallRemove" Before="RemoveFiles">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

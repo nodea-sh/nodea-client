@@ -7,7 +7,7 @@ vi.mock('@/lib/mockTauri', () => ({ isDemoMode: () => false, mockInvoke: vi.fn()
 
 import { useNodeaUsage } from './useNodeaUsage'
 
-describe('useNodeaUsage (#317)', () => {
+describe('useNodeaUsage', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     invoke.mockReset()

@@ -19,11 +19,12 @@ function node(phase: NodePhase, overrides: Partial<NodeState> = {}): NodeState {
     retry: vi.fn(),
     orgHasModels: true,
     orgModelRef: null,
+    pausedForBattery: false,
     ...overrides,
   }
 }
 
-describe('NodeStatusWidget (#317)', () => {
+describe('NodeStatusWidget', () => {
   afterEach(cleanup)
 
   it('says "Sharing" with no percentage when sharing is on, even with the node idle', () => {

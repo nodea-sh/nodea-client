@@ -146,6 +146,7 @@ fn fully_populated_request() -> ChatCompletionRequest {
             pool_size: 2,
             n_layer: 16,
         }),
+        stage_transport: Some(nodea_node::proto::StageTransport::Direct as i32),
     }
 }
 
@@ -178,8 +179,10 @@ async fn a_chat_completion_request_survives_the_wire_with_every_field_intact() {
             placement,
             turns,
             options,
+            direct,
         } => {
             assert_eq!(request_id, "req-1");
+            assert!(direct, "stage_transport DIRECT survives the wire");
             assert_eq!(placement.pool_id, "pool-1");
             assert_eq!(placement.role, PoolRole::Head as i32);
             assert_eq!(placement.layers, Some(LayerRange { start: 0, end: 8 }));
@@ -411,9 +414,11 @@ async fn pool_stage_messages_are_recognised_over_the_wire() {
             request_id,
             placement: got,
             turns,
+            direct,
             ..
         } => {
             assert_eq!(request_id, "req-1");
+            assert!(!direct, "no stage_transport is the relay");
             assert_eq!(got, placement);
             assert_eq!(turns.len(), 1);
         }
@@ -432,6 +437,112 @@ async fn pool_stage_messages_are_recognised_over_the_wire() {
         ServerAction::EndStage {
             request_id: "req-1".to_string()
         }
+    );
+}
+
+#[tokio::test]
+async fn pool_links_are_recognised_over_the_wire() {
+    use nodea_node::proto::{pool_hop, Candidate, PoolHop, PoolLinks};
+    use nodea_node::protocol::P2pMessage;
+    let links = PoolLinks {
+        pool_id: "pool-1".to_string(),
+        write_timeout_ms: 5000,
+        hops: vec![
+            PoolHop {
+                to_position: 1,
+                peer_device_id: "tail".to_string(),
+                candidates: vec![Candidate {
+                    ip: "192.168.1.20".to_string(),
+                    port: 4433,
+                    prefix_len: 24,
+                    kind: 0,
+                }],
+                peer_spki_sha256: vec![7; 32],
+                kind: pool_hop::Kind::Forward as i32,
+                direction: pool_hop::Direction::Outgoing as i32,
+            },
+            PoolHop {
+                to_position: 0,
+                peer_device_id: "tail".to_string(),
+                candidates: vec![],
+                peer_spki_sha256: vec![7; 32],
+                kind: pool_hop::Kind::Token as i32,
+                direction: pool_hop::Direction::Incoming as i32,
+            },
+        ],
+    };
+    let backend = MockBackend::default();
+    backend.to_send.lock().await.push(StreamEventsResponse {
+        request_id: String::new(),
+        msg: Some(stream_events_response::Msg::PoolLinks(links.clone())),
+    });
+    let (mut client, _server) = connect(backend).await;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(1);
+    let mut inbound = client
+        .stream_events(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::P2p(P2pMessage::PoolLinks(links))
+    );
+}
+
+#[tokio::test]
+async fn route_leases_and_withdrawals_are_recognised_over_the_wire() {
+    // P2P project 2 §9: responses 14 and 15.
+    use nodea_node::proto::{Candidate, LeaseTarget, LeaseWithdraw, RouteLease, ServingUnit};
+    use nodea_node::protocol::P2pMessage;
+    let lease = RouteLease {
+        lease_id: "lease-1".to_string(),
+        model_ref: "m-1".to_string(),
+        expires_at_ms: 1_765_000_000_000,
+        units: vec![ServingUnit {
+            token_budget: 4096,
+            targets: vec![LeaseTarget {
+                device_id: "provider".to_string(),
+                placement: None,
+                candidates: vec![Candidate {
+                    ip: "192.168.1.20".to_string(),
+                    port: 4433,
+                    prefix_len: 24,
+                    kind: 0,
+                }],
+                spki_sha256: vec![7; 32],
+                grant: vec![1, 2, 3],
+            }],
+        }],
+    };
+    let withdraw = LeaseWithdraw {
+        lease_id: "lease-1".to_string(),
+        reason: "no_unit".to_string(),
+        model_ref: "m-1".to_string(),
+    };
+    let backend = MockBackend::default();
+    for msg in [
+        stream_events_response::Msg::RouteLease(lease.clone()),
+        stream_events_response::Msg::LeaseWithdraw(withdraw.clone()),
+    ] {
+        backend.to_send.lock().await.push(StreamEventsResponse {
+            request_id: String::new(),
+            msg: Some(msg),
+        });
+    }
+    let (mut client, _server) = connect(backend).await;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(1);
+    let mut inbound = client
+        .stream_events(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::P2p(P2pMessage::RouteLease(lease))
+    );
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::P2p(P2pMessage::LeaseWithdraw(withdraw))
     );
 }
 
@@ -458,6 +569,7 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
             available_memory_mb: 9000,
             accelerator_memory_mb: Some(10922),
             loaded_model_ref: None,
+            loaded_model_n_ctx: Some(32_768),
             cached_model_refs: Vec::new(),
             holdings: vec![
                 ModelHolding {
@@ -500,6 +612,7 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
     assert_eq!(identity.total_memory_mb, 16384);
     assert_eq!(identity.available_memory_mb, 9000);
     assert_eq!(identity.accelerator_memory_mb, Some(10922));
+    assert_eq!(identity.loaded_model_n_ctx, Some(32_768));
     for capability in nodea_node::node_capabilities() {
         assert!(
             identity.capabilities.contains(&capability),
@@ -541,6 +654,7 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
             }),
             finish_reason: Some("length".to_string()),
             error: None,
+            error_code: None,
             tool_calls: Some(r#"[{"id":"call_1"}]"#.to_string()),
             logprobs: Some(r#"{"token":"Hello"}"#.to_string()),
             choice_index: Some(2),
@@ -609,6 +723,48 @@ async fn a_generation_failure_reaches_the_backend_as_a_terminal_error() {
             assert!(generated.last, "a failure is terminal");
             assert!(generated.text.is_empty());
             assert!(generated.usage.is_none());
+        }
+        other => panic!("expected GeneratedText, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_request_caused_failure_reaches_the_backend_with_its_code() {
+    // The backend answers 400 for these codes instead of 502.
+    let backend = MockBackend::default();
+    let (mut client, _server) = connect(backend.clone()).await;
+
+    let error = nodea_node::model_manager::GenerationError::context_length_exceeded(
+        9000,
+        "The prompt is 9000 tokens, which does not fit this node's 8192-token context",
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(2);
+    tx.send(StreamEventsRequest {
+        msg: Some(stream_events_request::Msg::GeneratedText(
+            nodea_inference::wire::generation_error("req-7", &error),
+        )),
+        user_id: String::new(),
+        device_id: "device-1".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let _inbound = client.stream_events(ReceiverStream::new(rx)).await.unwrap();
+    wait_for(&backend, 1).await;
+
+    let received = backend.received.lock().await;
+    match &received[0].msg {
+        Some(stream_events_request::Msg::GeneratedText(generated)) => {
+            assert_eq!(
+                generated.error_code.as_deref(),
+                Some("context_length_exceeded")
+            );
+            assert!(generated.error.as_deref().unwrap().contains("9000"));
+            assert_eq!(
+                generated.usage.as_ref().map(|u| u.prompt_tokens),
+                Some(9000)
+            );
+            assert!(generated.last, "a failure is terminal");
         }
         other => panic!("expected GeneratedText, got {other:?}"),
     }

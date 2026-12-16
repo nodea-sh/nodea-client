@@ -22,9 +22,10 @@ test.describe('Login Page', () => {
   test('should display login form', async ({ page }) => {
     await page.goto('/login')
 
-    await expect(page.getByText('Welcome back')).toBeVisible()
-    await expect(page.locator('#email')).toBeVisible()
-    await expect(page.locator('#password')).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Sign in to Nodea' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Continue with Google' })).toBeVisible()
+    await expect(page.getByLabel('Email')).toBeVisible()
+    await expect(page.getByLabel('Password')).toBeVisible()
     await expect(page.locator('button[type="submit"]')).toBeVisible()
   })
 
@@ -68,7 +69,7 @@ test.describe('Login Page', () => {
     expect(page.url()).not.toContain('/login')
     // Proves the redirect landed in the authenticated shell rather than
     // bouncing straight back out of ProtectedRoute.
-    await expect(page.locator('nav a:has-text("Node")')).toBeVisible()
+    await expect(page.getByRole('navigation').getByRole('link', { name: 'Status' })).toBeVisible()
   })
 
   test('should link to the dedicated signup page', async ({ page }) => {
@@ -76,7 +77,7 @@ test.describe('Login Page', () => {
 
     await expect(page.locator('button[type="submit"]')).toContainText('Sign in')
 
-    await page.getByRole('link', { name: 'Sign up' }).click()
+    await page.getByRole('link', { name: 'Create an account' }).click()
 
     await page.waitForURL((url) => url.pathname === '/signup', { timeout: 10000 })
     expect(page.url()).toContain('/signup')

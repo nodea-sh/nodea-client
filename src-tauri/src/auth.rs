@@ -99,7 +99,7 @@ pub const OAUTH_REDIRECT_URI: &str = "nodea://auth/callback";
 /// `nodea://` directly leaves the browser tab spinning on the Google page for
 /// as long as the user tolerates it, even though sign-in succeeded. The
 /// backend serves a page at this path that forwards to the deep link and says
-/// the sign-in is done (see backend/lib/desktop_callback.py).
+/// the sign-in is done.
 ///
 /// Derived from the API base URL rather than configured separately, so it is
 /// automatically right for whichever backend this build points at - but that

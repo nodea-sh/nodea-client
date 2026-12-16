@@ -75,7 +75,7 @@ export function AcceptInvitationPage() {
 
       // Redirect to the node page after a short delay
       setTimeout(() => {
-        navigate('/node')
+        navigate('/status')
       }, 2000)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to accept invitation')

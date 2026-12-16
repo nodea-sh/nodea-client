@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { emit, listen } from '@tauri-apps/api/event'
 import { isDemoMode, mockInvoke, mockListen, initMockTauri } from '@/lib/mockTauri'
 import { useAuth } from '@/contexts/AuthContext'
 import { apiClient, type OrgModel } from '@/lib/api'
 import { modelDisplayName } from '@/lib/recommendedModels'
+import { poolLinkCopy } from '@/lib/pooling'
+import { usePower } from '@/hooks/usePower'
+import { demoSearch } from '@/lib/demoSearch'
 
 /* Existing backend shapes — see src-tauri/src/status.rs */
 export interface ConnectionStatus {
@@ -57,6 +60,8 @@ export interface PoolInfo {
   others: string[]
   /** The other members that are not ready yet */
   waitingFor: string[]
+  /** How this part's output reaches the next one (US-069); undefined until known */
+  link?: string
 }
 
 export function poolInfo(placement: PoolPlacement | null | undefined, models: OrgModel[] | null): PoolInfo | undefined {
@@ -76,6 +81,7 @@ export function poolInfo(placement: PoolPlacement | null | undefined, models: Or
     status: pool?.status,
     others: others.map(name),
     waitingFor: others.filter((m) => m.status !== 'ready').map(name),
+    link: (pool && poolLinkCopy(pool, placement.part - 1)) ?? undefined,
   }
 }
 
@@ -85,7 +91,7 @@ export function poolInfo(placement: PoolPlacement | null | undefined, models: Or
  * their own phases: `offline` (can't reach the coordinator; retries on its
  * own) and `refused` (the server refused this account - deleted or
  * deactivated). Mapping every connection Error to `stalled` is how a leave in
- * the web console read as "The download stopped" (#241). */
+ * the web console read as "The download stopped". */
 export type NodePhase =
   | 'connecting'
   | 'downloading'
@@ -138,6 +144,8 @@ export interface NodeState {
   orgModelRef: string | null
   /** Set while this device holds a part of a pooled model */
   pool?: PoolInfo
+  /** Paused by Settings › Only while plugged in; plugging in resumes. */
+  pausedForBattery: boolean
 }
 
 const SHARING_KEY = 'nodea.sharing'
@@ -177,8 +185,12 @@ export function derivePhase(
   return 'connecting'
 }
 
-export function useNodePhase(): NodeState {
+/** `passive`: a second window (the tray popover) reads and controls the node
+ * but leaves the connection to the main window - it must not open one of its
+ * own on mount, nor answer the tray's pool pause request. */
+export function useNodePhase({ passive = false }: { passive?: boolean } = {}): NodeState {
   const demo = isDemoMode()
+  const power = usePower()
   const { accountInactive, organization } = useAuth()
   const organizationKey = organization ? (organization.uuid ?? String(organization.id)) : null
   const orgModels = useOrgModels(organization !== null)
@@ -195,7 +207,7 @@ export function useNodePhase(): NodeState {
       // ?phase=paused|serving (see mockTauri.ts) pins sharing before the
       // mock lifecycle even starts - reading localStorage here would be too
       // late, since the mock only updates it from an effect after mount.
-      const forcedPhase = new URLSearchParams(window.location.search).get('phase')
+      const forcedPhase = new URLSearchParams(demoSearch()).get('phase')
       if (forcedPhase === 'paused') return false
       if (forcedPhase === 'serving') return true
     }
@@ -241,7 +253,9 @@ export function useNodePhase(): NodeState {
       }),
       // The tray's Sharing item on a pool member: it leaves the pause to the
       // app's confirmation (US-066) instead of disconnecting.
-      lis<null>('pause-requested', () => setPauseRequests((n) => n + 1)),
+      lis<null>('pause-requested', () => {
+        if (!passive) setPauseRequests((n) => n + 1)
+      }),
     ]
 
     return () => {
@@ -255,10 +269,17 @@ export function useNodePhase(): NodeState {
   // changes under an open connection (see sessionOrganization).
   const statusKnown = snapshot !== null
   useEffect(() => {
-    if (!statusKnown || !organizationKey || !sharing || accountInactive) return
+    if (passive || !statusKnown || !power.known || !organizationKey || !sharing || accountInactive) return
     const inv = demo ? mockInvoke : invoke
     const disconnected = snapshot?.connection.type === 'Disconnected'
     if (!disconnected && sessionOrganization === organizationKey) return
+    // Starting on battery with Settings › Only while plugged in: stay paused;
+    // the node resumes when the laptop is plugged in (src-tauri/src/power.rs).
+    const battery = power.view
+    if (disconnected && battery?.plugged_in_only && battery.on_battery) {
+      if (!battery.paused_for_battery) inv('hold_sharing_for_battery').catch(console.error)
+      return
+    }
 
     const previous = sessionOrganization
     sessionOrganization = organizationKey
@@ -270,7 +291,7 @@ export function useNodePhase(): NodeState {
       console.error(err)
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [statusKnown, organizationKey, accountInactive])
+  }, [statusKnown, power.known, organizationKey, accountInactive])
 
   const pool = poolInfo(snapshot?.pool_placement, orgModels)
 
@@ -282,7 +303,11 @@ export function useNodePhase(): NodeState {
     if (on && organizationKey) sessionOrganization = organizationKey
     localStorage.setItem(SHARING_KEY, String(on))
     const inv = demo ? mockInvoke : invoke
+    // Resuming by hand ends a battery pause: plugging in has nothing left to do.
+    if (on && power.view?.paused_for_battery) inv('clear_battery_pause').catch(console.error)
     inv(on ? 'connect_grpc' : pool ? 'drain_and_disconnect_grpc' : 'disconnect_grpc').catch(console.error)
+    // The other window (main or tray popover) keeps its own copy of the switch.
+    if (!demo) emit('sharing-changed', on).catch(console.error)
   }
 
   const requestPause = () => (pool ? setConfirmingPause(true) : setSharing(false))
@@ -341,6 +366,7 @@ export function useNodePhase(): NodeState {
     orgHasModels,
     orgModelRef: enabledModel?.ref ?? null,
     pool,
+    pausedForBattery: phase === 'paused' && Boolean(power.view?.paused_for_battery),
   }
 }
 

@@ -4,15 +4,19 @@
 mod app_updater;
 mod auth;
 mod grpc_client;
+mod popover;
 
 // The node's core lives in the library (see lib.rs) so integration tests can
 // reach it; these re-exports keep `crate::…` paths working in the binary.
 pub use ai4all_tauri::{devlog, model_manager, openai_request, proto, protocol, reconnect, status};
 
+use ai4all_tauri::power::{self, PowerSettings, PowerView};
+use ai4all_tauri::token_store::{StoredTokens, TokenStore};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent, Wry};
 use tokio::sync::Mutex;
 
@@ -69,6 +73,22 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 
     if let Some(tray) = app.tray_by_id("main") {
         tray.set_menu(Some(menu))?;
+        // A left click opens the popover (popover.rs); the menu stays on the
+        // right click. Linux reports no tray clicks, so it keeps the menu on
+        // both.
+        #[cfg(not(target_os = "linux"))]
+        tray.set_show_menu_on_left_click(false)?;
+        tray.on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            } = event
+            {
+                popover::toggle(tray.app_handle(), rect);
+            }
+        });
     }
     app.manage(TrayItems {
         status,
@@ -174,8 +194,10 @@ fn handle_menu_event(app_handle: &tauri::AppHandle, event: MenuEvent) {
                             .await;
                     }
                     TrayToggle::Resume => {
-                        let _ =
-                            connect_grpc(app_handle.state::<AppState>(), app_handle.clone()).await;
+                        let state = app_handle.state::<AppState>();
+                        let _ = state.power.set_paused_for_battery(false);
+                        let _ = connect_grpc(state, app_handle.clone()).await;
+                        emit_power(&app_handle, None);
                     }
                 }
 
@@ -250,12 +272,17 @@ struct AppState {
     pool_part: Arc<Mutex<Option<ai4all_tauri::node::PoolPart>>>,
     // Created on first use: picking GPU or CPU probes the accelerator.
     usage_sampler: Arc<std::sync::Mutex<Option<nodea_usage::UsageSampler>>>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredTokens {
-    access_token: String,
-    refresh_token: String,
+    // The device key (p2p shared base §4.2), reported in DeviceKey after
+    // DeviceIdentity. None when its store could not be opened: the node then
+    // reports no key and peers never pin it.
+    device_key: Option<Arc<nodea_p2p::keystore::DeviceKey>>,
+    /// The P2P shared base. Default options only: the test switches of
+    /// `nodea-node --p2p-test` cannot be set in the app.
+    p2p: ai4all_tauri::p2p::P2pRuntime,
+    /// Settings › Only while plugged in (power.rs).
+    power: Arc<PowerSettings>,
+    /// Settings › Local API (P2P project 2 §4.7).
+    local_api: Arc<ai4all_tauri::local_api::LocalApiService>,
 }
 
 /// Login with email and password
@@ -362,6 +389,9 @@ async fn logout(
         eprintln!("Failed to clear tokens from store: {}", e);
     }
 
+    // Closes the Local API's port and deletes its token (§4.7).
+    state.local_api.sign_out().await;
+
     Ok(())
 }
 
@@ -451,6 +481,38 @@ async fn get_all_status(
         model,
         pool_placement,
     })
+}
+
+/// Direct device links (p2p shared base §11): whether they run, and whether
+/// the OS blocks them, for the Node page's local-network hint.
+#[tauri::command]
+async fn get_p2p_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<ai4all_tauri::p2p::P2pStatus, String> {
+    Ok(state.p2p.status().await)
+}
+
+/// Settings › Local API and the Node page's status line (US-071).
+#[tauri::command]
+async fn get_local_api(
+    state: tauri::State<'_, AppState>,
+) -> Result<ai4all_tauri::local_api::LocalApiView, String> {
+    Ok(state.local_api.view().await)
+}
+
+#[tauri::command]
+async fn set_local_api_enabled(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<ai4all_tauri::local_api::LocalApiView, String> {
+    state.local_api.set_enabled(enabled).await
+}
+
+#[tauri::command]
+async fn regenerate_local_token(
+    state: tauri::State<'_, AppState>,
+) -> Result<ai4all_tauri::local_api::LocalApiView, String> {
+    state.local_api.regenerate().await
 }
 
 /// Set (or clear) the pool part this device holds, and tell the Node page.
@@ -1176,17 +1238,15 @@ async fn check_stored_auth_internal(
 }
 
 // Helper functions for token storage
-fn get_token_file_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+fn token_store(app_handle: &tauri::AppHandle) -> Result<TokenStore, String> {
     let app_data_dir = app_handle
         .path()
         .app_data_dir()
         .map_err(|e| format!("Failed to get app data directory: {}", e))?;
-
-    // Create directory if it doesn't exist
     fs::create_dir_all(&app_data_dir)
         .map_err(|e| format!("Failed to create app data directory: {}", e))?;
-
-    Ok(app_data_dir.join(".auth_tokens.json"))
+    // Keychain on macOS, DPAPI on Windows (p2p shared base §4.2).
+    Ok(TokenStore::for_desktop(&app_data_dir))
 }
 
 async fn save_tokens_to_store(
@@ -1194,106 +1254,188 @@ async fn save_tokens_to_store(
     access_token: &str,
     refresh_token: &str,
 ) -> Result<(), String> {
-    let file_path = get_token_file_path(app_handle)?;
-
-    let tokens = StoredTokens {
+    token_store(app_handle)?.save(&StoredTokens {
         access_token: access_token.to_string(),
         refresh_token: refresh_token.to_string(),
-    };
-
-    let json =
-        serde_json::to_string(&tokens).map_err(|e| format!("Failed to serialize tokens: {}", e))?;
-
-    // Owner-only: this file holds the refresh token.
-    ai4all_tauri::private_file::write_private(&file_path, json.as_bytes())
-        .map_err(|e| format!("Failed to write tokens: {}", e))?;
-
-    Ok(())
+    })
 }
 
 async fn load_tokens_from_store(app_handle: &tauri::AppHandle) -> Result<(String, String), String> {
-    let file_path = get_token_file_path(app_handle)?;
-
-    if !file_path.exists() {
-        return Err("No stored tokens found".to_string());
+    match token_store(app_handle)?.load()? {
+        Some(tokens) => Ok((tokens.access_token, tokens.refresh_token)),
+        None => Err("No stored tokens found".to_string()),
     }
-
-    let json =
-        fs::read_to_string(file_path).map_err(|e| format!("Failed to read tokens: {}", e))?;
-
-    let tokens: StoredTokens =
-        serde_json::from_str(&json).map_err(|e| format!("Failed to parse tokens: {}", e))?;
-
-    Ok((tokens.access_token, tokens.refresh_token))
 }
 
 async fn clear_tokens_from_store(app_handle: &tauri::AppHandle) -> Result<(), String> {
-    let file_path = get_token_file_path(app_handle)?;
-
-    if file_path.exists() {
-        fs::remove_file(file_path).map_err(|e| format!("Failed to remove tokens: {}", e))?;
-    }
-
-    Ok(())
-}
-
-// Helper functions for device ID storage
-fn get_device_id_file_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let app_data_dir = app_handle
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to get app data directory: {}", e))?;
-
-    // Create directory if it doesn't exist
-    fs::create_dir_all(&app_data_dir)
-        .map_err(|e| format!("Failed to create app data directory: {}", e))?;
-
-    Ok(app_data_dir.join(".device_id"))
-}
-
-fn save_device_id_to_store(app_handle: &tauri::AppHandle, device_id: &str) -> Result<(), String> {
-    let file_path = get_device_id_file_path(app_handle)?;
-
-    fs::write(file_path, device_id).map_err(|e| format!("Failed to write device ID: {}", e))?;
-
-    println!("Device ID saved to persistent storage: {}", device_id);
-    Ok(())
-}
-
-fn load_device_id_from_store(app_handle: &tauri::AppHandle) -> Result<String, String> {
-    let file_path = get_device_id_file_path(app_handle)?;
-
-    if !file_path.exists() {
-        return Err("No stored device ID found".to_string());
-    }
-
-    let device_id =
-        fs::read_to_string(file_path).map_err(|e| format!("Failed to read device ID: {}", e))?;
-
-    println!("Device ID loaded from persistent storage: {}", device_id);
-    Ok(device_id.trim().to_string())
+    token_store(app_handle)?.clear()
 }
 
 fn get_or_create_device_id(app_handle: &tauri::AppHandle) -> String {
-    // Try to load existing device ID
-    match load_device_id_from_store(app_handle) {
-        Ok(device_id) => {
-            println!("Using existing device ID");
-            device_id
-        }
-        Err(_) => {
-            // Generate new device ID
-            let device_id = uuid::Uuid::new_v4().to_string();
-            println!("Generated new device ID: {}", device_id);
-
-            // Save for future use
-            if let Err(e) = save_device_id_to_store(app_handle, &device_id) {
-                eprintln!("Warning: Failed to save device ID: {}", e);
-            }
-
-            device_id
+    // Owner-only on disk (p2p shared base §4.1); see src/device_id.rs.
+    let stored = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to get app data directory: {}", e))
+        .and_then(|dir| ai4all_tauri::device_id::load_or_create(&dir));
+    match stored {
+        Ok(device_id) => device_id,
+        Err(e) => {
+            eprintln!("Warning: {}; using a device ID for this run only", e);
+            uuid::Uuid::new_v4().to_string()
         }
     }
+}
+
+/// Passed by a launch at login; see the autostart plugin in main().
+const AUTOSTART_ARG: &str = "--autostart";
+/// How often the battery is read.
+const POWER_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn emit_power(app_handle: &tauri::AppHandle, on_battery: Option<Option<bool>>) {
+    let state = app_handle.state::<AppState>();
+    let reading = on_battery.unwrap_or_else(power::read_on_battery);
+    let _ = app_handle.emit("power-changed", state.power.view(reading));
+}
+
+/// Pauses or resumes sharing for the battery, as power::decide says.
+async fn apply_power(app_handle: &tauri::AppHandle, on_battery: bool, entered_battery: bool) {
+    let state = app_handle.state::<AppState>();
+    let sharing = matches!(
+        *state.connection_status.lock().await,
+        status::ConnectionStatus::Connected
+            | status::ConnectionStatus::Connecting
+            | status::ConnectionStatus::Error { .. }
+    );
+    let action = power::decide(
+        state.power.plugged_in_only(),
+        on_battery,
+        entered_battery,
+        state.power.paused_for_battery(),
+        sharing,
+    );
+    match action {
+        power::Action::None => return,
+        power::Action::Pause => {
+            // Drains a pool part first, like the user's own pause.
+            let _ = drain_and_disconnect_grpc(state.clone(), app_handle.clone()).await;
+            let _ = state.power.set_paused_for_battery(true);
+            // Power first: the app reads the pause as "on battery" when the
+            // sharing change arrives.
+            emit_power(app_handle, Some(Some(on_battery)));
+            let _ = app_handle.emit("sharing-changed", false);
+        }
+        power::Action::Resume => {
+            // Not signed in yet (right after launch): kept for the next reading.
+            if connect_grpc(state.clone(), app_handle.clone())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = state.power.set_paused_for_battery(false);
+            let _ = app_handle.emit("sharing-changed", true);
+        }
+    }
+    refresh_tray(&state, app_handle).await;
+    emit_power(app_handle, Some(Some(on_battery)));
+}
+
+/// Reads the battery for as long as the app runs. Only a change from power to
+/// battery pauses (power::decide), so sharing the user resumed on battery
+/// stays on.
+async fn watch_power(app_handle: tauri::AppHandle) {
+    let mut last: Option<bool> = None;
+    let mut ticks = tokio::time::interval(POWER_POLL);
+    loop {
+        ticks.tick().await;
+        let reading = tokio::task::spawn_blocking(power::read_on_battery)
+            .await
+            .ok()
+            .flatten();
+        let Some(on_battery) = reading else { continue };
+        let entered_battery = on_battery && last == Some(false);
+        let changed = last != Some(on_battery);
+        last = Some(on_battery);
+        apply_power(&app_handle, on_battery, entered_battery).await;
+        if changed {
+            emit_power(&app_handle, Some(Some(on_battery)));
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_power_state(state: tauri::State<'_, AppState>) -> Result<PowerView, String> {
+    let reading = tokio::task::spawn_blocking(power::read_on_battery)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(state.power.view(reading))
+}
+
+#[tauri::command]
+async fn set_plugged_in_only(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    on: bool,
+) -> Result<PowerView, String> {
+    state.power.set_plugged_in_only(on)?;
+    let reading = tokio::task::spawn_blocking(power::read_on_battery)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Turning it on while on battery counts as going on battery now; turning
+    // it off resumes a pause it made.
+    if let Some(on_battery) = reading {
+        apply_power(&app_handle, on_battery, on && on_battery).await;
+    }
+    emit_power(&app_handle, Some(reading));
+    Ok(state.power.view(reading))
+}
+
+/// The app starting on battery with the setting on: it does not connect, and
+/// plugging in starts sharing (see useNodePhase's first connection).
+#[tauri::command]
+async fn hold_sharing_for_battery(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    state.power.set_paused_for_battery(true)?;
+    emit_power(&app_handle, None);
+    let _ = app_handle.emit("sharing-changed", false);
+    Ok(())
+}
+
+/// The user resumed sharing: the battery pause is theirs to end, and plugging
+/// in later has nothing to resume.
+#[tauri::command]
+async fn clear_battery_pause(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    if state.power.paused_for_battery() {
+        state.power.set_paused_for_battery(false)?;
+        emit_power(&app_handle, None);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_main_window(app_handle: tauri::AppHandle) {
+    popover::hide(&app_handle);
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn hide_tray_popover(app_handle: tauri::AppHandle) {
+    popover::hide(&app_handle);
+}
+
+#[tauri::command]
+fn quit_app(app_handle: tauri::AppHandle) {
+    // A ready update installs on the way out, as with the tray's Quit.
+    app_handle.exit(0);
 }
 
 fn main() {
@@ -1312,6 +1454,10 @@ fn main() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![AUTOSTART_ARG]),
+        ))
         .setup(|app| {
             use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -1359,23 +1505,71 @@ fn main() {
             let model_cache_dir = app_data_dir.join("models");
             println!("Model cache directory: {:?}", model_cache_dir);
 
+            // Keychain on macOS, DPAPI on Windows, an owner-only file elsewhere.
+            let device_key = match nodea_p2p::keystore::DeviceKey::load_or_create(
+                &nodea_p2p::secret::SecretStore::for_desktop(
+                    &app_data_dir,
+                    ai4all_tauri::token_store::KEYCHAIN_SERVICE,
+                    "device_key",
+                ),
+            ) {
+                Ok(key) => Some(Arc::new(key)),
+                Err(e) => {
+                    eprintln!("Device key unavailable, P2P links disabled: {}", e);
+                    None
+                }
+            };
+
+            let p2p = ai4all_tauri::p2p::P2pRuntime::new(
+                &device_id,
+                device_key.clone(),
+                ai4all_tauri::p2p::P2pOptions::default(),
+            );
+            // The pool stages direct links feed (P2P project 1).
+            let stage_sessions = Arc::new(ai4all_tauri::stage::StageSessions::new());
+            p2p.serve_stages(stage_sessions.clone());
+            // Direct requests from other devices (P2P project 2 §4.2).
+            let model_manager = model_manager::create_model_manager(model_cache_dir.clone());
+            let generations = Arc::new(ai4all_tauri::generations::Generations::new());
+            p2p.serve_inference(
+                Arc::new(nodea_node::infer::ModelGenerator {
+                    model_manager: model_manager.clone(),
+                    cache_dir: model_cache_dir.clone(),
+                }),
+                generations.clone(),
+            );
+            let local_api = Arc::new(ai4all_tauri::local_api::LocalApiService::for_desktop(
+                &app_data_dir,
+                p2p.clone(),
+            ));
+            tauri::async_runtime::spawn({
+                let local_api = local_api.clone();
+                async move { local_api.start_saved().await }
+            });
+
             // Store in app state
             app.manage(AppState {
                 access_token: Arc::new(Mutex::new(None)),
                 refresh_token: Arc::new(Mutex::new(None)),
                 device_id: Arc::new(device_id),
                 message_log: Arc::new(Mutex::new(Vec::new())),
-                model_manager: model_manager::create_model_manager(model_cache_dir.clone()),
+                model_manager,
                 connection_status: Arc::new(Mutex::new(status::ConnectionStatus::Disconnected)),
                 model_status: Arc::new(Mutex::new(status::ModelStatus::NoModel)),
                 active_connection_cancel: Arc::new(Mutex::new(None)),
-                generations: Arc::new(ai4all_tauri::generations::Generations::new()),
-                stage_sessions: Arc::new(ai4all_tauri::stage::StageSessions::new()),
+                generations,
+                stage_sessions,
                 model_cache_dir: Arc::new(model_cache_dir),
                 model_switch: Arc::new(Mutex::new(())),
                 pool_part: Arc::new(Mutex::new(None)),
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),
+                device_key,
+                p2p,
+                local_api,
+                power: Arc::new(PowerSettings::new(&app_data_dir)),
             });
+            app.manage(popover::PopoverState::default());
+            tauri::async_runtime::spawn(watch_power(app.handle().clone()));
 
             build_tray(app)?;
 
@@ -1407,7 +1601,13 @@ fn main() {
             // Keep running behind the tray on close/quit instead of exiting -
             // only the tray's own "Quit" item (see handle_menu_event) performs
             // a real app_handle.exit(0).
+            // A launch at login (Settings > Open at login) starts in the menu
+            // bar; any other launch opens the window, which starts hidden in
+            // tauri.conf.json so the login launch never flashes it.
             if let Some(window) = app.get_webview_window("main") {
+                if !std::env::args().any(|a| a == AUTOSTART_ARG) {
+                    let _ = window.show();
+                }
                 window.clone().on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
@@ -1445,6 +1645,17 @@ fn main() {
             reveal_model_cache,
             load_model_auto,
             get_all_status,
+            get_p2p_status,
+            get_local_api,
+            set_local_api_enabled,
+            regenerate_local_token,
+            get_power_state,
+            set_plugged_in_only,
+            hold_sharing_for_battery,
+            clear_battery_pause,
+            open_main_window,
+            hide_tray_popover,
+            quit_app,
             app_updater::get_update_state,
             app_updater::check_for_updates,
             app_updater::restart_to_update

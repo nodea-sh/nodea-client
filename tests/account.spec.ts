@@ -1,93 +1,96 @@
 import { test, expect, type Page } from '@playwright/test'
 
 /**
- * Settings → Account and the app's reactions to membership changes (#212,
- * #241), driven through demo mode: `?demo=true&account=<state>` pins the
- * account (see src/lib/mockApi.ts), with no backend or login.
+ * The titlebar's account menu and the app's reactions to membership changes,
+ * driven through demo mode: `?demo=true&account=<state>` pins
+ * the account (see src/lib/mockApi.ts), with no backend or login. Leaving the
+ * organization and deleting the account happen in the web console now; the
+ * Settings › Account group is covered in tests/settings.spec.ts.
  */
-async function gotoSettings(page: Page, account?: string) {
-  await page.goto(`/settings?demo=true${account ? `&account=${account}` : ''}`)
-  await expect(page.getByRole('heading', { name: 'Account' })).toBeVisible()
+
+/* Records the URLs the page asks the browser to open (openInBrowser). */
+async function captureOpenedUrls(page: Page) {
+  await page.addInitScript(() => {
+    ;(window as unknown as { __openedUrls: string[] }).__openedUrls = []
+    window.open = ((url?: string | URL) => {
+      ;(window as unknown as { __openedUrls: string[] }).__openedUrls.push(String(url))
+      return null
+    }) as typeof window.open
+  })
+  return () => page.evaluate(() => (window as unknown as { __openedUrls: string[] }).__openedUrls)
 }
 
-test.describe('Settings → Account (demo mode)', () => {
-  test('shows who is signed in, the organization and the actions', async ({ page }) => {
-    await gotoSettings(page)
+const accountButton = (page: Page) => page.getByRole('button', { name: 'Account' })
 
-    const account = page.getByRole('region', { name: 'Account' })
-    await expect(account.getByText('demo@getnodea.com')).toBeVisible()
-    await expect(account.getByText('Member of Demo Organization')).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Manage account ↗' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Leave' })).toBeEnabled()
-    await expect(page.getByRole('button', { name: 'Delete' })).toBeEnabled()
-    await expect(page.getByText('The 2 API keys you created stop working.')).toBeVisible()
+test.describe('Account menu (demo mode)', () => {
+  test('shows who is signed in and lists the web console, docs, updates and sign out', async ({ page }) => {
+    await page.goto('/status?demo=true&phase=serving')
+
+    await expect(accountButton(page)).toHaveAttribute('aria-expanded', 'false')
+    await accountButton(page).click()
+    await expect(accountButton(page)).toHaveAttribute('aria-expanded', 'true')
+
+    await expect(page.getByText('demo@getnodea.com')).toBeVisible()
+    for (const item of ['Open web console', 'Docs', 'Check for updates', 'Sign out']) {
+      await expect(page.getByRole('button', { name: item })).toBeVisible()
+    }
   })
 
-  test('the only admin cannot leave or delete, and is told why', async ({ page }) => {
-    await gotoSettings(page, 'only-admin')
+  test('closes on a click outside', async ({ page }) => {
+    await page.goto('/status?demo=true&phase=serving')
+    await accountButton(page).click()
+    await expect(page.getByRole('button', { name: 'Docs' })).toBeVisible()
 
-    await expect(page.getByRole('button', { name: 'Leave' })).toBeDisabled()
-    await expect(page.getByRole('button', { name: 'Delete' })).toBeDisabled()
-    await expect(page.getByText(/only admin/).first()).toBeVisible()
+    await page.getByRole('main').click({ position: { x: 5, y: 5 } })
+    await expect(page.getByRole('button', { name: 'Docs' })).toHaveCount(0)
   })
 
-  test('leaving needs the organization name, then lands on onboarding', async ({ page }) => {
-    await gotoSettings(page)
-    await page.getByRole('button', { name: 'Leave' }).click()
+  for (const [item, url] of [
+    ['Open web console', 'https://app.getnodea.com/console/'],
+    ['Docs', 'https://getnodea.com/docs/'],
+  ]) {
+    test(`${item} opens the browser, not the app`, async ({ page }) => {
+      const opened = await captureOpenedUrls(page)
+      await page.goto('/status?demo=true&phase=serving')
 
-    const dialog = page.getByRole('dialog')
-    const confirm = dialog.getByRole('button', { name: 'Leave organization' })
-    await expect(confirm).toBeDisabled()
-    await dialog.getByLabel(/to confirm/).fill('demo organization')
-    await confirm.click()
+      await accountButton(page).click()
+      await page.getByRole('button', { name: item }).click()
 
-    await expect(page).toHaveURL(/\/onboarding/)
-    await expect(page.getByText("You're no longer in Demo Organization")).toBeVisible()
-  })
+      await expect(page).toHaveURL(/\/status/)
+      expect(await opened()).toEqual([url])
+      await expect(page.getByRole('button', { name: item })).toHaveCount(0)
+    })
+  }
 
-  test('the last member is warned the organization goes too', async ({ page }) => {
-    await gotoSettings(page, 'last-member')
-    await page.getByRole('button', { name: 'Leave' }).click()
+  test('Sign out ends the session', async ({ page }) => {
+    await page.goto('/status?demo=true&phase=serving')
 
-    await expect(page.getByRole('dialog')).toContainText('Leave and delete Demo Organization?')
-  })
-
-  test('deleting needs the email, then signs out with a notice', async ({ page }) => {
-    await gotoSettings(page)
-    await page.getByRole('button', { name: 'Delete' }).click()
-
-    const dialog = page.getByRole('dialog')
-    await expect(dialog).toContainText('Downloaded models stay on this device.')
-    const confirm = dialog.getByRole('button', { name: 'Delete account' })
-    await expect(confirm).toBeDisabled()
-    await dialog.getByLabel(/to confirm/).fill('DEMO@getnodea.com')
-    await confirm.click()
-
-    await expect(page).toHaveURL(/\/login\?account=deleted/)
-    await expect(page.getByText('This account was deleted.')).toBeVisible()
+    await accountButton(page).click()
+    await page.getByRole('button', { name: 'Sign out' }).click()
+    await expect(page).toHaveURL(/\/login/)
   })
 })
 
 test.describe('Membership changes made elsewhere (demo mode)', () => {
   test('leaving in the web console sends the app to onboarding', async ({ page }) => {
-    await page.goto('/node?demo=true&phase=serving&account=orgless')
+    await page.goto('/status?demo=true&phase=serving&account=orgless')
 
     await expect(page).toHaveURL(/\/onboarding/)
     await expect(page.getByText("You're no longer in Demo Organization")).toBeVisible()
   })
 
   test('a deleted account is signed out with a notice', async ({ page }) => {
-    await page.goto('/node?demo=true&phase=serving&account=deleted')
+    await page.goto('/status?demo=true&phase=serving&account=deleted')
 
     await expect(page).toHaveURL(/\/login\?account=deleted/)
     await expect(page.getByText('This account was deleted.')).toBeVisible()
   })
 
-  test('joining an organization elsewhere takes onboarding back to the node page', async ({ page }) => {
+  test('joining an organization elsewhere takes onboarding back to the status page', async ({ page }) => {
     // Demo mode has an organization, which is the state the membership check
     // reaches after an invitation is accepted in the browser.
     await page.goto('/onboarding?demo=true')
 
-    await expect(page).toHaveURL(/\/node/)
+    await expect(page).toHaveURL(/\/status/)
   })
 })

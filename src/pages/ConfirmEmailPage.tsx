@@ -89,7 +89,7 @@ export function ConfirmEmailPage() {
               </p>
             </div>
             <Button
-              onClick={() => navigate(isAuthenticated ? '/node' : '/login')}
+              onClick={() => navigate(isAuthenticated ? '/status' : '/login')}
               size="lg"
               className="w-full"
             >

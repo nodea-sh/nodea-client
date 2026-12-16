@@ -1,4 +1,4 @@
-import type { OrgModel, PoolView } from './api'
+import type { OrgModel, PoolHop, PoolView } from './api'
 
 // The Models page copy for a model's pooling state (spec §16.1, §17.3), the
 // same as the web console's components/models/pooling.ts. `single`, and a
@@ -65,4 +65,43 @@ export function pooledDeviceCount(model: OrgModel): string | null {
   const whole = model.device_count - members
   const pools = `${plural(serving.length, 'pool')} (${plural(members, 'device')})`
   return whole > 0 ? `${whole} + ${pools}` : pools
+}
+
+// How this member's stage traffic travels (P2P project 1, US-069): the same
+// words as the web console's components/models/pooling.ts.
+const MEDIUM: Record<string, string> = {
+  ethernet: 'Ethernet',
+  wifi: 'Wi-Fi',
+  thunderbolt: 'Thunderbolt',
+}
+
+const REASON: Record<string, string> = {
+  direct_links_off: 'direct links are turned off',
+  unsupported: "a member's app does not support direct links",
+  not_set_up: 'setting up',
+  waiting: 'checking the link',
+  unreachable: "the devices can't reach each other",
+  pool_link_failed: 'the link failed during a request',
+  timeout: 'the link timed out',
+  os_denied: 'blocked by the operating system or firewall',
+  pin_mismatch: "a device's key didn't match",
+  not_allowed: 'the other device refused the link',
+}
+
+const rtt = (us: number) => (us < 1000 ? `${(us / 1000).toFixed(1)} ms` : `${Math.round(us / 1000)} ms`)
+
+/* "Direct link to Office PC (Ethernet, 0.3 ms)" or "Through Nodea (why)" for
+ * the hop out of `position`; null when the backend sends no hops. */
+export function poolLinkCopy(pool: PoolView, position: number): string | null {
+  const hop: PoolHop | undefined = pool.hops?.find((h) => h.from_position === position)
+  if (!hop) return null
+  if (hop.link === 'up' && pool.link_mode === 'direct') {
+    const peer = pool.members.find((m) => m.position === hop.to_position)?.name ?? 'the next device'
+    const details = [hop.medium ? (MEDIUM[hop.medium] ?? 'other network') : null, hop.rtt_us !== null ? rtt(hop.rtt_us) : null]
+      .filter((d): d is string => d !== null)
+    return `Direct link to ${peer}${details.length > 0 ? ` (${details.join(', ')})` : ''}`
+  }
+  if (pool.link_pinned) return 'Through Nodea: a direct link kept dropping, trying again in a few minutes'
+  const reason = hop.reason ? (REASON[hop.reason] ?? `link down (${hop.reason})`) : null
+  return reason ? `Through Nodea (${reason})` : 'Through Nodea'
 }

@@ -1,0 +1,68 @@
+/* The menu-bar popover drawn as a native menu (TrayPage.tsx): system font,
+ * system colours, light or dark with the system. On macOS the window adds
+ * the menu material and corners (src-tauri/src/popover.rs), so the page is
+ * transparent; elsewhere, and in demo mode, it paints the menu itself. */
+
+html.tray-vibrant, html.tray-vibrant body { background: transparent; }
+
+.tray-menu {
+  --tray-text: #1d1d1f;
+  --tray-text-2: rgba(0, 0, 0, .5);
+  --tray-sep: rgba(0, 0, 0, .1);
+  --tray-fill: rgba(0, 0, 0, .07);
+  --tray-track: rgba(0, 0, 0, .15);
+  --tray-bg: rgba(246, 246, 248, .86);
+  --tray-border: rgba(0, 0, 0, .12);
+  width: 280px;
+  padding: 5px;
+  font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color: var(--tray-text);
+  background: var(--tray-bg);
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+@media (prefers-color-scheme: dark) {
+  .tray-menu {
+    --tray-text: #f2f2f4;
+    --tray-text-2: rgba(255, 255, 255, .55);
+    --tray-sep: rgba(255, 255, 255, .12);
+    --tray-fill: rgba(255, 255, 255, .14);
+    --tray-track: rgba(255, 255, 255, .2);
+    --tray-bg: rgba(40, 40, 46, .82);
+    --tray-border: rgba(255, 255, 255, .14);
+  }
+}
+html.tray-vibrant .tray-menu { background: transparent; }
+.tray-menu.floating {
+  border-radius: 10px;
+  border: .5px solid var(--tray-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .35);
+  backdrop-filter: blur(30px) saturate(1.6);
+  -webkit-backdrop-filter: blur(30px) saturate(1.6);
+}
+
+.tray-head { display: flex; align-items: center; justify-content: space-between; padding: 5px 9px 4px; }
+.tray-title { font-weight: 700; }
+.tray-line { display: flex; align-items: center; gap: 7px; padding: 0 9px 3px; font-size: 12px; color: var(--tray-text-2); }
+.tray-line > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tray-line.quiet { padding-left: 23px; }
+.tray-block { padding-bottom: 4px; }
+.tray-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.tray-progress { position: relative; margin: 4px 9px 4px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--tray-track); }
+.tray-progress > div { height: 100%; border-radius: 2px; background: #0a84ff; transition: width .5s; }
+.tray-progress > div.indeterminate { position: absolute; width: 30%; animation: noc-slide 1.3s ease-in-out infinite; }
+.tray-retry { margin: 4px 9px 4px; padding: 2px 10px; border-radius: 6px; font-size: 12px; background: var(--tray-fill); color: inherit; }
+.tray-sep { height: 1px; margin: 4px 9px; background: var(--tray-sep); }
+
+.tray-item { display: flex; width: 100%; justify-content: space-between; padding: 3px 9px; border-radius: 5px; color: inherit; text-align: left; }
+.tray-item:hover:not(:disabled), .tray-item:focus-visible { background: #0a64d8; color: #fff; outline: none; }
+.tray-item:disabled { opacity: .45; }
+.tray-key { opacity: .5; }
+.tray-item:hover .tray-key { opacity: .8; }
+
+.tray-switch { position: relative; width: 30px; height: 18px; border-radius: 9px; flex: none; background: var(--tray-track); transition: background .2s; }
+.tray-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .3); transition: left .2s; }
+.tray-switch[aria-checked="true"] { background: #0a84ff; }
+.tray-switch[aria-checked="true"]::after { left: 14px; }
+.tray-switch:disabled { opacity: .4; }

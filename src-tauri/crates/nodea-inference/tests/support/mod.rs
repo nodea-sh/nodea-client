@@ -17,7 +17,8 @@ use nodea_inference::slice::{
     StageLink,
 };
 use nodea_inference::{
-    request, test_models, wire, GenerationOutcome, KvCacheType, LoadOptions, Model, RenderedPrompt,
+    request, test_models, wire, ContextSize, GenerationError, GenerationOutcome, KvCacheType,
+    LoadOptions, Model, RenderedPrompt,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -39,10 +40,13 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
 /// The options every fixture loads with: CPU only, and a context small enough
 /// to be quick but big enough for the tool prompts.
 pub const FIXTURE_LOAD: LoadOptions = LoadOptions {
-    n_ctx: 4096,
+    n_ctx: ContextSize::Fixed(FIXTURE_CTX),
     n_gpu_layers: 0,
     kv_cache: KvCacheType::F16,
 };
+
+/// The context FIXTURE_LOAD loads with, in tokens.
+pub const FIXTURE_CTX: u32 = 4096;
 
 fn require_models() -> bool {
     std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1")
@@ -73,10 +77,10 @@ pub fn model_path(name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+static MODELS: OnceLock<Mutex<HashMap<String, Arc<Model>>>> = OnceLock::new();
+
 /// The shared fixture for `name`, loaded once per test binary.
 pub fn model(name: &str) -> Option<Arc<Model>> {
-    static MODELS: OnceLock<Mutex<HashMap<String, Arc<Model>>>> = OnceLock::new();
-
     let path = model_path(name)?;
     let mut models = MODELS
         .get_or_init(Default::default)
@@ -89,8 +93,30 @@ pub fn model(name: &str) -> Option<Arc<Model>> {
         rt().block_on(Model::load(&path, FIXTURE_LOAD))
             .unwrap_or_else(|e| panic!("could not load test model {name}: {e}")),
     );
+    free_models_at_exit();
     models.insert(name.to_string(), loaded.clone());
     Some(loaded)
+}
+
+/// A loaded model keeps its context's GPU memory, and exiting with it still
+/// held fails llama.cpp's Metal teardown (`GGML_ASSERT([rsets->data count] ==
+/// 0)`); the app unloads first (`release_for_exit`). Statics are never
+/// dropped, so free the shared fixtures in an exit handler. Registered after
+/// the first load, so it runs before ggml's own static destructors.
+fn free_models_at_exit() {
+    extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    extern "C" fn free_models() {
+        if let Some(models) = MODELS.get() {
+            models.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    // SAFETY: registers a plain function that touches only a static.
+    REGISTERED.call_once(|| unsafe {
+        atexit(free_models);
+    });
 }
 
 /// Generations run one at a time, so CPU contention between parallel tests
@@ -111,7 +137,7 @@ pub struct Run {
     /// Every `GeneratedText` the backend would have received, in order. A
     /// failure is the terminal error message grpc_client sends.
     pub messages: Vec<GeneratedText>,
-    pub outcome: Result<GenerationOutcome, String>,
+    pub outcome: Result<GenerationOutcome, GenerationError>,
     pub elapsed: Duration,
 }
 
@@ -148,6 +174,11 @@ impl Run {
     /// The error grpc_client would have sent, if the generation failed.
     pub fn error(&self) -> Option<&str> {
         self.messages.iter().find_map(|m| m.error.as_deref())
+    }
+
+    /// The `error_code` on the terminal error message, if any.
+    pub fn error_code(&self) -> Option<&str> {
+        self.messages.iter().find_map(|m| m.error_code.as_deref())
     }
 
     pub fn usage(&self) -> nodea_inference::proto::Usage {
@@ -290,7 +321,7 @@ pub fn pooled_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> Ru
         slices,
         &turns,
         &options,
-        FIXTURE_LOAD.n_ctx,
+        FIXTURE_CTX,
         &cancel,
         |update| {
             messages.push(wire::generated_text("test", &update));
@@ -314,6 +345,8 @@ struct ChanLink {
     position: usize,
     inbox: std::sync::mpsc::Receiver<StageInput>,
     outbox: std::sync::mpsc::Sender<(usize, StageEmit)>,
+    /// The link's message limit; None keeps the trait's default.
+    max_bytes: Option<usize>,
 }
 
 impl StageLink for ChanLink {
@@ -326,6 +359,10 @@ impl StageLink for ChanLink {
             .send((self.position, out))
             .map_err(|_| "the relay is gone".to_string())
     }
+    fn max_message_bytes(&self) -> usize {
+        self.max_bytes
+            .unwrap_or(nodea_inference::slice::MAX_STAGE_MESSAGE_BYTES)
+    }
 }
 
 /// Cut `name` into stages at `bounds` and run `req` as a *distributed* pool:
@@ -336,6 +373,18 @@ impl StageLink for ChanLink {
 /// the tail's token after step k → the head for step k+1. No whole model and
 /// no shared memory between the stages.
 pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> Run {
+    relayed_run_limited(name, bounds, req, None)
+}
+
+/// `relayed_run` over links that carry at most `max_bytes` of hidden states
+/// per message, as a direct link's larger limit does (P2P project 1 §4.5).
+/// The relay panics on any message over it.
+pub fn relayed_run_limited(
+    name: &str,
+    bounds: &[u32],
+    req: &ChatCompletionRequest,
+    max_bytes: Option<usize>,
+) -> Run {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
@@ -369,6 +418,7 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
             position,
             inbox: rx,
             outbox: emit_tx.clone(),
+            max_bytes,
         });
     }
     drop(emit_tx);
@@ -392,6 +442,10 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
                         hidden,
                         ..
                     } => {
+                        if let Some(limit) = max_bytes {
+                            let bytes = hidden.data.len() * std::mem::size_of::<f32>();
+                            assert!(bytes <= limit, "a {bytes}-byte message over {limit}");
+                        }
                         let to = from + 1;
                         let at = pos[to];
                         pos[to] += hidden.n_tokens;
@@ -425,9 +479,9 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
         let (turns, options) = (turns.clone(), options.clone());
         stages.push(std::thread::spawn(move || {
             if position == 0 {
-                run_head(&slice, &turns, &options, FIXTURE_LOAD.n_ctx, &mut link)
+                run_head(&slice, &turns, &options, FIXTURE_CTX, &mut link)
             } else {
-                run_middle(&slice, FIXTURE_LOAD.n_ctx, &mut link)
+                run_middle(&slice, FIXTURE_CTX, &mut link).map_err(GenerationError::from)
             }
         }));
     }
@@ -439,7 +493,7 @@ pub fn relayed_run(name: &str, bounds: &[u32], req: &ChatCompletionRequest) -> R
         slices[n - 1].clone(),
         &turns,
         &options,
-        FIXTURE_LOAD.n_ctx,
+        FIXTURE_CTX,
         &cancel,
         tail_link,
         |update| {
@@ -761,6 +815,59 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_slice::the_relayed_pool_matches_the_whole_model",
             "contract_slice::the_relayed_pool_matches_on_a_long_prompt_with_a_middle",
             "contract_slice::the_relayed_tail_runs_the_same_sampler_chain",
+        ],
+    ),
+    // Not an engine capability: the P2P link lives in crates/nodea-p2p and
+    // its node glue in crates/nodea-node, tested there.
+    (
+        "p2p_link_v1",
+        &[
+            "crates/nodea-p2p tests (keystore, link, probe)",
+            "crates/nodea-node/tests/p2p_glue_tests.rs",
+            "crates/nodea-node/tests/p2p_runtime_tests.rs",
+        ],
+    ),
+    // Not an engine capability: B3 lives in crates/nodea-p2p (pki, grant,
+    // links) and its node glue in crates/nodea-node, tested there.
+    (
+        "p2p_cert_v1",
+        &[
+            "crates/nodea-p2p tests (pki, grant, tls, tests/b3.rs)",
+            "crates/nodea-node/tests/b3_tests.rs",
+        ],
+    ),
+    // Not an engine capability either: the engine's part is the link's
+    // message limit (contract_slice::the_head_chunks_by_its_links_message_limit);
+    // the direct transport is nodea-node's.
+    (
+        "pool_direct_v1",
+        &[
+            "contract_slice::the_head_chunks_by_its_links_message_limit",
+            "crates/nodea-node/src/direct.rs unit tests (golden against the relay)",
+            "crates/nodea-node/tests/pool_links_tests.rs",
+            "crates/nodea-node/tests/direct_stage_tests.rs",
+        ],
+    ),
+    // Not an engine capability: the provider runs the same generate_streaming
+    // as a dispatched request (covered by contract_chat); infer/1, leases and
+    // receipts are nodea-node's and nodea-p2p's.
+    (
+        "infer_direct_v1",
+        &[
+            "contract_chat::plain_chat_streams_and_stops",
+            "crates/nodea-p2p/src/receipt.rs unit tests (golden against the backend)",
+            "crates/nodea-node/src/leases.rs unit tests",
+            "crates/nodea-node/tests/infer_tests.rs",
+        ],
+    ),
+    // Not an engine capability: the link's socket (STUN, punches, the blind
+    // relay) is nodea-p2p's, the messages nodea-node's.
+    (
+        "p2p_traversal_v1",
+        &[
+            "crates/nodea-p2p/tests/traversal.rs",
+            "crates/nodea-node/tests/p2p_runtime_tests.rs (reflector, punch, relay)",
+            "crates/nodea-node/tests/infer_tests.rs (BLIND_RELAY receipt)",
         ],
     ),
 ];

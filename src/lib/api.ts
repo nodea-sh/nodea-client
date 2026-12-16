@@ -57,6 +57,24 @@ interface PoolView {
   status: string
   tokens_per_second: number | null
   members: PoolMemberView[]
+  /** Direct links between members (P2P project 1, US-069); absent from a
+   * backend without them. */
+  link_mode?: 'direct' | 'relay'
+  link_pinned?: boolean
+  hops?: PoolHop[]
+}
+
+// One hop of stage traffic, member `from_position` to `to_position`.
+interface PoolHop {
+  from_position: number
+  to_position: number
+  /** up | down | unknown | none (the pool uses no direct links) */
+  link: string
+  /** ethernet | wifi | thunderbolt | other, when up */
+  medium: string | null
+  rtt_us: number | null
+  /** Why it is not direct, when it is not */
+  reason: string | null
 }
 
 // A model the organization can add (GET /v1/model-catalog).
@@ -124,7 +142,7 @@ interface TokenStatsResponse {
 }
 
 // Window of a token time series: 1h in 2-minute buckets, 1d hourly, 1w in
-// 6-hour buckets (backend/repositories/events.py TOKENS_TS_RANGES).
+// 6-hour buckets (the backend's TOKENS_TS_RANGES).
 type TokenStatsRange = '1h' | '1d' | '1w'
 
 interface CompletionRequest {
@@ -480,8 +498,10 @@ class ApiClient {
     return this.fetch<TokenStatsResponse[]>(`/v1/token-stats?range=${range}`)
   }
 
-  async getGeneratedTokens(range: TokenStatsRange = '1h'): Promise<TokenStatsResponse[]> {
-    return this.fetch<TokenStatsResponse[]>(`/v1/generated-tokens-ts?range=${range}`)
+  /** Tokens the user's devices served; `deviceId` narrows it to one of them. */
+  async getGeneratedTokens(range: TokenStatsRange = '1h', deviceId?: string): Promise<TokenStatsResponse[]> {
+    const device = deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : ''
+    return this.fetch<TokenStatsResponse[]>(`/v1/generated-tokens-ts?range=${range}${device}`)
   }
 
   // Completions
@@ -699,6 +719,7 @@ export type {
   ApiKeyResponse,
   OrgModel,
   PoolView,
+  PoolHop,
   PoolMemberView,
   FleetPool,
   CatalogModel,

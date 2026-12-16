@@ -13,7 +13,10 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, LoadShard, PoolPlacement, PoolRole, StageForward, StreamEventsResponse,
+    stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, LocalChatEvent,
+    OrgPolicy, P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole,
+    ProbeRequest, PunchRequest, RelaySession, RouteLease, StageForward, StageTransport,
+    StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -40,6 +43,9 @@ pub enum ServerAction {
         placement: PoolPlacement,
         turns: Vec<ChatTurn>,
         options: Box<GenerationOptions>,
+        /// `stage_transport = DIRECT` (P2P project 1 §4.3): stage traffic goes
+        /// member to member on `pool_stage/1`, not through the backend.
+        direct: bool,
     },
     /// Download (or cut locally) and load a layer range of a model.
     LoadShard(Box<LoadShard>),
@@ -51,6 +57,8 @@ pub enum ServerAction {
     Cancel { request_id: String },
     /// Free the loaded model and stay connected, unassigned.
     Unload,
+    /// A message for the P2P shared base (base §9), for `p2p::P2pRuntime`.
+    P2p(P2pMessage),
     /// A message with no `msg` set. Logged, never fatal: a node that dropped
     /// its connection over an unrecognised message would be trivially
     /// bricked by a backend deploy.
@@ -69,6 +77,7 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
                 request_id,
                 turns: chat_turns(&chat_request),
                 options: Box::new(generation_options(&chat_request)),
+                direct: chat_request.stage_transport == Some(StageTransport::Direct as i32),
                 placement: chat_request.placement.unwrap(),
             }
         }
@@ -104,8 +113,76 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
                 end_stage.request_id
             },
         },
+        Some(stream_events_response::Msg::DiscoveryKey(key)) => {
+            ServerAction::P2p(P2pMessage::DiscoveryKey(key))
+        }
+        Some(stream_events_response::Msg::PeerCandidates(candidates)) => {
+            ServerAction::P2p(P2pMessage::PeerCandidates(candidates))
+        }
+        Some(stream_events_response::Msg::ProbeRequest(probe)) => {
+            ServerAction::P2p(P2pMessage::ProbeRequest(probe))
+        }
+        Some(stream_events_response::Msg::PoolLinks(links)) => {
+            ServerAction::P2p(P2pMessage::PoolLinks(links))
+        }
+        Some(stream_events_response::Msg::DeviceCert(cert)) => {
+            ServerAction::P2p(P2pMessage::DeviceCert(cert))
+        }
+        Some(stream_events_response::Msg::PeerRevocations(revocations)) => {
+            ServerAction::P2p(P2pMessage::PeerRevocations(revocations))
+        }
+        Some(stream_events_response::Msg::RouteLease(lease)) => {
+            ServerAction::P2p(P2pMessage::RouteLease(lease))
+        }
+        Some(stream_events_response::Msg::LeaseWithdraw(withdraw)) => {
+            ServerAction::P2p(P2pMessage::LeaseWithdraw(withdraw))
+        }
+        Some(stream_events_response::Msg::LocalChatEvent(event)) => {
+            ServerAction::P2p(P2pMessage::LocalChatEvent(event))
+        }
+        Some(stream_events_response::Msg::OrgPolicy(policy)) => {
+            ServerAction::P2p(P2pMessage::OrgPolicy(policy))
+        }
+        Some(stream_events_response::Msg::PunchRequest(punch)) => {
+            ServerAction::P2p(P2pMessage::PunchRequest(punch))
+        }
+        Some(stream_events_response::Msg::RelaySession(relay)) => {
+            ServerAction::P2p(P2pMessage::RelaySession(relay))
+        }
+        Some(stream_events_response::Msg::P2pTestCommand(command)) => {
+            ServerAction::P2p(P2pMessage::TestCommand(command))
+        }
         None => ServerAction::Malformed { request_id },
     }
+}
+
+/// The backend's P2P messages (base §9), plus the test-only command
+/// (Revision 3.1), which a node ignores unless started with `--p2p-test`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum P2pMessage {
+    DiscoveryKey(DiscoveryKey),
+    PeerCandidates(PeerCandidates),
+    ProbeRequest(ProbeRequest),
+    /// P2P project 1: this member's hops in a pool (its spec §4.2).
+    PoolLinks(PoolLinks),
+    /// Base B3 (appendix A): this device's certificate and the trust to
+    /// verify peers with, and the org's revoked serials.
+    DeviceCert(DeviceCert),
+    PeerRevocations(PeerRevocations),
+    /// P2P project 2 (its spec §4.1): where to send requests for a model,
+    /// and the end of such a lease.
+    RouteLease(RouteLease),
+    LeaseWithdraw(LeaseWithdraw),
+    /// P2P project 2 §4.5: nodea's answer to a local endpoint request it
+    /// serves.
+    LocalChatEvent(LocalChatEvent),
+    /// P2P project 2 §5.2: the org's private-mode policy.
+    OrgPolicy(OrgPolicy),
+    /// P2P project 2 §7 (P2.7): dial a peer beyond the LAN, or reach it
+    /// through the blind relay.
+    PunchRequest(PunchRequest),
+    RelaySession(RelaySession),
+    TestCommand(P2pTestCommand),
 }
 
 /// The pool role a placement gives this node; None for a whole-model request
