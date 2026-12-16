@@ -91,7 +91,7 @@ export function poolInfo(placement: PoolPlacement | null | undefined, models: Or
  * their own phases: `offline` (can't reach the coordinator; retries on its
  * own) and `refused` (the server refused this account - deleted or
  * deactivated). Mapping every connection Error to `stalled` is how a leave in
- * the web console read as "The download stopped" (#241). */
+ * the web console read as "The download stopped". */
 export type NodePhase =
   | 'connecting'
   | 'downloading'

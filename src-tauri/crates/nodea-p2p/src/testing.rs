@@ -254,7 +254,7 @@ enum To {
 /// A session's registered addresses, by transport and address.
 type Registered = Vec<(String, To)>;
 
-/// A blind relay with the backend's frames (services/traversal.py); its
+/// A blind relay with the backend's frames; its
 /// "token" is the session id, and it records every payload it forwards.
 #[derive(Clone)]
 pub struct TestRelay {

@@ -96,7 +96,7 @@ test.describe('Status phases (demo mode)', () => {
     await expect(hop(page, 'This')).toContainText('Model failed')
   })
 
-  test('offline: a connection error is not a download problem (#241)', async ({ page }) => {
+  test('offline: a connection error is not a download problem', async ({ page }) => {
     // The model is ready; only the coordinator is out of reach.
     await gotoStatus(page, 'phase=offline')
 
@@ -132,7 +132,7 @@ test.describe('Status phases (demo mode)', () => {
   })
 })
 
-test.describe('Status vitals come from the node (demo mode, #317)', () => {
+test.describe('Status vitals come from the node (demo mode)', () => {
   for (const pct of [0, 50, 100]) {
     test(`serving: Nodea's own GPU usage (${pct}%)`, async ({ page }) => {
       await gotoStatus(page, `phase=serving&usage=${pct}`)

@@ -1,4 +1,4 @@
-//! How much of this device's GPU the Nodea process itself is using (#317).
+//! How much of this device's GPU the Nodea process itself is using.
 //!
 //! Other apps do not count: a video playing next to an idle node must not make
 //! the node look busy. Each platform exposes per-process GPU figures in its own

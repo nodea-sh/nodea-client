@@ -30,7 +30,7 @@ export function NodeStatusWidget({ node }: { node: NodeState }) {
     offline: { icon: <WarningCircle size={14} color="var(--n-text-2)" />, title: 'Offline', value: '—', valueColor: 'var(--n-text-3)' },
     refused: { icon: <WarningCircle size={14} color="var(--n-text-2)" />, title: 'Not sharing', value: '—', valueColor: 'var(--n-text-3)' },
     // No value while ready: "Sharing" already says it is on, and a number here
-    // used to be a hardcoded 100% (#317). The Node page shows real usage.
+    // used to be a hardcoded 100%. The Node page shows real usage.
     serving: { icon: <Dot on />, title: 'Sharing', value: null, valueColor: 'var(--n-accent-300)' },
     paused: { icon: <Dot />, title: 'Paused', value: null, valueColor: 'var(--n-text-3)' },
     'pool-waiting': { icon: <CircleNotch size={14} color="var(--n-accent-400)" className="n-spin" />, title: 'Waiting for the pool', value: null, valueColor: 'var(--n-text-3)' },

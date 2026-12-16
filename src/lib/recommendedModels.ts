@@ -6,8 +6,8 @@ import type { CatalogModel } from './api'
  * prices a model's memory when it is first added - so the size is estimated
  * from the parameter count in the repo name ("Llama-3.2-3B-Instruct" -> 3B),
  * at the ~4.85 bits per weight of the Q4 quantisations the catalog prefers,
- * plus the same 20% + 512 MB headroom the backend adds
- * (services/models_catalog.py). A name without a parameter count is never
+ * plus the same 20% + 512 MB headroom the backend adds.
+ * A name without a parameter count is never
  * recommended, only listed. */
 
 const GB_PER_BILLION_PARAMS_Q4 = 0.61

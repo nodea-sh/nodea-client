@@ -4,7 +4,7 @@
 //! `cargo test -p nodea-p2p --release --test throughput -- --ignored --nocapture --test-threads 1`.
 //!
 //! The relay tests use the in-process `TestRelay` unless `P2P_BENCH_RELAY_UDP`
-//! and `P2P_BENCH_RELAY_TCP` name a real one (`backend/relay_server.py`), with
+//! and `P2P_BENCH_RELAY_TCP` name a real one (the backend's relay server), with
 //! `P2P_BENCH_SESSION` (hex) and `P2P_BENCH_TOKEN_A`, `P2P_BENCH_TOKEN_B` (hex,
 //! for devices `dev-a` and `dev-b`).
 
@@ -150,8 +150,8 @@ async fn through_relay(tcp_only: bool) {
     let what = match (&relay, tcp_only) {
         (Some(_), false) => "TestRelay over UDP",
         (Some(_), true) => "TestRelay over TCP",
-        (None, false) => "relay_server.py over UDP",
-        (None, true) => "relay_server.py over TCP",
+        (None, false) => "the relay server over UDP",
+        (None, true) => "the relay server over TCP",
     };
     assert_eq!(measure(what, &a, RELAY_FRAMES).await, Medium::Relay);
 }

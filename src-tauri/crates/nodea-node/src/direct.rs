@@ -62,7 +62,7 @@ pub fn parse_stream_context(context: &[u8]) -> Option<(String, String)> {
     Some((pool_id.to_string(), request_id.to_string()))
 }
 
-/// What `pool_relay.py` computes for a member's outputs, computed by the
+/// What the backend's pool relay computes for a member's outputs, computed by the
 /// sender instead (§4.4): hidden states go to the next member at the rows it
 /// already has; the tail's token after step k is the head's step k+1, at the
 /// rows the tail has received (every stage passes the same rows).
@@ -538,8 +538,8 @@ mod tests {
         }
     }
 
-    /// Golden test against the relay (§9): the sequence nodea's
-    /// `backend/tests/integration/test_pool_relay.py` asserts for a two-member
+    /// Golden test against the relay (§9): the sequence the backend's
+    /// relay tests assert for a two-member
     /// pool, prompt of 5 rows in chunks of 2: to the tail (step, chunk, pos)
     /// = (1,0,0), (1,1,2), (1,2,4), then (k, 0, rows + k - 2); to the head
     /// (step, pos, token) = (k + 1, rows + k - 1, token) after the tail's step k.
