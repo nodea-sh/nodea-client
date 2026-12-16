@@ -67,18 +67,19 @@ fn performance_cores() -> Option<usize> {
     None
 }
 
-/// Threads for one-token decode steps and for prompt batches. Decode is
-/// memory-bound, so SMT siblings only add contention; prompt batches are
-/// compute-bound and use every core. With every layer on the GPU the CPU only
-/// feeds it, and two threads leave the machine to whoever is using it.
+/// Threads for one-token decode steps and for prompt batches: one per
+/// physical performance core. Every step waits for its slowest thread, so an
+/// SMT sibling or an efficiency core slows the whole step down, for decode
+/// and prompts alike. With every layer on the GPU the CPU only feeds it, and
+/// two decode threads leave the machine to whoever is using it.
 fn thread_counts(all_on_gpu: bool, physical: usize, logical: usize) -> (i32, i32) {
-    let physical = physical.clamp(1, logical.max(1));
-    let (decode, batch) = if all_on_gpu {
-        (physical.min(2), physical)
+    let physical = physical.clamp(1, logical.max(1)) as i32;
+    let decode = if all_on_gpu {
+        physical.min(2)
     } else {
-        (physical, logical.max(1))
+        physical
     };
-    (decode as i32, batch as i32)
+    (decode, physical)
 }
 
 #[cfg(test)]
@@ -94,8 +95,8 @@ mod tests {
     }
 
     #[test]
-    fn cpu_decode_uses_physical_cores_and_batches_use_all() {
-        assert_eq!(thread_counts(false, 8, 16), (8, 16));
+    fn cpu_decode_and_batches_use_physical_cores() {
+        assert_eq!(thread_counts(false, 8, 16), (8, 8));
     }
 
     #[test]
