@@ -22,9 +22,8 @@ env:
 jobs:
   # Which parts of the tree a pull request touches, so the jobs it cannot
   # affect are skipped (a skipped job counts as passed). It runs on pull
-  # requests only: on pushes to main and manual runs it is skipped and every
-  # job runs. The gated jobs use !cancelled() so they still run when this job
-  # was skipped.
+  # requests only: on pushes to main it is skipped and every job runs. The
+  # gated jobs use !cancelled() so they still run when this job was skipped.
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
