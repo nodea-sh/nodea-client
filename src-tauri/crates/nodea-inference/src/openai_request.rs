@@ -1,6 +1,5 @@
 //! An OpenAI chat completions body checked and turned into the node request,
-//! exactly as the public API does it (nodea `backend/openai_api.py`:
-//! `validate_body`, `parse_node_request`; P2P project 2, D3). The node's local
+//! exactly as the public API does it (P2P project 2, D3). The node's local
 //! endpoint uses it before sending a request to a provider, so a request nodea
 //! would refuse is refused the same way, with the same message.
 //!

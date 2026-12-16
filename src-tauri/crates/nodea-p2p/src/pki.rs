@@ -1,4 +1,4 @@
-//! Base B3 (nodea docs/p2p-shared-base.md appendix A, revision 3.2): what a
+//! Base B3 (appendix A, revision 3.2): what a
 //! device needs to verify its peers without the backend.
 //!
 //! - **Trust:** the CA roots (two during a rotation), the grant keys by `kid`,
@@ -518,7 +518,7 @@ mod tests {
         );
     }
 
-    /// The backend's own output (nodea backend/tests/fixtures/make_b3_golden.py):
+    /// The backend's own output:
     /// what the CA and the grant signer emit, verified here.
     mod golden {
         use super::*;

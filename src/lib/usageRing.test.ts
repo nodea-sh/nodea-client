@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { usageRing } from './usageRing'
 
-describe('usageRing (#317)', () => {
+describe('usageRing', () => {
   it.each([0, 50, 100])('shows the reading from the node, %i%%', (percent) => {
     expect(usageRing({ source: 'gpu', percent })).toEqual({
       ringPct: percent,

@@ -142,7 +142,7 @@ interface TokenStatsResponse {
 }
 
 // Window of a token time series: 1h in 2-minute buckets, 1d hourly, 1w in
-// 6-hour buckets (backend/repositories/events.py TOKENS_TS_RANGES).
+// 6-hour buckets (the backend's TOKENS_TS_RANGES).
 type TokenStatsRange = '1h' | '1d' | '1w'
 
 interface CompletionRequest {

@@ -24,7 +24,7 @@ function node(phase: NodePhase, overrides: Partial<NodeState> = {}): NodeState {
   }
 }
 
-describe('NodeStatusWidget (#317)', () => {
+describe('NodeStatusWidget', () => {
   afterEach(cleanup)
 
   it('says "Sharing" with no percentage when sharing is on, even with the node idle', () => {

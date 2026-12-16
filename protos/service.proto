@@ -227,15 +227,15 @@ message StreamEventsRequest {
     // 6, not 3: 3 and 4 are the top-level user_id/device_id below.
     ModelLoadStatus model_load_status = 6;
     StageResult stage_result = 7;
-    // P2P shared base (docs/p2p-shared-base.md §9). Field numbers across the
+    // P2P shared base (§9). Field numbers across the
     // base and its projects are allocated in that section's table.
     DeviceKey device_key = 8;
     PeerAdvert peer_advert = 9;
     PeerLinkReport peer_link_report = 10;
-    // P2P project 1 (docs/p2p-project-1-pool-links.md §6).
+    // P2P project 1 (§6).
     PoolLinkStatus pool_link_status = 11;
     StageLinkStats stage_link_stats = 12;
-    // P2P project 2 (docs/p2p-project-2-private-data-plane.md §9).
+    // P2P project 2 (§9).
     LeaseInterest lease_interest = 13;
     LeaseRequest lease_request = 14;
     UsageReceipts usage_receipts = 15;
@@ -268,11 +268,11 @@ message StreamEventsResponse {
     LoadShard load_shard = 6;
     StageForward stage_forward = 7;
     EndStage end_stage = 8;
-    // P2P shared base (docs/p2p-shared-base.md §9).
+    // P2P shared base (§9).
     DiscoveryKey discovery_key = 9;
     PeerCandidates peer_candidates = 10;
     ProbeRequest probe_request = 12;
-    // P2P project 1 (docs/p2p-project-1-pool-links.md §6).
+    // P2P project 1 (§6).
     PoolLinks pool_links = 13;
     // Base B3 (appendix A, revision 3.2).
     PeerRevocations peer_revocations = 11;
@@ -444,7 +444,7 @@ message LoadModel {
 
 
 // ---------------------------------------------------------------------------
-// P2P shared base (docs/p2p-shared-base.md). Sent only by nodes with the
+// P2P shared base. Sent only by nodes with the
 // `p2p_link_v1` capability; the backend sends nothing P2P to a node without
 // it, to an organization without `p2p_links_enabled`, or with the platform
 // switch P2P_LINKS_ENABLED off.
@@ -531,7 +531,7 @@ message PeerLink {
 }
 
 // ---------------------------------------------------------------------------
-// P2P project 1: direct links for model pools (docs/p2p-project-1-pool-links.md).
+// P2P project 1: direct links for model pools.
 // Sent only to and by members with `pool_direct_v1`.
 // ---------------------------------------------------------------------------
 
@@ -599,7 +599,7 @@ message StreamAccept {
 }
 
 // ---------------------------------------------------------------------------
-// Base B3 (docs/p2p-shared-base.md appendix A, revision 3.2): device CA
+// Base B3 (appendix A, revision 3.2): device CA
 // certificates for the same device key, signed grants, revocation lists and
 // the clock offset. Sent only to sessions with p2p_cert_v1 in P2P-active orgs.
 // ---------------------------------------------------------------------------
@@ -649,7 +649,7 @@ message SeenCertificate {
 }
 
 // ---------------------------------------------------------------------------
-// P2P project 2 (docs/p2p-project-2-private-data-plane.md §4, §8, §9): route
+// P2P project 2 (§4, §8, §9): route
 // leases, the infer/1 purpose and usage receipts. Sent only to sessions with
 // infer_direct_v1 while PRIVATE_DATA_PLANE_ENABLED is on.
 // ---------------------------------------------------------------------------
