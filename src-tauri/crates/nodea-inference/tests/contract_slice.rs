@@ -250,14 +250,15 @@ fn the_relayed_pool_matches_the_whole_model() {
 /// §4.5: 3.5 MB on the relay, 16 MB direct). Over a link that carries only a
 /// few rows per message, every message fits and the pool stays token-exact.
 ///
-/// The limit is 4 rows of the widest model here (gemma3, 1152 f32 values a
-/// row), so every model sends its prompt in several chunks. Below 4 rows a
-/// chunk, gemma3 on arm64 CPUs drifts from the whole model's greedy reply
-/// (4 and more match); no real link's limit comes near that, since chunks
-/// stay at 256 rows on 3.5 MB.
+/// The limit is 8 rows of the widest model here (gemma3, 1152 f32 values a
+/// row), so every model sends its prompt in several chunks. Tiny chunks drift
+/// from the whole model's greedy reply: below 4 rows a chunk gemma3 does on
+/// arm64 CPUs, and at 4 rows lfm2 does with ggml's x86 AVX2 kernels ("Paris."
+/// for "Paris"). No real link's limit comes near that, since chunks stay at
+/// 256 rows on 3.5 MB.
 #[test]
 fn the_head_chunks_by_its_links_message_limit() {
-    const FEW_ROWS_BYTES: usize = 4 * 1152 * 4;
+    const FEW_ROWS_BYTES: usize = 8 * 1152 * 4;
     fn few_rows(
         name: &str,
         bounds: &[u32],

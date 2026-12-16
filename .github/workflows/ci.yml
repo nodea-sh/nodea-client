@@ -417,8 +417,9 @@ jobs:
         run: cargo run -p nodea-inference --features vulkan --bin fetch-test-models -- --only smoke
 
       # Starts, finds no Vulkan GPU on the runner, and generates on the CPU.
-      # max_tokens is set because an unset one runs until the context is
-      # full: ~4000 tokens, 25 minutes on this runner.
+      # max_tokens is set because the sampling is random and the smoke model
+      # sometimes never stops: with no cap it then fills the 4096-token
+      # context, which took 25 minutes on this runner.
       - name: One generation from the Vulkan build
         working-directory: src-tauri
         shell: pwsh
