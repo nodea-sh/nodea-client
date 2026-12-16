@@ -17,7 +17,7 @@ use llama_cpp_4::model::{AddBos, LlamaModel, Special};
 use llama_cpp_4::sampling::LlamaSampler;
 use llama_cpp_4::token::LlamaToken;
 use std::collections::HashSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
@@ -301,6 +301,7 @@ pub(super) fn run_with_source(
     let mut diverged = false;
     let mut last_logprob: Option<String> = None;
     let mut generated = 0usize;
+    let mut last_parse: Option<Instant> = None;
     let mut finish = "length";
 
     let emit = |text: String, logprob: &Option<String>| -> Result<(), Hangup> {
@@ -375,20 +376,24 @@ pub(super) fn run_with_source(
         }
 
         // Without the parser the new text is simply what this token added.
-        // The parser re-reads the whole reply, so it runs every
-        // `PARSE_EVERY` tokens unless a stop string or logprobs need each
-        // token's text as it comes; the final parse below catches up.
+        // The parser re-reads the whole reply, so on a fast machine it runs
+        // at most once per `PARSE_INTERVAL`, unless a stop string or logprobs
+        // need each token's text as it comes; the final parse below catches
+        // up. A slow machine parses every token, so text never waits for
+        // more than one token or `PARSE_INTERVAL`.
         let new = if !plan.parse {
             Some(raw[before..].to_string()).filter(|new| !new.is_empty())
-        } else if generated.is_multiple_of(PARSE_EVERY)
+        } else if last_parse.is_none_or(|at| at.elapsed() >= PARSE_INTERVAL)
             || !plan.stops.is_empty()
             || plan.logprobs.is_some()
         {
-            extension(
+            let new = extension(
                 &fed,
                 visible_content(plan, &raw, true).as_deref(),
                 &mut diverged,
-            )
+            );
+            last_parse = Some(Instant::now());
+            new
         } else {
             None
         };
@@ -470,9 +475,10 @@ pub(super) fn run_with_source(
     Ok(Some(()))
 }
 
-/// How often, in tokens, the decode loop re-parses the reply when nothing
-/// needs each token's text at once.
-const PARSE_EVERY: usize = 8;
+/// The longest the decode loop waits between parses of the reply when
+/// nothing needs each token's text at once: short enough that streamed text
+/// looks immediate, long enough to skip most parses on a fast GPU.
+const PARSE_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What the client may see of `raw` so far: the raw text itself, or the
 /// `content` llama.cpp's parser extracts from it (no tool-call syntax, no
