@@ -30,6 +30,9 @@ quinn = { version = "0.11", default-features = false }
 # The local endpoint (P2P project 2 §4.4): already in the tree through
 # tonic, at the same version and features.
 axum = { version = "0.6", default-features = false, features = ["tokio", "http1"] }
+# Unattended Supabase sign-in (src/supabase_auth.rs); already in the tree
+# through nodea-inference, with its default TLS.
+reqwest = { version = "0.11", features = ["json"] }
 
 # llama.cpp on Apple's GPU, as in the app.
 [target.'cfg(target_os = "macos")'.dependencies]

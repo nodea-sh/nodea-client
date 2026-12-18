@@ -155,3 +155,78 @@ async fn a_node_with_the_local_endpoint_answers_on_loopback() {
     let error: serde_json::Value = with_token.json().await.unwrap();
     assert_eq!(error["error"]["code"], "no_route");
 }
+
+// The unattended password sign-in (NODEA_EMAIL and friends).
+
+fn run_with_env(env: &[(&str, &str)]) -> (bool, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nodea-node"));
+    cmd.args(["--backend", "http://127.0.0.1:9", "--device-id", "dev-x"])
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("--cache-dir")
+        .arg(dir.path().join("cache"))
+        .env_remove("NODEA_ACCESS_TOKEN");
+    for var in [
+        "NODEA_EMAIL",
+        "NODEA_PASSWORD",
+        "NODEA_SUPABASE_URL",
+        "NODEA_SUPABASE_ANON_KEY",
+    ] {
+        cmd.env_remove(var);
+    }
+    let out = cmd.envs(env.iter().copied()).output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn without_a_token_or_a_password_it_says_what_is_needed() {
+    let (ok, stderr) = run_with_env(&[]);
+    assert!(!ok);
+    assert!(stderr.contains("NODEA_EMAIL/NODEA_PASSWORD"), "{stderr}");
+}
+
+#[test]
+fn a_partial_password_sign_in_names_what_is_missing() {
+    let (ok, stderr) = run_with_env(&[
+        ("NODEA_EMAIL", "demo+maya@getnodea.com"),
+        ("NODEA_PASSWORD", "x"),
+    ]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("NODEA_SUPABASE_URL, NODEA_SUPABASE_ANON_KEY"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_refused_password_sign_in_exits_instead_of_retrying() {
+    // A token endpoint that refuses every grant.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = r#"{"error":"invalid_grant"}"#;
+            let _ = write!(
+                s,
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let (ok, stderr) = run_with_env(&[
+        ("NODEA_EMAIL", "demo+maya@getnodea.com"),
+        ("NODEA_PASSWORD", "wrong"),
+        ("NODEA_SUPABASE_URL", &url),
+        ("NODEA_SUPABASE_ANON_KEY", "anon"),
+    ]);
+    assert!(!ok);
+    assert!(stderr.contains("sign-in refused"), "{stderr}");
+}
