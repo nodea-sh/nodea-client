@@ -4,6 +4,7 @@
 //!   cargo run -p nodea-node -- \
 //!     --backend http://localhost:50051 --cache-dir /tmp/node-a [--data-dir /tmp/node-a-data] \
 //!     [--device-id node-a] [--token <jwt> | NODEA_ACCESS_TOKEN=<jwt>] [--memory-mb N] \
+//!     (or NODEA_EMAIL, NODEA_PASSWORD, NODEA_SUPABASE_URL, NODEA_SUPABASE_ANON_KEY) \
 //!     [--quic-port N] [--mdns on|off] [--local-endpoint-port N]
 //!     [--p2p-test [--p2p-test-announce-fake-key]
 //!      [--p2p-test-announce-as <device-id>] [--p2p-test-no-clock-offset]]
@@ -16,8 +17,10 @@
 //! in its cache dir, and reconnects with the app's backoff when the stream
 //! ends (a backend restart), keeping the loaded model warm; it exits only when
 //! retrying cannot help, such as refused credentials.
+//! With NODEA_EMAIL and NODEA_PASSWORD it signs in to Supabase itself and
+//! refreshes the token before each connection, so it runs unattended.
 //! The connection loop is this file's own; the app's, in grpc_client.rs, is
-//! fuller (token refresh, connection status, the user pausing).
+//! fuller (connection status, the user pausing).
 
 use futures::stream::{self, StreamExt};
 use nodea_node::catalogue;
@@ -29,6 +32,7 @@ use nodea_node::proto::ai4_all_service_client::Ai4AllServiceClient;
 use nodea_node::proto::{stream_events_request, DeviceIdentity, Heartbeat, StreamEventsRequest};
 use nodea_node::reconnect;
 use nodea_node::status::ModelStatus;
+use nodea_node::supabase_auth::{AuthError, PasswordLogin, SupabaseSession};
 use nodea_p2p::keystore::DeviceKey;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -47,7 +51,11 @@ const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [-
   --cache-dir  where models and parts are downloaded or cut to (and found again)
   --data-dir   where the device id and device key are kept (default ~/.nodea)
   --device-id  this node's device id; defaults to the one in --data-dir
-  --token      the access token; defaults to $NODEA_ACCESS_TOKEN
+  --token      the access token; defaults to $NODEA_ACCESS_TOKEN. Instead,
+               sign in unattended with $NODEA_EMAIL, $NODEA_PASSWORD,
+               $NODEA_SUPABASE_URL and $NODEA_SUPABASE_ANON_KEY: the token is
+               refreshed as needed and the session kept in
+               <data-dir>/supabase_session, readable by its owner only
   --memory-mb  total memory to report instead of the probed amount
   --quic-port  UDP port for P2P links (default: chosen by the OS)
   --mdns       announce and browse over mDNS when P2P is active (default on)
@@ -79,10 +87,64 @@ struct Args {
     device_id: String,
     cache_dir: PathBuf,
     data_dir: PathBuf,
-    token: String,
+    credentials: Credentials,
     memory_mb: Option<u32>,
     p2p: nodea_node::p2p::P2pOptions,
     local_endpoint_port: Option<u16>,
+}
+
+/// Where the access token comes from.
+enum Credentials {
+    /// --token or NODEA_ACCESS_TOKEN: used as given, never refreshed.
+    Token(String),
+    /// NODEA_EMAIL and friends: signed in and refreshed as needed.
+    Supabase(Box<SupabaseSession>),
+}
+
+impl Credentials {
+    async fn access_token(&self) -> Result<String, AuthError> {
+        match self {
+            Credentials::Token(t) => Ok(t.clone()),
+            Credentials::Supabase(s) => s.access_token().await,
+        }
+    }
+}
+
+/// The password sign-in, when all four variables are set; an error when only
+/// some are, so a typo is not mistaken for "no sign-in configured".
+fn password_login() -> Result<Option<PasswordLogin>, String> {
+    const VARS: [&str; 4] = [
+        "NODEA_EMAIL",
+        "NODEA_PASSWORD",
+        "NODEA_SUPABASE_URL",
+        "NODEA_SUPABASE_ANON_KEY",
+    ];
+    let values: Vec<Option<String>> = VARS
+        .iter()
+        .map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
+        .collect();
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let missing: Vec<&str> = VARS
+        .iter()
+        .zip(&values)
+        .filter(|(_, v)| v.is_none())
+        .map(|(n, _)| *n)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "password sign-in also needs {}",
+            missing.join(", ")
+        ));
+    }
+    let mut it = values.into_iter().map(Option::unwrap);
+    Ok(Some(PasswordLogin {
+        email: it.next().unwrap(),
+        password: it.next().unwrap(),
+        supabase_url: it.next().unwrap(),
+        anon_key: it.next().unwrap(),
+    }))
 }
 
 enum Mode {
@@ -178,6 +240,21 @@ fn parse_args() -> Result<Mode, String> {
     if p2p.no_clock_offset && !p2p.test_mode {
         return Err("--p2p-test-no-clock-offset needs --p2p-test".into());
     }
+    // An explicit token wins over the password sign-in.
+    let credentials = match (token, password_login()?) {
+        (Some(t), _) => Credentials::Token(t),
+        (None, Some(login)) => Credentials::Supabase(Box::new(SupabaseSession::new(
+            login,
+            nodea_p2p::secret::SecretStore::File(
+                data_dir.join(nodea_node::supabase_auth::SESSION_FILE),
+            ),
+        ))),
+        (None, None) => {
+            return Err(
+                "--token, NODEA_ACCESS_TOKEN or NODEA_EMAIL/NODEA_PASSWORD is required".into(),
+            )
+        }
+    };
     if fake_key || announce_as.is_some() {
         let fake = nodea_p2p::keystore::DeviceKey::ephemeral().spki_sha256();
         p2p.announce_as = Some((announce_as.unwrap_or_else(|| device_id.clone()), fake));
@@ -187,7 +264,7 @@ fn parse_args() -> Result<Mode, String> {
         device_id,
         cache_dir: cache_dir.ok_or("--cache-dir is required")?,
         data_dir,
-        token: token.ok_or("--token or NODEA_ACCESS_TOKEN is required")?,
+        credentials,
         memory_mb,
         p2p,
         local_endpoint_port,
@@ -324,13 +401,30 @@ async fn main() {
         std::process::exit(1);
     }
     let mut attempt = 0;
+    // One fresh sign-in per refusal: a refused token after it means the
+    // account itself is refused (removed from the org, deactivated).
+    let mut signed_in_again = false;
     loop {
         match run(&args, &core, &device_key).await {
             Ended::Fatal(error) => {
                 eprintln!("nodea-node: {error}");
                 std::process::exit(1);
             }
+            Ended::Refused(error) => match &args.credentials {
+                Credentials::Supabase(session) if !signed_in_again => {
+                    eprintln!("nodea-node: {error}; signing in again");
+                    session.invalidate().await;
+                    signed_in_again = true;
+                }
+                _ => {
+                    eprintln!("nodea-node: {error}");
+                    std::process::exit(1);
+                }
+            },
             Ended::Retry { error, established } => {
+                if established {
+                    signed_in_again = false;
+                }
                 attempt = reconnect::attempt_after_failure(attempt + 1, established);
                 let delay = reconnect::retry_delay_secs(attempt);
                 eprintln!("nodea-node: {error}; reconnecting in {delay}s");
@@ -345,6 +439,9 @@ enum Ended {
     /// Worth another attempt. `established`: the stream had been up, so the
     /// backend was reachable moments ago and the backoff starts again.
     Retry { error: String, established: bool },
+    /// The backend refused the token. Fatal for a given token; with the
+    /// password sign-in, worth one new sign-in.
+    Refused(String),
     /// Retrying cannot help: refused credentials, an invalid token.
     Fatal(String),
 }
@@ -353,7 +450,7 @@ impl Ended {
     fn from_status(context: &str, status: tonic::Status, established: bool) -> Self {
         let error = format!("{context}: {status}");
         if reconnect::is_auth_error(&status) {
-            Ended::Fatal(error)
+            Ended::Refused(error)
         } else {
             Ended::Retry { error, established }
         }
@@ -425,6 +522,16 @@ async fn connect(backend: &str) -> Result<Channel, String> {
 }
 
 async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
+    let token = match args.credentials.access_token().await {
+        Ok(token) => token,
+        Err(AuthError::Refused(e)) => return Ended::Fatal(format!("sign-in refused: {e}")),
+        Err(AuthError::Unavailable(error)) => {
+            return Ended::Retry {
+                error,
+                established: false,
+            }
+        }
+    };
     let mut client = match connect(&args.backend).await {
         Ok(channel) => Ai4AllServiceClient::new(channel),
         Err(error) => {
@@ -448,7 +555,7 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
         .chain(tokio_stream::wrappers::ReceiverStream::new(rx).map(move |m| p2p.sanitize(m)));
     let mut request = Request::new(outbound);
     let metadata = request.metadata_mut();
-    match MetadataValue::try_from(format!("Bearer {}", args.token)) {
+    match MetadataValue::try_from(format!("Bearer {token}")) {
         Ok(value) => metadata.insert("authorization", value),
         Err(e) => return Ended::Fatal(format!("invalid token: {e}")),
     };
