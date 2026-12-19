@@ -10,6 +10,8 @@ publish = false
 default = []
 # llama.cpp's Vulkan backend: NVIDIA, AMD and Intel GPUs on Windows and Linux.
 vulkan = ["nodea-inference/vulkan"]
+# llama.cpp's CUDA backend: NVIDIA GPUs on Linux (see nodea-inference).
+cuda = ["nodea-inference/cuda"]
 
 [dependencies]
 nodea-proto = { path = "../nodea-proto" }
