@@ -11,11 +11,11 @@
 //!   figure that needs a per-platform probe:
 //!   - macOS: Metal `recommendedMaxWorkingSetSize` - the GPU's share of
 //!     unified memory on Apple Silicon, or the dGPU's VRAM on Intel + AMD.
-//!   - Linux and Windows with the `vulkan` feature (the release builds): the
-//!     total memory of the largest GPU ggml found, from llama.cpp's own device
-//!     list - a discrete GPU if there is one, else an integrated one. `None`
-//!     when there is no usable Vulkan device, because llama.cpp then runs on
-//!     the CPU.
+//!   - Linux and Windows with the `vulkan` feature (the release builds), or
+//!     Linux with the `cuda` feature: the total memory of the largest GPU ggml
+//!     found, from llama.cpp's own device list - a discrete GPU if there is
+//!     one, else an integrated one. `None` when there is no usable device,
+//!     because llama.cpp then runs on the CPU.
 //!   - CPU-only builds (dev, CI): `None`. Inference runs on the CPU and system
 //!     RAM binds; reporting VRAM there would size the node for memory it
 //!     cannot use.
@@ -69,7 +69,7 @@ fn accelerator_memory_bytes() -> Option<u64> {
         .filter(|bytes| *bytes > 0)
 }
 
-#[cfg(all(not(target_os = "macos"), feature = "vulkan"))]
+#[cfg(all(not(target_os = "macos"), any(feature = "vulkan", feature = "cuda")))]
 fn accelerator_memory_bytes() -> Option<u64> {
     use llama_cpp_sys_4::{
         ggml_backend_dev_count, ggml_backend_dev_get, ggml_backend_dev_memory,
@@ -105,7 +105,10 @@ fn accelerator_memory_bytes() -> Option<u64> {
     [discrete, integrated].into_iter().find(|bytes| *bytes > 0)
 }
 
-#[cfg(all(not(target_os = "macos"), not(feature = "vulkan")))]
+#[cfg(all(
+    not(target_os = "macos"),
+    not(any(feature = "vulkan", feature = "cuda"))
+))]
 fn accelerator_memory_bytes() -> Option<u64> {
     None
 }
@@ -197,7 +200,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "linux", not(feature = "vulkan")))]
+    #[cfg(all(target_os = "linux", not(any(feature = "vulkan", feature = "cuda"))))]
     #[test]
     fn linux_cpu_build_reports_no_accelerator() {
         assert_eq!(probe().accelerator_memory_mb, None);
