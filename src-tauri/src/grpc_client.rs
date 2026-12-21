@@ -779,6 +779,26 @@ async fn device_identity(state: &AppState, device_id: &str) -> DeviceIdentity {
     }
 }
 
+/// After a load from the app itself (not the backend): update the Status
+/// page's model list and, while connected, tell the backend what is resident.
+pub(crate) async fn residents_changed_locally(state: &AppState, app_handle: &tauri::AppHandle) {
+    let loaded = status::loaded_models(&*state.model_manager.lock().await);
+    set_loaded_models(state, app_handle, loaded).await;
+    let Some(tx) = state.p2p.outbox() else {
+        return;
+    };
+    let message = StreamEventsRequest {
+        msg: Some(stream_events_request::Msg::DeviceIdentity(
+            device_identity(state, &state.device_id).await,
+        )),
+        user_id: String::new(),
+        device_id: state.device_id.to_string(),
+    };
+    if let Err(e) = tx.send(message).await {
+        eprintln!("Could not send the DeviceIdentity again: {}", e);
+    }
+}
+
 /// What a node does with each message lives in `node.rs`, shared with the
 /// headless `nodea-node`; the app shows it on the Node page, tray and log.
 async fn handle_server_message(

@@ -245,10 +245,11 @@ pub async fn handle_message<E: NodeEvents>(
             model_name,
             model_ref,
             model_key,
+            keep_others,
         } => {
             let content = format!(
-                "LoadModel: {} (ref: {}, key: {})",
-                model_name, model_ref, model_key
+                "LoadModel: {} (ref: {}, key: {}, keep_others: {})",
+                model_name, model_ref, model_key, keep_others
             );
             events.log("LoadModel", &content).await;
 
@@ -266,6 +267,7 @@ pub async fn handle_message<E: NodeEvents>(
                     &model_name,
                     &model_ref,
                     &model_key,
+                    keep_others,
                 )
                 .await
                 {
@@ -665,11 +667,12 @@ async fn handle_load_model<E: NodeEvents>(
     model_name: &str,
     model_ref: &str,
     model_key: &str,
+    keep_others: bool,
 ) -> Result<(), String> {
     let _switch = core.model_switch.lock().await;
-    // A whole model loads next to the residents, never next to a pool part
-    // (R2.1): clear a part view only when no part is resident.
-    if core.model_manager.lock().await.loaded_part().is_none() {
+    // Replacing unloads any pool part; adding never loads next to one
+    // (R2.1), so the part view goes only when no part will be resident.
+    if !keep_others || core.model_manager.lock().await.loaded_part().is_none() {
         events.pool_part(None).await;
     }
 
@@ -721,6 +724,30 @@ async fn handle_load_model<E: NodeEvents>(
         .filter(|r| r.path().file_name() == Some(std::ffi::OsStr::new(model_name)));
     if let Some(warm) = warm {
         println!("Model {} already loaded - skipping reload", model_name);
+        // Replacing with a model already resident leaves only that one.
+        if !keep_others {
+            let others: Vec<String> = core
+                .model_manager
+                .lock()
+                .await
+                .residents()
+                .iter()
+                .map(|r| r.key().to_string())
+                .filter(|k| k != resident_key)
+                .collect();
+            for key in &others {
+                reload::unload(
+                    &*core.model_manager,
+                    &core.generations,
+                    Some(key),
+                    ReloadTimeouts::default().drain,
+                )
+                .await;
+            }
+            if !others.is_empty() {
+                residents_changed(core, events, &reporter.tx, &reporter.device_id).await;
+            }
+        }
         events
             .model_status(status::ModelStatus::Ready {
                 model_name: model_name.to_string(),
@@ -838,9 +865,14 @@ async fn handle_load_model<E: NodeEvents>(
         &*core.model_manager,
         &core.generations,
         resident_key,
-        // A LoadModel adds the model next to the residents (R1.2); a pool
-        // part always replaces everything.
-        reload::Others::Keep,
+        // keep_others adds the model next to the residents (R1.2); without
+        // it the node replaces what it holds, as a one-model node did, and
+        // restores it if the load fails.
+        if keep_others {
+            reload::Others::Keep
+        } else {
+            reload::Others::Replace
+        },
         download,
         ReloadTimeouts::default(),
         move |event| {
@@ -1028,9 +1060,8 @@ async fn handle_load_shard<E: NodeEvents>(
         &*core.model_manager,
         &core.generations,
         resident_key,
-        // A LoadModel adds the model next to the residents (R1.2); a pool
-        // part always replaces everything.
-        reload::Others::Keep,
+        // A pool part always replaces everything (R2.1).
+        reload::Others::Replace,
         download,
         ReloadTimeouts::default(),
         move |event| {

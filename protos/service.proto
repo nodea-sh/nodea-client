@@ -448,9 +448,11 @@ message ChatMessage {
   optional string tool_call_id = 5;
 }
 
-// Backend -> node: load a whole model. An old node replaces whatever it holds.
-// A multi_model_v1 node adds it next to the models already resident; to swap,
-// the backend sends an UnloadModel{model_key} first, then the LoadModel.
+// Backend -> node: load a whole model. Without keep_others the node replaces
+// whatever it holds, which is what every node did before multi_model_v1 and
+// what an old backend still expects. With keep_others (sent only to
+// multi_model_v1 nodes) the node adds it next to the models already resident;
+// to swap, the backend sends an UnloadModel{model_key} first, then the LoadModel.
 message LoadModel {
   // The GGUF file to download, and the Hugging Face repo to download it from.
   string model_name = 1;
@@ -468,6 +470,9 @@ message LoadModel {
   // the node silently unroutable, so the backend states it rather than
   // letting each node guess.
   string model_key = 3;
+  // Add next to the resident models instead of replacing them (R1.2). Unset:
+  // replace, as before. The backend sets it only for multi_model_v1 nodes.
+  optional bool keep_others = 4;
 }
 
 

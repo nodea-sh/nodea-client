@@ -278,6 +278,7 @@ async fn load_model_unload_and_cancel_are_recognised_over_the_wire() {
                 model_name: "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf".to_string(),
                 model_ref: "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF".to_string(),
                 model_key: "qwen-2.5-coder-7b".to_string(),
+                keep_others: None,
             })),
         },
         StreamEventsResponse {
@@ -323,6 +324,7 @@ async fn load_model_unload_and_cancel_are_recognised_over_the_wire() {
                 model_name: "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf".to_string(),
                 model_ref: "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF".to_string(),
                 model_key: "qwen-2.5-coder-7b".to_string(),
+                keep_others: false,
             },
             ServerAction::Cancel {
                 request_id: "req-3".to_string()

@@ -55,13 +55,29 @@ impl NodeEvents for Recorder {
     }
 }
 
+/// A LoadModel as an old backend sends it: no keep_others, so it replaces.
 fn load_model(model_name: &str, model_ref: &str, model_key: &str) -> StreamEventsResponse {
+    load_model_with(model_name, model_ref, model_key, None)
+}
+
+/// A LoadModel that adds the model next to the residents.
+fn add_model(model_name: &str, model_ref: &str, model_key: &str) -> StreamEventsResponse {
+    load_model_with(model_name, model_ref, model_key, Some(true))
+}
+
+fn load_model_with(
+    model_name: &str,
+    model_ref: &str,
+    model_key: &str,
+    keep_others: Option<bool>,
+) -> StreamEventsResponse {
     StreamEventsResponse {
         request_id: String::new(),
         msg: Some(stream_events_response::Msg::LoadModel(LoadModel {
             model_name: model_name.to_string(),
             model_ref: model_ref.to_string(),
             model_key: model_key.to_string(),
+            keep_others,
         })),
     }
 }
@@ -458,7 +474,7 @@ async fn outcome(rx: &mut mpsc::Receiver<StreamEventsRequest>) -> Result<String,
     }
 }
 
-/// R1.2-R1.5, R2.7: LoadModel adds a model next to the resident one; a
+/// R1.2-R1.5, R2.7: LoadModel{keep_others} adds a model next to the resident one; a
 /// request goes to the model its key names, and with no key or an unknown
 /// one is refused with model_not_loaded while several are resident;
 /// UnloadModel{model_key} drops only that model, after which a request with
@@ -493,7 +509,7 @@ async fn multi_model_requests_and_unloads_are_routed_by_model_key() {
             vec!["smoke", "tools"],
         ),
     ] {
-        node::handle_message(&core, &events, &tx, DEVICE, load_model(file, repo, key)).await;
+        node::handle_message(&core, &events, &tx, DEVICE, add_model(file, repo, key)).await;
         let statuses = load_statuses(&mut rx).await;
         let ready = statuses.last().unwrap();
         assert_eq!(
@@ -556,4 +572,66 @@ async fn multi_model_requests_and_unloads_are_routed_by_model_key() {
     assert!(keys.is_empty());
     assert_eq!(identity.loaded_model_ref, None);
     assert!(!core.model_manager.lock().await.is_loaded());
+}
+
+/// Without keep_others (an old backend) LoadModel replaces what the node
+/// holds, so unkeyed chat goes to the new model; with keep_others it adds;
+/// and re-sending a resident model without keep_others leaves only it.
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_model_load_model_replaces_unless_keep_others_is_set() {
+    let Some((cache, smoke, tools)) =
+        smoke_and_tools_in_cache("multi_model_load_model_replaces_unless_keep_others_is_set")
+    else {
+        return;
+    };
+    let core = NodeCore::new(cache.path().to_path_buf());
+    let events = Recorder {
+        identity: true,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel(256);
+    const SMOKE_REPO: &str = "bartowski/SmolLM2-135M-Instruct-GGUF";
+    const TOOLS_REPO: &str = "unsloth/Qwen3-0.6B-GGUF";
+
+    let steps = [
+        (load_model(&smoke, SMOKE_REPO, "smoke"), vec!["smoke"]),
+        // Replace: smoke goes, tools takes its place.
+        (load_model(&tools, TOOLS_REPO, "tools"), vec!["tools"]),
+        // Add: smoke joins tools.
+        (
+            add_model(&smoke, SMOKE_REPO, "smoke"),
+            vec!["tools", "smoke"],
+        ),
+    ];
+    for (message, resident) in steps {
+        node::handle_message(&core, &events, &tx, DEVICE, message).await;
+        let statuses = load_statuses(&mut rx).await;
+        assert_eq!(statuses.last().unwrap().status, "ready", "{statuses:?}");
+        let (keys, _) = identity_keys(&mut rx).await;
+        assert_eq!(keys, resident);
+        if resident.len() == 1 {
+            // The one chat model left serves a request that names none.
+            node::handle_message(&core, &events, &tx, DEVICE, chat_with("unkeyed", None)).await;
+            assert!(outcome(&mut rx).await.is_ok(), "{resident:?}");
+            let served_by = core.model_manager.lock().await.resident(None).unwrap();
+            assert_eq!(served_by.key(), resident[0]);
+        }
+    }
+
+    // tools is resident already: replacing with it only drops smoke.
+    node::handle_message(
+        &core,
+        &events,
+        &tx,
+        DEVICE,
+        load_model(&tools, TOOLS_REPO, "tools"),
+    )
+    .await;
+    let (keys, _) = identity_keys(&mut rx).await;
+    assert_eq!(keys, ["tools"]);
+    let statuses = load_statuses(&mut rx).await;
+    assert_eq!(statuses.len(), 1, "no reload: {statuses:?}");
+    assert_eq!(statuses[0].status, "ready");
+
+    core.model_manager.lock().await.unload_all();
 }

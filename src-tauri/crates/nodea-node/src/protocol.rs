@@ -38,6 +38,9 @@ pub enum ServerAction {
         /// The registry key to report back. Sent by the backend because it
         /// cannot be derived from the filename; see LoadModel in the proto.
         model_key: String,
+        /// Add the model next to the residents. False (or unset, from an old
+        /// backend): replace everything the node holds.
+        keep_others: bool,
     },
     /// Run this node's stage of a pooled request (spec §8.4): the same
     /// request a whole-model node gets, plus where this node sits in the pool.
@@ -97,6 +100,7 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
             model_name: load_model.model_name,
             model_ref: load_model.model_ref,
             model_key: load_model.model_key,
+            keep_others: load_model.keep_others.unwrap_or(false),
         },
         Some(stream_events_response::Msg::CancelGeneration(_)) => {
             ServerAction::Cancel { request_id }

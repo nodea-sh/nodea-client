@@ -816,6 +816,8 @@ async fn load_model(
     let started = std::time::Instant::now();
     let result = model_mgr.load_model(model_path).await;
     let load_ms = Some(started.elapsed().as_millis() as u32);
+    drop(model_mgr);
+    grpc_client::residents_changed_locally(&state, &app_handle).await;
 
     match result {
         Ok(_) => {
@@ -1074,6 +1076,8 @@ async fn load_model_auto(
     let started = std::time::Instant::now();
     let result = model_mgr.load_model(model_path).await;
     let load_ms = Some(started.elapsed().as_millis() as u32);
+    drop(model_mgr);
+    grpc_client::residents_changed_locally(&state, &app_handle).await;
 
     match result {
         Ok(_) => {
