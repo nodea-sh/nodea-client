@@ -415,6 +415,7 @@ pub async fn connect_and_stream_with_server(
         cached_model_refs,
         holdings,
         loaded_model_n_ctx,
+        loaded_models: Vec::new(),
     };
 
     // DeviceIdentity, then DeviceKey (p2p shared base §4.2).

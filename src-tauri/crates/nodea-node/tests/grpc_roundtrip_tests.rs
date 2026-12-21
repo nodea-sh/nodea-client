@@ -147,6 +147,7 @@ fn fully_populated_request() -> ChatCompletionRequest {
             n_layer: 16,
         }),
         stage_transport: Some(nodea_node::proto::StageTransport::Direct as i32),
+        model_key: Some("owner/whole-GGUF:Q4_K_M".to_string()),
     }
 }
 
@@ -287,7 +288,9 @@ async fn load_model_unload_and_cancel_are_recognised_over_the_wire() {
         },
         StreamEventsResponse {
             request_id: String::new(),
-            msg: Some(stream_events_response::Msg::UnloadModel(UnloadModel {})),
+            msg: Some(stream_events_response::Msg::UnloadModel(UnloadModel {
+                model_key: None,
+            })),
         },
         // A message with no `msg` at all: a node that dropped its connection
         // over this would be trivially bricked by a backend deploy.
@@ -585,6 +588,7 @@ async fn the_device_identity_handshake_carries_capabilities_version_and_memory()
                     size_bytes: 500,
                 },
             ],
+            loaded_models: Vec::new(),
         })),
         user_id: String::new(),
         device_id: "device-1".to_string(),

@@ -499,6 +499,7 @@ async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
         cached_model_refs: catalogue::cached_model_refs(&args.cache_dir),
         holdings: catalogue::scan_holdings(&args.cache_dir),
         loaded_model_n_ctx,
+        loaded_models: Vec::new(),
     }
 }
 
