@@ -27,6 +27,9 @@ pub enum ServerAction {
         request_id: String,
         turns: Vec<ChatTurn>,
         options: Box<GenerationOptions>,
+        /// The resident model to serve it with (R1.4); None from a backend
+        /// that names none: the node's only chat model.
+        model_key: Option<String>,
     },
     /// Load (or confirm already loaded) a model.
     LoadModel {
@@ -55,8 +58,9 @@ pub enum ServerAction {
     EndStage { request_id: String },
     /// Stop generating for this request; its client went away.
     Cancel { request_id: String },
-    /// Free the loaded model and stay connected, unassigned.
-    Unload,
+    /// Free the model under `model_key`, or with None every model, and stay
+    /// connected (R1.3).
+    Unload { model_key: Option<String> },
     /// A message for the P2P shared base (base §9), for `p2p::P2pRuntime`.
     P2p(P2pMessage),
     /// A message with no `msg` set. Logged, never fatal: a node that dropped
@@ -86,6 +90,7 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
                 request_id,
                 turns: chat_turns(&chat_request),
                 options: Box::new(generation_options(&chat_request)),
+                model_key: chat_request.model_key,
             }
         }
         Some(stream_events_response::Msg::LoadModel(load_model)) => ServerAction::LoadModel {
@@ -96,7 +101,9 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::CancelGeneration(_)) => {
             ServerAction::Cancel { request_id }
         }
-        Some(stream_events_response::Msg::UnloadModel(_)) => ServerAction::Unload,
+        Some(stream_events_response::Msg::UnloadModel(unload)) => ServerAction::Unload {
+            model_key: unload.model_key,
+        },
         Some(stream_events_response::Msg::LoadShard(load_shard)) => {
             ServerAction::LoadShard(Box::new(load_shard))
         }

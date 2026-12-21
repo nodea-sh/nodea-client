@@ -10,6 +10,7 @@ import { thisDeviceNoun } from '@/lib/platform'
 import { downloadSummary, joinNames } from '@/lib/utils'
 import { WEB_CONSOLE_URL, openInBrowser } from '@/lib/webConsole'
 import { Button, Card, Kicker, MiniBars, PathStrip, Sparkline, StatusPill, Toggle } from '@/components/node/parts'
+import { LoadedModels } from '@/components/node/LoadedModels'
 
 const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
 
@@ -55,6 +56,12 @@ export function StatusPage() {
           </div>
         )}
       </Card>
+
+      {node.loadedModels.length > 0 && (
+        <Section title={node.loadedModels.length === 1 ? 'Model' : 'Models'}>
+          <LoadedModels models={node.loadedModels} />
+        </Section>
+      )}
 
       <Section title="Connection">
         <PathStrip hops={hops} onHop={(h) => h.key === 'api' && navigate('/settings#local-api')} />

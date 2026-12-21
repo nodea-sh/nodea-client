@@ -327,7 +327,7 @@ async fn load_model_unload_and_cancel_are_recognised_over_the_wire() {
             ServerAction::Cancel {
                 request_id: "req-3".to_string()
             },
-            ServerAction::Unload,
+            ServerAction::Unload { model_key: None },
             ServerAction::Malformed {
                 request_id: "req-4".to_string()
             },

@@ -28,6 +28,7 @@ mod tests {
                 connection,
                 model,
                 pool_placement: None,
+                loaded_models: Vec::new(),
             }
         }
 

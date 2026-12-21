@@ -6,7 +6,10 @@ use crate::reconnect::{
     retry_delay_secs, ConnectError, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS,
 };
 use crate::status;
-use crate::{set_connection_status, set_model_status, set_pool_part, AppState, MessageLogEntry};
+use crate::{
+    set_connection_status, set_loaded_models, set_model_status, set_pool_part, AppState,
+    MessageLogEntry,
+};
 use ai4all_tauri::catalogue;
 use ai4all_tauri::node::{self, NodeCore, NodeEvents, PoolPart};
 use futures::stream::{self, StreamExt};
@@ -367,56 +370,7 @@ pub async fn connect_and_stream_with_server(
     // Get bidirectional stream
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(100);
 
-    // Prepare device identity message
-    let hostname = hostname::get()
-        .ok()
-        .and_then(|h| h.into_string().ok())
-        .unwrap_or_else(|| "Unknown".to_string());
-
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-
-    let memory = ai4all_tauri::memory::probe();
-    println!("Reporting memory: {:?}", memory);
-
-    // What is already resident and on disk, as registry keys, so the backend
-    // adopts a warm node instead of reloading it.
-    let manager = state.model_manager.lock().await;
-    let loaded_model_n_ctx = manager.loaded_n_ctx();
-    let loaded_model_ref = manager
-        .loaded_model_path()
-        .and_then(|path| path.file_name())
-        .and_then(|name| name.to_str())
-        .and_then(|name| catalogue::registry_key(&state.model_cache_dir, name));
-    drop(manager);
-    let cached_model_refs = catalogue::cached_model_refs(&state.model_cache_dir);
-    let holdings = catalogue::scan_holdings(&state.model_cache_dir);
-    println!(
-        "Reporting loaded model {:?}, cached {:?}, {} holdings",
-        loaded_model_ref,
-        cached_model_refs,
-        holdings.len()
-    );
-
-    let device_identity = DeviceIdentity {
-        device_id: device_id.clone(),
-        device_type: format!("{}-{}", os, arch),
-        device_name: hostname.clone(),
-        device_model: format!("{} Desktop", os),
-        // Deprecated field, still read by backends that predate
-        // total_memory_mb. Total RAM is what macOS always sent here.
-        free_memory_mb: memory.total_memory_mb,
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: ai4all_tauri::node_capabilities(),
-        total_memory_mb: memory.total_memory_mb,
-        available_memory_mb: memory.available_memory_mb,
-        accelerator_memory_mb: memory.accelerator_memory_mb,
-        loaded_model_ref,
-        cached_model_refs,
-        holdings,
-        loaded_model_n_ctx,
-        loaded_models: Vec::new(),
-    };
+    let device_identity = device_identity(&state, &device_id).await;
 
     // DeviceIdentity, then DeviceKey (p2p shared base §4.2).
     let hello = ai4all_tauri::p2p::hello(&device_id, device_identity, state.device_key.as_deref());
@@ -774,6 +728,57 @@ async fn send_heartbeat(
     Ok(())
 }
 
+/// This device as the backend sees it: sent first on every stream, and again
+/// whenever the resident models change (R2.7).
+async fn device_identity(state: &AppState, device_id: &str) -> DeviceIdentity {
+    let hostname = hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+
+    let memory = ai4all_tauri::memory::probe();
+    println!("Reporting memory: {:?}", memory);
+
+    // What is already resident and on disk, as registry keys, so the backend
+    // adopts a warm node instead of reloading it.
+    let resident = catalogue::resident(&*state.model_manager.lock().await, &state.model_cache_dir);
+    let cached_model_refs = catalogue::cached_model_refs(&state.model_cache_dir);
+    let holdings = catalogue::scan_holdings(&state.model_cache_dir);
+    println!(
+        "Reporting loaded models {:?}, cached {:?}, {} holdings",
+        resident
+            .models
+            .iter()
+            .map(|m| m.model_key.as_str())
+            .collect::<Vec<_>>(),
+        cached_model_refs,
+        holdings.len()
+    );
+
+    DeviceIdentity {
+        device_id: device_id.to_string(),
+        device_type: format!("{}-{}", os, arch),
+        device_name: hostname,
+        device_model: format!("{} Desktop", os),
+        // Deprecated field, still read by backends that predate
+        // total_memory_mb. Total RAM is what macOS always sent here.
+        free_memory_mb: memory.total_memory_mb,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        capabilities: ai4all_tauri::node_capabilities(),
+        total_memory_mb: memory.total_memory_mb,
+        available_memory_mb: memory.available_memory_mb,
+        accelerator_memory_mb: memory.accelerator_memory_mb,
+        loaded_model_ref: resident.model_ref,
+        cached_model_refs,
+        holdings,
+        loaded_model_n_ctx: resident.n_ctx,
+        loaded_models: resident.models,
+    }
+}
+
 /// What a node does with each message lives in `node.rs`, shared with the
 /// headless `nodea-node`; the app shows it on the Node page, tray and log.
 async fn handle_server_message(
@@ -794,6 +799,7 @@ async fn handle_server_message(
     let events = AppEvents {
         state: state.clone(),
         app_handle: app_handle.clone(),
+        device_id: device_id.to_string(),
     };
     node::handle_message(&core, &events, tx, device_id, message).await;
 }
@@ -802,6 +808,7 @@ async fn handle_server_message(
 struct AppEvents {
     state: AppState,
     app_handle: tauri::AppHandle,
+    device_id: String,
 }
 
 impl NodeEvents for AppEvents {
@@ -828,6 +835,12 @@ impl NodeEvents for AppEvents {
         self.app_handle
             .emit("model-download-progress", progress.clone())
             .ok();
+    }
+
+    async fn residents_changed(&self, core: &NodeCore) -> Option<DeviceIdentity> {
+        let loaded = status::loaded_models(&*core.model_manager.lock().await);
+        set_loaded_models(&self.state, &self.app_handle, loaded).await;
+        Some(device_identity(&self.state, &self.device_id).await)
     }
 }
 async fn log_message(

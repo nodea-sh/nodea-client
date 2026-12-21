@@ -35,6 +35,7 @@ use nodea_node::status::ModelStatus;
 use nodea_node::supabase_auth::{AuthError, PasswordLogin, SupabaseSession};
 use nodea_p2p::keystore::DeviceKey;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig};
@@ -318,8 +319,12 @@ fn start_local_endpoint(args: &Args, p2p: &nodea_node::p2p::P2pRuntime) -> Resul
 }
 
 /// The headless node shows what it does on stdout.
+/// Prints what the node does, and builds its DeviceIdentity again when the
+/// resident set changes.
 #[derive(Clone)]
-struct Console;
+struct Console {
+    identity: Arc<IdentityArgs>,
+}
 
 impl NodeEvents for Console {
     async fn model_status(&self, status: ModelStatus) {
@@ -341,6 +346,29 @@ impl NodeEvents for Console {
     }
 
     fn download_progress(&self, _progress: &DownloadProgress) {}
+
+    async fn residents_changed(&self, core: &NodeCore) -> Option<DeviceIdentity> {
+        Some(identity(&self.identity, core).await)
+    }
+}
+
+/// What a DeviceIdentity needs from the command line.
+struct IdentityArgs {
+    device_id: String,
+    cache_dir: PathBuf,
+    memory_mb: Option<u32>,
+    traversal: bool,
+}
+
+impl IdentityArgs {
+    fn from(args: &Args) -> Self {
+        Self {
+            device_id: args.device_id.clone(),
+            cache_dir: args.cache_dir.clone(),
+            memory_mb: args.memory_mb,
+            traversal: args.p2p.traversal,
+        }
+    }
 }
 
 #[tokio::main]
@@ -465,22 +493,15 @@ fn envelope(device_id: &str, msg: stream_events_request::Msg) -> StreamEventsReq
     }
 }
 
-async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
+async fn identity(args: &IdentityArgs, core: &NodeCore) -> DeviceIdentity {
     let memory = nodea_node::memory::probe();
     let (total, accelerator) = match args.memory_mb {
         Some(mb) => (mb, None),
         None => (memory.total_memory_mb, memory.accelerator_memory_mb),
     };
-    // What is already resident, as a registry key, so the backend adopts a
+    // What is already resident, as registry keys, so the backend adopts a
     // warm node after a reconnect instead of reloading it.
-    let manager = core.model_manager.lock().await;
-    let loaded_model_n_ctx = manager.loaded_n_ctx();
-    let loaded_model_ref = manager
-        .loaded_model_path()
-        .and_then(|path| path.file_name())
-        .and_then(|name| name.to_str())
-        .and_then(|name| catalogue::registry_key(&args.cache_dir, name));
-    drop(manager);
+    let resident = catalogue::resident(&*core.model_manager.lock().await, &args.cache_dir);
     DeviceIdentity {
         device_id: args.device_id.clone(),
         device_type: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
@@ -490,16 +511,16 @@ async fn identity(args: &Args, core: &NodeCore) -> DeviceIdentity {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         capabilities: nodea_node::node_capabilities()
             .into_iter()
-            .filter(|c| args.p2p.traversal || c != "p2p_traversal_v1")
+            .filter(|c| args.traversal || c != "p2p_traversal_v1")
             .collect(),
         total_memory_mb: total,
         available_memory_mb: memory.available_memory_mb.min(total),
         accelerator_memory_mb: accelerator,
-        loaded_model_ref,
+        loaded_model_ref: resident.model_ref,
         cached_model_refs: catalogue::cached_model_refs(&args.cache_dir),
         holdings: catalogue::scan_holdings(&args.cache_dir),
-        loaded_model_n_ctx,
-        loaded_models: Vec::new(),
+        loaded_model_n_ctx: resident.n_ctx,
+        loaded_models: resident.models,
     }
 }
 
@@ -544,10 +565,13 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
     };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(100);
+    let console = Console {
+        identity: Arc::new(IdentityArgs::from(args)),
+    };
     // DeviceIdentity, then DeviceKey (p2p shared base §4.2).
     let hello = nodea_node::p2p::hello(
         &args.device_id,
-        identity(args, core).await,
+        identity(&console.identity, core).await,
         Some(device_key),
     );
     // Everything after the hello passes the telemetry sanitizer (§5.3).
@@ -591,7 +615,7 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
     let ended = loop {
         match inbound.message().await {
             Ok(Some(message)) => {
-                node::handle_message(core, &Console, &tx, &args.device_id, message).await
+                node::handle_message(core, &console, &tx, &args.device_id, message).await
             }
             Ok(None) => {
                 break Ended::Retry {

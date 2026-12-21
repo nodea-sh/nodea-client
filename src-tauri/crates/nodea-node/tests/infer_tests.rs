@@ -28,22 +28,29 @@ const LEASE: &str = "lease-1";
 struct FakeGen {
     busy: AtomicBool,
     loaded: Mutex<Option<String>>,
+    /// More resident models, next to `loaded`.
+    also_loaded: Vec<&'static str>,
     tokens: Vec<&'static str>,
     delay: Duration,
     saw_cancel: AtomicBool,
 }
 
 impl Generator for FakeGen {
-    fn busy(&self) -> bool {
+    fn busy(&self, _model_ref: &str) -> bool {
         self.busy.load(Ordering::SeqCst)
     }
 
-    fn loaded_model_ref(&self) -> Option<String> {
-        self.loaded.lock().unwrap().clone()
+    fn loaded_model_refs(&self) -> Vec<String> {
+        let loaded = self.loaded.lock().unwrap().clone();
+        loaded
+            .into_iter()
+            .chain(self.also_loaded.iter().map(|m| m.to_string()))
+            .collect()
     }
 
     fn generate<'a>(
         &'a self,
+        _model_ref: &'a str,
         turns: Vec<ChatTurn>,
         _options: GenerationOptions,
         cancel: CancellationToken,
@@ -166,10 +173,14 @@ fn grant(w: &World, model: &str, lease: &str) -> Vec<u8> {
 }
 
 fn ctx(request_id: &str) -> InferContext {
+    ctx_for(MODEL, request_id)
+}
+
+fn ctx_for(model: &str, request_id: &str) -> InferContext {
     InferContext {
         request_id: request_id.into(),
         lease_id: LEASE.into(),
-        model_ref: MODEL.into(),
+        model_ref: model.into(),
     }
 }
 
@@ -307,6 +318,85 @@ async fn a_grant_for_another_model_or_lease_is_refused() {
         let (out, _, _) = ask(&w, g, ctx("req-1"), &chat(), CancellationToken::new()).await;
         assert_eq!(out.unwrap_err(), InferError::Refused(codes::SCOPE_REFUSED));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_model_a_grant_for_any_resident_is_accepted_and_another_is_refused() {
+    let w = world(FakeGen {
+        also_loaded: vec!["m-2"],
+        ..tokens(&["a"])
+    });
+    for (i, model) in [MODEL, "m-2"].into_iter().enumerate() {
+        let (out, texts, last) = ask(
+            &w,
+            grant(&w, model, LEASE),
+            ctx_for(model, &format!("req-{i}")),
+            &chat(),
+            CancellationToken::new(),
+        )
+        .await;
+        let r = out
+            .unwrap_or_else(|e| panic!("{model}: {e:?}"))
+            .expect("a receipt");
+        assert_eq!(r.model_ref, model);
+        assert_eq!(texts.concat(), "a");
+        assert!(last);
+    }
+    let (out, _, _) = ask(
+        &w,
+        grant(&w, "m-3", LEASE),
+        ctx_for("m-3", "req-3"),
+        &chat(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(out.unwrap_err(), InferError::Refused(codes::SCOPE_REFUSED));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_model_the_busy_model_is_overloaded_while_the_other_serves() {
+    let mut gen = FakeGen {
+        also_loaded: vec!["m-2"],
+        ..tokens(&["a"; 100])
+    };
+    gen.delay = Duration::from_millis(20);
+    let w = Arc::new(world(gen));
+    // A long generation on MODEL, still running for the two below.
+    let long = tokio::spawn({
+        let w = w.clone();
+        async move {
+            let g = grant(&w, MODEL, LEASE);
+            ask(&w, g, ctx("long"), &chat(), CancellationToken::new()).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!long.is_finished());
+
+    let (busy, _, _) = ask(
+        &w,
+        grant(&w, MODEL, LEASE),
+        ctx("again"),
+        &chat(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(busy.unwrap_err(), InferError::Busy);
+
+    let (other, texts, last) = ask(
+        &w,
+        grant(&w, "m-2", LEASE),
+        ctx_for("m-2", "other"),
+        &chat(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(other.unwrap().is_some(), "the other model served");
+    assert_eq!(texts.concat(), "a".repeat(100));
+    assert!(last);
+
+    let (out, _, last) = long.await.unwrap();
+    assert!(out.is_ok());
+    assert!(last);
 }
 
 #[tokio::test(flavor = "multi_thread")]

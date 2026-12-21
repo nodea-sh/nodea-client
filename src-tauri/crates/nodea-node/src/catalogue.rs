@@ -36,7 +36,7 @@ fn manifest_path(cache_dir: &Path) -> PathBuf {
 // download code in nodea-inference.
 use nodea_inference::download::is_safe_segment;
 
-use crate::proto::{LayerRange, ModelHolding};
+use crate::proto::{LayerRange, LoadedModel, ModelHolding};
 pub use nodea_inference::download::validate_model_file_name;
 
 /// Ok for a Hugging Face `owner/repo` id.
@@ -97,6 +97,52 @@ pub fn remember(cache_dir: &Path, filename: &str, key: &str) {
 /// never told the key for.
 pub fn registry_key(cache_dir: &Path, filename: &str) -> Option<String> {
     known_keys(cache_dir).remove(filename)
+}
+
+/// What `DeviceIdentity` says is resident (R1.5, R2.7).
+#[derive(Debug, Default, PartialEq)]
+pub struct Resident {
+    /// `loaded_model_ref`, for old backends: the most recently loaded model's
+    /// registry key.
+    pub model_ref: Option<String>,
+    /// `loaded_model_n_ctx`: the most recently loaded whole model's context.
+    pub n_ctx: Option<u32>,
+    /// `loaded_models`: every whole model, oldest first. A pool part is not
+    /// listed; it is exclusive and reported by its placement.
+    pub models: Vec<LoadedModel>,
+}
+
+/// Read what is resident from `manager`. A model is named by the key it was
+/// loaded under, or, when that is only its file name (no key was given), by
+/// the key the manifest knows for the file; one with neither is not listed,
+/// as with `cached_model_refs`.
+pub fn resident(manager: &crate::model_manager::ModelManager, cache_dir: &Path) -> Resident {
+    let key_of = |r: &crate::model_manager::Resident| -> Option<String> {
+        let file = r.path().file_name()?.to_str()?;
+        if r.key() != file {
+            return Some(r.key().to_string());
+        }
+        registry_key(cache_dir, file)
+    };
+    let residents = manager.residents();
+    let models = residents
+        .iter()
+        .filter(|r| !r.is_part())
+        .filter_map(|r| {
+            Some(LoadedModel {
+                model_key: key_of(r)?,
+                model_ref: manager.model_ref(r.key()).unwrap_or_default().to_string(),
+                n_ctx: r.n_ctx().unwrap_or_default(),
+                kind: "chat".to_string(),
+                memory_mb: r.memory_mb().unwrap_or_default(),
+            })
+        })
+        .collect();
+    Resident {
+        model_ref: residents.last().and_then(|r| key_of(r)),
+        n_ctx: manager.loaded_n_ctx(),
+        models,
+    }
 }
 
 /// Registry keys of the models actually downloaded into `cache_dir`.

@@ -9,7 +9,8 @@ use nodea_node::model_manager::DownloadProgress;
 use nodea_node::node::{self, NodeCore, NodeEvents, PoolPart};
 use nodea_node::proto::{
     stream_events_request, stream_events_response, ChatCompletionRequest, ChatMessage,
-    GeneratedText, LoadModel, ModelLoadStatus, StreamEventsRequest, StreamEventsResponse,
+    DeviceIdentity, GeneratedText, LoadModel, ModelLoadStatus, StreamEventsRequest,
+    StreamEventsResponse, UnloadModel,
 };
 use nodea_node::status::ModelStatus;
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,10 @@ const DEVICE: &str = "device-1";
 #[derive(Clone, Default)]
 struct Recorder {
     statuses: Arc<Mutex<Vec<ModelStatus>>>,
+    /// Send a DeviceIdentity after each change to the resident set, as the
+    /// app and nodea-node do. Off by default, so the outbox holds only the
+    /// load statuses and generated text the other tests read.
+    identity: bool,
 }
 
 impl NodeEvents for Recorder {
@@ -31,6 +36,23 @@ impl NodeEvents for Recorder {
     async fn pool_part(&self, _part: Option<PoolPart>) {}
     async fn log(&self, _message_type: &str, _content: &str) {}
     fn download_progress(&self, _progress: &DownloadProgress) {}
+
+    async fn residents_changed(&self, core: &NodeCore) -> Option<DeviceIdentity> {
+        if !self.identity {
+            return None;
+        }
+        let resident = nodea_node::catalogue::resident(
+            &*core.model_manager.lock().await,
+            &core.model_cache_dir,
+        );
+        Some(DeviceIdentity {
+            device_id: DEVICE.to_string(),
+            loaded_model_ref: resident.model_ref,
+            loaded_model_n_ctx: resident.n_ctx,
+            loaded_models: resident.models,
+            ..Default::default()
+        })
+    }
 }
 
 fn load_model(model_name: &str, model_ref: &str, model_key: &str) -> StreamEventsResponse {
@@ -363,4 +385,175 @@ async fn public_api_disabled_refuses_what_nodea_dispatches() {
     assert_eq!(t.request_id, "req-9");
     assert_eq!(t.error_code.as_deref(), Some("public_api_disabled"));
     assert!(rx.try_recv().is_err(), "nothing else was sent");
+}
+
+/// Both pinned chat models (smoke, tools) linked into a fresh cache, with
+/// their file names, or None (after printing SKIP) when they have not been
+/// fetched and CI does not require them.
+fn smoke_and_tools_in_cache(test: &str) -> Option<(tempfile::TempDir, String, String)> {
+    let cache = tempfile::tempdir().unwrap();
+    let mut names = Vec::new();
+    for name in ["smoke", "tools"] {
+        let path = nodea_inference::test_models::get(name).unwrap().path();
+        if !path.exists() {
+            if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+                panic!("{name} model missing at {}", path.display());
+            }
+            eprintln!("SKIP {test}: {name} model not fetched");
+            return None;
+        }
+        let file_name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let dest = cache.path().join(&file_name);
+        if std::fs::hard_link(&path, &dest).is_err() {
+            std::fs::copy(&path, &dest).unwrap();
+        }
+        names.push(file_name);
+    }
+    let tools = names.pop().unwrap();
+    Some((cache, names.pop().unwrap(), tools))
+}
+
+fn chat_with(request_id: &str, model_key: Option<&str>) -> StreamEventsResponse {
+    let mut message = chat(request_id, "Say hi");
+    if let Some(stream_events_response::Msg::ChatCompletionRequest(request)) = &mut message.msg {
+        request.model_key = model_key.map(str::to_string);
+    }
+    message
+}
+
+fn unload(model_key: Option<&str>) -> StreamEventsResponse {
+    StreamEventsResponse {
+        request_id: String::new(),
+        msg: Some(stream_events_response::Msg::UnloadModel(UnloadModel {
+            model_key: model_key.map(str::to_string),
+        })),
+    }
+}
+
+/// The DeviceIdentity sent after a change to the resident set, as the keys
+/// of its loaded_models.
+async fn identity_keys(
+    rx: &mut mpsc::Receiver<StreamEventsRequest>,
+) -> (Vec<String>, DeviceIdentity) {
+    match next(rx).await {
+        stream_events_request::Msg::DeviceIdentity(identity) => (
+            identity
+                .loaded_models
+                .iter()
+                .map(|m| m.model_key.clone())
+                .collect(),
+            identity,
+        ),
+        other => panic!("expected a DeviceIdentity, got {other:?}"),
+    }
+}
+
+/// The terminal message of a request: served, or refused with its code.
+async fn outcome(rx: &mut mpsc::Receiver<StreamEventsRequest>) -> Result<String, Option<String>> {
+    let texts = generated(rx).await;
+    let last = texts.last().unwrap();
+    match &last.error {
+        None => Ok(texts.iter().map(|t| t.text.as_str()).collect()),
+        Some(_) => Err(last.error_code.clone()),
+    }
+}
+
+/// R1.2-R1.5, R2.7: LoadModel adds a model next to the resident one; a
+/// request goes to the model its key names, and with no key or an unknown
+/// one is refused with model_not_loaded while several are resident;
+/// UnloadModel{model_key} drops only that model, after which a request with
+/// no key is served by the one left, as an old backend expects; UnloadModel{}
+/// drops everything. Every change is followed by a DeviceIdentity that lists
+/// what is resident.
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_model_requests_and_unloads_are_routed_by_model_key() {
+    let Some((cache, smoke, tools)) =
+        smoke_and_tools_in_cache("multi_model_requests_and_unloads_are_routed_by_model_key")
+    else {
+        return;
+    };
+    let core = NodeCore::new(cache.path().to_path_buf());
+    let events = Recorder {
+        identity: true,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel(256);
+
+    for (file, repo, key, resident) in [
+        (
+            &smoke,
+            "bartowski/SmolLM2-135M-Instruct-GGUF",
+            "smoke",
+            vec!["smoke"],
+        ),
+        (
+            &tools,
+            "unsloth/Qwen3-0.6B-GGUF",
+            "tools",
+            vec!["smoke", "tools"],
+        ),
+    ] {
+        node::handle_message(&core, &events, &tx, DEVICE, load_model(file, repo, key)).await;
+        let statuses = load_statuses(&mut rx).await;
+        let ready = statuses.last().unwrap();
+        assert_eq!(
+            (ready.status.as_str(), ready.model_ref.as_str()),
+            ("ready", key),
+            "{statuses:?}"
+        );
+        let (keys, identity) = identity_keys(&mut rx).await;
+        assert_eq!(keys, resident);
+        // The scalars old backends read: the model loaded last.
+        assert_eq!(identity.loaded_model_ref.as_deref(), Some(key));
+        assert_eq!(identity.loaded_model_n_ctx, ready.n_ctx);
+        let entry = identity.loaded_models.last().unwrap();
+        assert_eq!(
+            (
+                entry.model_ref.as_str(),
+                entry.kind.as_str(),
+                Some(entry.n_ctx)
+            ),
+            (repo, "chat", ready.n_ctx)
+        );
+        assert!(entry.memory_mb > 0, "{entry:?}");
+    }
+
+    for key in ["smoke", "tools"] {
+        node::handle_message(&core, &events, &tx, DEVICE, chat_with(key, Some(key))).await;
+        assert!(outcome(&mut rx).await.is_ok(), "{key} did not serve");
+    }
+    for (request, key) in [("no-key", None), ("unknown", Some("nope"))] {
+        node::handle_message(&core, &events, &tx, DEVICE, chat_with(request, key)).await;
+        assert_eq!(
+            outcome(&mut rx).await,
+            Err(Some("model_not_loaded".to_string())),
+            "{request}"
+        );
+    }
+
+    node::handle_message(&core, &events, &tx, DEVICE, unload(Some("tools"))).await;
+    let (keys, identity) = identity_keys(&mut rx).await;
+    assert_eq!(keys, ["smoke"]);
+    assert_eq!(identity.loaded_model_ref.as_deref(), Some("smoke"));
+    node::handle_message(
+        &core,
+        &events,
+        &tx,
+        DEVICE,
+        chat_with("tools-gone", Some("tools")),
+    )
+    .await;
+    assert_eq!(
+        outcome(&mut rx).await,
+        Err(Some("model_not_loaded".to_string()))
+    );
+    // One chat model left: a request that names none is served by it.
+    node::handle_message(&core, &events, &tx, DEVICE, chat_with("old-backend", None)).await;
+    assert!(outcome(&mut rx).await.is_ok());
+
+    node::handle_message(&core, &events, &tx, DEVICE, unload(None)).await;
+    let (keys, identity) = identity_keys(&mut rx).await;
+    assert!(keys.is_empty());
+    assert_eq!(identity.loaded_model_ref, None);
+    assert!(!core.model_manager.lock().await.is_loaded());
 }

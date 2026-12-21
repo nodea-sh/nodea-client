@@ -191,6 +191,9 @@ impl LoadPlan {
 
 pub struct ModelManager {
     residents: HashMap<String, Arc<Resident>>,
+    /// The Hugging Face repo each key was loaded from, for
+    /// `DeviceIdentity.loaded_models`; set by whoever knows it.
+    model_refs: HashMap<String, String>,
     next_seq: u64,
     cache_dir: PathBuf,
     /// The memory all residents' weights, KV caches and compute buffers may
@@ -205,6 +208,7 @@ impl ModelManager {
 
         Self {
             residents: HashMap::new(),
+            model_refs: HashMap::new(),
             next_seq: 0,
             cache_dir,
             budget_mb: None,
@@ -361,14 +365,30 @@ impl ModelManager {
         self.load_part_as(&key_for(path), path, range).await
     }
 
-    /// The resident under `key`; with no key, the node's only resident (None
-    /// when it holds none or several).
+    /// The resident under `key`; with no key, the node's only whole (chat)
+    /// model, None when it holds none or several (R1.4).
     pub fn resident(&self, key: Option<&str>) -> Option<Arc<Resident>> {
         match key {
             Some(key) => self.residents.get(key).cloned(),
-            None if self.residents.len() == 1 => self.residents.values().next().cloned(),
-            None => None,
+            None => {
+                let mut whole = self.residents.values().filter(|r| !r.is_part());
+                match (whole.next(), whole.next()) {
+                    (Some(only), None) => Some(only.clone()),
+                    _ => None,
+                }
+            }
         }
+    }
+
+    /// Remember the Hugging Face repo the model under `key` comes from.
+    pub fn set_model_ref(&mut self, key: &str, model_ref: &str) {
+        self.model_refs
+            .insert(key.to_string(), model_ref.to_string());
+    }
+
+    /// The Hugging Face repo the model under `key` was loaded from, if known.
+    pub fn model_ref(&self, key: &str) -> Option<&str> {
+        self.model_refs.get(key).map(String::as_str)
     }
 
     /// Every resident, in load order (oldest first).
