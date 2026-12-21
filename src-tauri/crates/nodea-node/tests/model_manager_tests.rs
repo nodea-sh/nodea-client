@@ -306,3 +306,264 @@ mod context {
         assert_eq!(manager.loaded_n_ctx(), None);
     }
 }
+
+/// Several residents on one manager (R2, R4.1), with the pinned smoke and
+/// tools models. Skips when they are not fetched, unless
+/// NODEA_REQUIRE_TEST_MODELS=1.
+mod multi_model {
+    use nodea_inference::slice::LayerRange;
+    use nodea_inference::test_models;
+    use nodea_node::model_manager::{
+        ChatTurn, GenerationOptions, ModelManager, Resident, INSUFFICIENT_MEMORY,
+    };
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+
+    fn model(name: &str, test: &str) -> Option<PathBuf> {
+        let path = test_models::get(name).unwrap().path();
+        if path.exists() {
+            return Some(path);
+        }
+        if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+            panic!("{name} model missing at {}", path.display());
+        }
+        eprintln!("SKIP {test}: {name} model not fetched");
+        None
+    }
+
+    fn both(test: &str) -> Option<(PathBuf, PathBuf)> {
+        Some((model("smoke", test)?, model("tools", test)?))
+    }
+
+    /// A short greedy reply from `resident`; panics if it fails or is empty.
+    async fn reply(resident: &Resident) -> String {
+        let mut text = String::new();
+        resident
+            .generate_streaming(
+                &[ChatTurn::user("Say hello.")],
+                &GenerationOptions::greedy(8),
+                &CancellationToken::new(),
+                |update| {
+                    text.push_str(&update.text);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{} failed: {e}", resident.key()));
+        assert!(!text.is_empty(), "{} produced nothing", resident.key());
+        text
+    }
+
+    /// Generate on `resident`; at its first token, tell `mine` and wait for
+    /// `theirs`, the other generation's first token. Two generations that ran
+    /// one after the other would never both get past this.
+    async fn meet(resident: Arc<Resident>, mine: mpsc::Sender<()>, theirs: mpsc::Receiver<()>) {
+        let mut met = None;
+        // The callback must be Send; a Receiver alone is not Sync.
+        let theirs = std::sync::Mutex::new(theirs);
+        resident
+            .generate_streaming(
+                &[ChatTurn::user("Count from one to twenty.")],
+                &GenerationOptions::greedy(16),
+                &CancellationToken::new(),
+                |_| {
+                    if met.is_none() {
+                        let _ = mine.send(());
+                        met = Some(
+                            theirs
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(60))
+                                .is_ok(),
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            met,
+            Some(true),
+            "{} finished its first token without the other model generating",
+            resident.key()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_model_two_chat_models_generate_side_by_side() {
+        let Some((smoke, tools)) = both("multi_model_two_chat_models_generate_side_by_side") else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.load_model_as("smoke", &smoke).await.unwrap();
+        manager.load_model_as("tools", &tools).await.unwrap();
+
+        let keys: Vec<_> = manager
+            .residents()
+            .iter()
+            .map(|r| r.key().to_string())
+            .collect();
+        assert_eq!(keys, ["smoke", "tools"]);
+        for resident in manager.residents() {
+            assert!(resident.n_ctx().is_some(), "{}", resident.key());
+            assert!(
+                resident.memory_mb().is_some_and(|mb| mb > 0),
+                "{}",
+                resident.key()
+            );
+        }
+
+        let (a, b) = (
+            manager.resident(Some("smoke")).unwrap(),
+            manager.resident(Some("tools")).unwrap(),
+        );
+        // With no key and two residents there is no "the" model.
+        assert!(manager.resident(None).is_none());
+        let (a_tx, a_rx) = mpsc::channel();
+        let (b_tx, b_rx) = mpsc::channel();
+        let first = tokio::spawn(meet(a, a_tx, b_rx));
+        let second = tokio::spawn(meet(b, b_tx, a_rx));
+        first.await.unwrap();
+        second.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_model_unloading_one_leaves_the_other_serving() {
+        let Some((smoke, tools)) = both("multi_model_unloading_one_leaves_the_other_serving")
+        else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.load_model_as("smoke", &smoke).await.unwrap();
+        manager.load_model_as("tools", &tools).await.unwrap();
+
+        assert!(manager.unload_model("tools"));
+
+        assert!(manager.resident(Some("tools")).is_none());
+        let only = manager.resident(None).expect("one resident left");
+        assert_eq!(only.key(), "smoke");
+        reply(&only).await;
+    }
+
+    #[tokio::test]
+    async fn multi_model_a_load_that_does_not_fit_is_refused_and_the_residents_keep_serving() {
+        let Some((smoke, tools)) =
+            both("multi_model_a_load_that_does_not_fit_is_refused_and_the_residents_keep_serving")
+        else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.load_model_as("smoke", &smoke).await.unwrap();
+        let used = manager
+            .resident(Some("smoke"))
+            .unwrap()
+            .memory_mb()
+            .unwrap();
+        // Room for what is resident, none for the 0.6B model next to it.
+        manager.set_budget_mb(used + 16);
+
+        let refused = manager.load_model_as("tools", &tools).await;
+
+        assert_eq!(refused, Err(INSUFFICIENT_MEMORY.to_string()));
+        assert_eq!(manager.residents().len(), 1);
+        reply(&manager.resident(Some("smoke")).unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn multi_model_a_whole_model_is_refused_next_to_a_pool_part() {
+        let Some((smoke, tools)) = both("multi_model_a_whole_model_is_refused_next_to_a_pool_part")
+        else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager
+            .load_part_as("part", &smoke, LayerRange { start: 0, end: 15 })
+            .await
+            .unwrap();
+
+        assert!(manager.load_model_as("tools", &tools).await.is_err());
+
+        assert_eq!(manager.residents().len(), 1);
+        assert!(manager.loaded_part().is_some(), "the part stays loaded");
+    }
+
+    #[tokio::test]
+    async fn multi_model_a_pool_part_unloads_every_whole_model_first() {
+        let Some((smoke, tools)) = both("multi_model_a_pool_part_unloads_every_whole_model_first")
+        else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.load_model_as("tools", &tools).await.unwrap();
+
+        manager
+            .load_part_as("part", &smoke, LayerRange { start: 0, end: 15 })
+            .await
+            .unwrap();
+
+        let keys: Vec<_> = manager
+            .residents()
+            .iter()
+            .map(|r| r.key().to_string())
+            .collect();
+        assert_eq!(keys, ["part"]);
+        assert!(manager.loaded_part().is_some());
+    }
+
+    #[tokio::test]
+    async fn multi_model_a_failed_load_of_b_leaves_a_serving() {
+        let Some(smoke) = model("smoke", "multi_model_a_failed_load_of_b_leaves_a_serving") else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let bad = cache.path().join("bad.gguf");
+        std::fs::write(&bad, b"not a gguf file at all").unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.load_model_as("a", &smoke).await.unwrap();
+
+        assert!(manager.load_model_as("b", &bad).await.is_err());
+
+        assert!(manager.resident(Some("b")).is_none());
+        reply(&manager.resident(Some("a")).unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn multi_model_context_is_fitted_to_what_the_other_residents_leave() {
+        let Some((smoke, tools)) =
+            both("multi_model_context_is_fitted_to_what_the_other_residents_leave")
+        else {
+            return;
+        };
+        // Enough for the 0.6B model well past its 8,192-token floor, not for
+        // its whole trained context.
+        const BUDGET_MB: u32 = 3072;
+        let cache = TempDir::new().unwrap();
+
+        let mut alone = ModelManager::new(cache.path().to_path_buf());
+        alone.set_budget_mb(BUDGET_MB);
+        alone.load_model_as("tools", &tools).await.unwrap();
+        let n_alone = alone.resident(Some("tools")).unwrap().n_ctx().unwrap();
+        drop(alone);
+
+        let mut shared = ModelManager::new(cache.path().to_path_buf());
+        shared.set_budget_mb(BUDGET_MB);
+        shared.load_model_as("smoke", &smoke).await.unwrap();
+        shared.load_model_as("tools", &tools).await.unwrap();
+        let n_shared = shared.resident(Some("tools")).unwrap().n_ctx().unwrap();
+
+        assert!(
+            n_shared < n_alone,
+            "next to another resident {n_shared} tokens, alone {n_alone}"
+        );
+    }
+}

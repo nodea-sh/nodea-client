@@ -83,7 +83,10 @@ pub struct ModelGenerator {
 
 impl Generator for ModelGenerator {
     fn busy(&self) -> bool {
-        self.model_manager.try_lock().is_err()
+        // A set change holds the node lock; a generation, its model's lock.
+        self.model_manager
+            .try_lock()
+            .map_or(true, |mm| mm.residents().iter().any(|r| r.busy()))
     }
 
     fn loaded_model_ref(&self) -> Option<String> {
@@ -106,8 +109,14 @@ impl Generator for ModelGenerator {
         on_update: Box<dyn FnMut(TokenUpdate) -> Result<(), String> + Send + 'a>,
     ) -> GenFuture<'a> {
         Box::pin(async move {
-            let mm = self.model_manager.lock().await;
-            mm.generate_streaming(&turns, &options, &cancel, on_update)
+            let resident = self
+                .model_manager
+                .lock()
+                .await
+                .resident(None)
+                .ok_or("Model not loaded")?;
+            resident
+                .generate_streaming(&turns, &options, &cancel, on_update)
                 .await
                 .map_err(|e| e.to_string())
         })

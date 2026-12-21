@@ -102,6 +102,8 @@ pub(super) struct Inner {
     n_ctx: u32,
     context: context::ContextSettings,
     info: ModelInfo,
+    /// llama.cpp's projection of what this load takes at its context, in MB.
+    memory_mb: Option<u32>,
 }
 
 impl Model {
@@ -118,6 +120,13 @@ impl Model {
 
     pub fn info(&self) -> ModelInfo {
         self.inner.info.clone()
+    }
+
+    /// The memory this load takes - weights, KV cache and compute buffers at
+    /// the context it loaded with - in MB, as llama.cpp projects it. None
+    /// when it could not project.
+    pub fn memory_mb(&self) -> Option<u32> {
+        self.inner.memory_mb
     }
 
     /// The prompt, grammar and chat format a request renders to.
@@ -261,6 +270,19 @@ impl Inner {
     }
 }
 
+/// What the model at `path` would take loaded with `options` at its smallest
+/// context (`options.n_ctx.floor()`): weights, KV cache and compute buffers,
+/// in MB, as llama.cpp projects it. Allocates nothing. None when it cannot
+/// project, e.g. the file is not a GGUF.
+pub fn estimate_memory_mb(path: &Path, options: LoadOptions) -> Option<u32> {
+    if !path.exists() {
+        return None;
+    }
+    backend();
+    let settings = context::ContextSettings::for_estimate(&options);
+    context_fit::projected_mb(path, options.n_gpu_layers, options.n_ctx.floor(), &settings)
+}
+
 fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
     eprintln!("Loading GGUF model from: {:?}", path);
     let backend = backend();
@@ -286,6 +308,8 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         &settings,
     );
 
+    let memory_mb = context_fit::projected_mb(path, options.n_gpu_layers, n_ctx, &settings);
+
     let templates = ChatTemplates::from_model(&model, None)
         .map_err(|e| format!("Failed to load model: it has no usable chat template: {e}"))?;
 
@@ -295,6 +319,7 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         templates,
         n_ctx,
         context: settings,
+        memory_mb,
     };
     inner.info = describe(&inner);
     let inner = Arc::new(inner);

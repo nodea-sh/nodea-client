@@ -1,10 +1,17 @@
-//! The app's one model slot. All inference lives in `nodea_inference`; this
-//! only owns "which model is loaded, from where" and the cache directory, so
-//! `SharedModelManager`, the `ModelSlot` impl in reload.rs and the gRPC
-//! handlers keep their shapes.
+//! The node's resident models. All inference lives in `nodea_inference`; this
+//! owns which models are loaded, from where, and the cache directory.
+//!
+//! A node holds a set of residents keyed by `model_key` (design ADR-001): any
+//! number of whole models within the memory budget, or one pool part on its
+//! own (D2). Each resident has its own lock, held for one generation at a
+//! time (D3), so different models generate in parallel. The node-wide lock
+//! (`SharedModelManager`) is held only to change the set or to clone a
+//! resident's `Arc`, never for a whole request. Lock order: node lock, then
+//! resident lock, never the reverse.
 
 use nodea_inference::slice::{LayerRange, ModelSlice};
 use nodea_inference::Model;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -17,18 +24,176 @@ pub use nodea_inference::{
     MIN_CONTEXT, POOL_CONTEXT,
 };
 
-/// What the slot holds: a whole model, or one pool member's layer range (D11:
-/// one at a time).
+/// The error a load that does not fit next to the residents fails with
+/// (R2.3); the backend reads it in `ModelLoadStatus.error`.
+pub const INSUFFICIENT_MEMORY: &str = "insufficient_memory";
+
+/// What a resident holds: a whole model, or one pool member's layer range.
 pub enum Loaded {
     Whole(Model),
     Part(Arc<ModelSlice>),
 }
 
+/// One loaded model and its own lock. A generation holds the lock for its
+/// whole run; nothing else waits on it but another generation on the same
+/// model.
+pub struct Resident {
+    key: String,
+    path: PathBuf,
+    /// The layer range of a pool part; None for a whole model.
+    range: Option<LayerRange>,
+    /// The context a whole model runs with; None for a pool part.
+    n_ctx: Option<u32>,
+    /// The memory a whole model takes at its context, as llama.cpp projects
+    /// it once loaded; None for a pool part (it is resident alone).
+    memory_mb: Option<u32>,
+    /// A pool part's slice, for a stage to run on without the lock.
+    slice: Option<Arc<ModelSlice>>,
+    /// Load order: the most recently loaded resident has the largest.
+    seq: u64,
+    loaded: Mutex<Loaded>,
+}
+
+impl Resident {
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn range(&self) -> Option<LayerRange> {
+        self.range
+    }
+
+    pub fn n_ctx(&self) -> Option<u32> {
+        self.n_ctx
+    }
+
+    pub fn memory_mb(&self) -> Option<u32> {
+        self.memory_mb
+    }
+
+    pub fn is_part(&self) -> bool {
+        self.range.is_some()
+    }
+
+    /// Whether a generation is running on this model.
+    pub fn busy(&self) -> bool {
+        self.loaded.try_lock().is_err()
+    }
+
+    /// Generate a response with this model, streaming each update to
+    /// `callback`. One generation at a time per model: a second waits here.
+    pub async fn generate_streaming<F>(
+        &self,
+        turns: &[ChatTurn],
+        options: &GenerationOptions,
+        cancel: &CancellationToken,
+        callback: F,
+    ) -> Result<GenerationOutcome, GenerationError>
+    where
+        F: FnMut(TokenUpdate) -> Result<(), String> + Send,
+    {
+        let loaded = self.loaded.lock().await;
+        match &*loaded {
+            Loaded::Whole(model) => {
+                model
+                    .generate_streaming(turns, options, cancel, callback)
+                    .await
+            }
+            Loaded::Part(_) => {
+                Err("This node holds part of a pooled model, not a whole one".into())
+            }
+        }
+    }
+}
+
+/// A load checked against the residents, ready to build without the node
+/// lock (reload.rs builds it that way, so the other residents keep serving).
+pub struct LoadPlan {
+    key: String,
+    path: PathBuf,
+    kind: PlanKind,
+}
+
+enum PlanKind {
+    Whole {
+        options: LoadOptions,
+        /// Set when other models are resident: the new one must fit in what
+        /// they leave of the budget, at its smallest context (R2.3).
+        must_fit_mb: Option<u32>,
+    },
+    Part(LayerRange),
+}
+
+/// A model built from a `LoadPlan`, not yet in the set.
+pub struct Built {
+    key: String,
+    path: PathBuf,
+    range: Option<LayerRange>,
+    loaded: Loaded,
+    memory_mb: Option<u32>,
+}
+
+impl LoadPlan {
+    /// Build the model. Takes no lock: the residents keep serving.
+    pub async fn build(self) -> Result<Built, String> {
+        let (loaded, range, memory_mb) = match self.kind {
+            PlanKind::Whole {
+                options,
+                must_fit_mb,
+            } => {
+                let mut estimate = None;
+                if let Some(available) = must_fit_mb {
+                    let path = self.path.clone();
+                    estimate = tokio::task::spawn_blocking(move || {
+                        nodea_inference::estimate_memory_mb(&path, options)
+                    })
+                    .await
+                    .map_err(|e| format!("The memory estimate panicked: {e}"))?;
+                    // A file that cannot be estimated fails in the load below.
+                    if estimate.is_some_and(|mb| mb > available) {
+                        eprintln!(
+                            "{:?} needs {} MB, {} MB left next to the residents",
+                            self.path,
+                            estimate.unwrap_or_default(),
+                            available
+                        );
+                        return Err(INSUFFICIENT_MEMORY.to_string());
+                    }
+                }
+                let model = Model::load(&self.path, options).await?;
+                let memory_mb = model.memory_mb().or(estimate);
+                (Loaded::Whole(model), None, memory_mb)
+            }
+            PlanKind::Part(range) => {
+                let options = LoadOptions {
+                    n_ctx: ContextSize::Fixed(POOL_CONTEXT),
+                    ..LoadOptions::default()
+                };
+                let slice = ModelSlice::load(&self.path, range, options)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (Loaded::Part(Arc::new(slice)), Some(range), None)
+            }
+        };
+        Ok(Built {
+            key: self.key,
+            path: self.path,
+            range,
+            loaded,
+            memory_mb,
+        })
+    }
+}
+
 pub struct ModelManager {
-    model: Option<Loaded>,
-    model_path: Option<PathBuf>,
+    residents: HashMap<String, Arc<Resident>>,
+    next_seq: u64,
     cache_dir: PathBuf,
-    /// The memory a whole model's weights, KV cache and compute buffers may
+    /// The memory all residents' weights, KV caches and compute buffers may
     /// take, in MB. None: the share the backend plans with, probed at load.
     budget_mb: Option<u32>,
 }
@@ -39,8 +204,8 @@ impl ModelManager {
         std::fs::create_dir_all(&cache_dir).ok();
 
         Self {
-            model: None,
-            model_path: None,
+            residents: HashMap::new(),
+            next_seq: 0,
             cache_dir,
             budget_mb: None,
         }
@@ -52,78 +217,194 @@ impl ModelManager {
         self.budget_mb = Some(budget_mb);
     }
 
-    /// How a whole model loads: the largest context that fits, within the
-    /// budget the backend plans this node with.
-    fn whole_model_options(&self) -> LoadOptions {
-        let budget_mb = self
-            .budget_mb
-            .unwrap_or_else(|| crate::memory::budget_mb(&crate::memory::probe()));
-        LoadOptions {
-            n_ctx: ContextSize::Fit {
-                min: MIN_CONTEXT,
-                budget_mb: Some(budget_mb),
-            },
-            ..LoadOptions::default()
+    fn budget(&self) -> u32 {
+        self.budget_mb
+            .unwrap_or_else(|| crate::memory::budget_mb(&crate::memory::probe()))
+    }
+
+    /// The memory the residents other than `key` take, in MB.
+    fn used_by_others_mb(&self, key: &str) -> u32 {
+        self.residents
+            .values()
+            .filter(|r| r.key != key)
+            .map(|r| r.memory_mb.unwrap_or(0))
+            .fold(0u32, u32::saturating_add)
+    }
+
+    /// Check a load against the residents and free what it replaces:
+    ///
+    /// - a resident under the same `key` is unloaded (it is being replaced);
+    /// - a pool part unloads every other resident first (R2.1, D2);
+    /// - a whole model is refused while a pool part is resident (R2.1);
+    /// - a whole model's context is fitted to the budget the other residents
+    ///   leave (R2.5), and next to other residents it must fit at its
+    ///   smallest context or the build fails with `insufficient_memory`
+    ///   (R2.3). Alone, it loads as it always has.
+    pub fn prepare_load(
+        &mut self,
+        key: &str,
+        target: crate::reload::LoadTarget,
+    ) -> Result<LoadPlan, String> {
+        use crate::reload::LoadTarget;
+        match target {
+            LoadTarget::Whole(path) => {
+                if self.residents.values().any(|r| r.is_part() && r.key != key) {
+                    return Err(
+                        "This node holds part of a pooled model; it cannot load another model next to it"
+                            .to_string(),
+                    );
+                }
+                self.unload_model(key);
+                let budget = self.budget();
+                let used = self.used_by_others_mb(key);
+                let must_fit_mb = (!self.residents.is_empty()).then(|| budget.saturating_sub(used));
+                let options = LoadOptions {
+                    n_ctx: ContextSize::Fit {
+                        min: MIN_CONTEXT,
+                        budget_mb: Some(budget.saturating_sub(used)),
+                    },
+                    ..LoadOptions::default()
+                };
+                Ok(LoadPlan {
+                    key: key.to_string(),
+                    path,
+                    kind: PlanKind::Whole {
+                        options,
+                        must_fit_mb,
+                    },
+                })
+            }
+            LoadTarget::Part { path, range } => {
+                self.unload_all();
+                Ok(LoadPlan {
+                    key: key.to_string(),
+                    path,
+                    kind: PlanKind::Part(range),
+                })
+            }
         }
     }
 
-    /// Load a model from a local path
-    pub async fn load_model(&mut self, model_path: impl AsRef<Path>) -> Result<(), String> {
-        let path = model_path.as_ref();
+    /// Put a built model into the set.
+    pub fn insert(&mut self, built: Built) {
+        let n_ctx = match &built.loaded {
+            Loaded::Whole(model) => model.info().n_ctx,
+            Loaded::Part(_) => None,
+        };
+        let slice = match &built.loaded {
+            Loaded::Part(slice) => Some(slice.clone()),
+            Loaded::Whole(_) => None,
+        };
+        self.next_seq += 1;
+        let resident = Resident {
+            key: built.key.clone(),
+            path: built.path,
+            range: built.range,
+            n_ctx,
+            memory_mb: built.memory_mb,
+            slice,
+            seq: self.next_seq,
+            loaded: Mutex::new(built.loaded),
+        };
+        self.residents.insert(built.key, Arc::new(resident));
+    }
 
-        // Free the resident model before building the next: building while
-        // it is still loaded peaks both at once, which is what "This model
-        // does not fit on the devices" was.
-        self.unload();
-
-        let model = Model::load(path, self.whole_model_options()).await?;
-
-        self.model = Some(Loaded::Whole(model));
-        self.model_path = Some(path.to_path_buf());
+    /// Load a whole model under `key`, next to the residents.
+    pub async fn load_model_as(
+        &mut self,
+        key: &str,
+        model_path: impl AsRef<Path>,
+    ) -> Result<(), String> {
+        let target = crate::reload::LoadTarget::Whole(model_path.as_ref().to_path_buf());
+        let built = self.prepare_load(key, target)?.build().await?;
+        self.insert(built);
         Ok(())
     }
 
+    /// Load layers `range` of the GGUF at `path` under `key`, as this node's
+    /// pool part: every other resident is unloaded first (R2.1).
+    pub async fn load_part_as(
+        &mut self,
+        key: &str,
+        model_path: impl AsRef<Path>,
+        range: LayerRange,
+    ) -> Result<(), String> {
+        let target = crate::reload::LoadTarget::Part {
+            path: model_path.as_ref().to_path_buf(),
+            range,
+        };
+        let built = self.prepare_load(key, target)?.build().await?;
+        self.insert(built);
+        Ok(())
+    }
+
+    /// Load a model from a local path in place of every resident, keyed by
+    /// its file name: the one-slot behaviour, for callers that name no key.
+    pub async fn load_model(&mut self, model_path: impl AsRef<Path>) -> Result<(), String> {
+        let path = model_path.as_ref();
+        // Free the residents before building the next: building while they
+        // are still loaded peaks both at once, which is what "This model
+        // does not fit on the devices" was.
+        self.unload_all();
+        self.load_model_as(&key_for(path), path).await
+    }
+
     /// Load layers `range` of the (whole or partial) GGUF at `path` as this
-    /// node's part of a pool, freeing whatever was loaded first.
+    /// node's part of a pool, keyed by its file name, freeing whatever was
+    /// loaded first.
     pub async fn load_part(
         &mut self,
         model_path: impl AsRef<Path>,
         range: LayerRange,
     ) -> Result<(), String> {
         let path = model_path.as_ref();
-        self.unload();
-        let options = LoadOptions {
-            n_ctx: ContextSize::Fixed(POOL_CONTEXT),
-            ..LoadOptions::default()
-        };
-        let slice = ModelSlice::load(path, range, options)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.model = Some(Loaded::Part(Arc::new(slice)));
-        self.model_path = Some(path.to_path_buf());
-        Ok(())
+        self.load_part_as(&key_for(path), path, range).await
     }
 
-    /// The loaded pool part, for a stage to run on; None for a whole model.
+    /// The resident under `key`; with no key, the node's only resident (None
+    /// when it holds none or several).
+    pub fn resident(&self, key: Option<&str>) -> Option<Arc<Resident>> {
+        match key {
+            Some(key) => self.residents.get(key).cloned(),
+            None if self.residents.len() == 1 => self.residents.values().next().cloned(),
+            None => None,
+        }
+    }
+
+    /// Every resident, in load order (oldest first).
+    pub fn residents(&self) -> Vec<Arc<Resident>> {
+        let mut all: Vec<_> = self.residents.values().cloned().collect();
+        all.sort_by_key(|r| r.seq);
+        all
+    }
+
+    fn latest(&self, whole_only: bool) -> Option<&Arc<Resident>> {
+        self.residents
+            .values()
+            .filter(|r| !whole_only || !r.is_part())
+            .max_by_key(|r| r.seq)
+    }
+
+    /// Whether a generation is running on the model under `key`.
+    pub fn busy(&self, key: &str) -> bool {
+        self.residents.get(key).is_some_and(|r| r.busy())
+    }
+
+    /// The loaded pool part, for a stage to run on; None for whole models.
     pub fn loaded_part(&self) -> Option<Arc<ModelSlice>> {
-        match &self.model {
-            Some(Loaded::Part(slice)) => Some(slice.clone()),
-            _ => None,
-        }
+        self.residents.values().find_map(|r| r.slice.clone())
     }
 
-    /// The context the loaded whole model runs with, in tokens; None for a
-    /// pool part (not reported: pools keep a fixed context) or nothing.
+    /// The context the most recently loaded whole model runs with, in
+    /// tokens; None for a pool part (not reported: pools keep a fixed
+    /// context) or nothing.
     pub fn loaded_n_ctx(&self) -> Option<u32> {
-        match &self.model {
-            Some(Loaded::Whole(model)) => model.info().n_ctx,
-            _ => None,
-        }
+        self.latest(true).and_then(|r| r.n_ctx)
     }
 
-    /// The range of the loaded pool part; None for a whole model or nothing.
+    /// The range of the loaded pool part; None for whole models or nothing.
     pub fn loaded_range(&self) -> Option<LayerRange> {
-        self.loaded_part().map(|slice| slice.info().range)
+        self.residents.values().find_map(|r| r.range)
     }
 
     /// Generate a reply to a single prompt, greedily.
@@ -147,8 +428,10 @@ impl ModelManager {
         Ok(text)
     }
 
-    /// Generate a response to a conversation with a streaming callback.
-    /// The callback should return Ok(()) to continue or Err to stop.
+    /// Generate a response with the node's only resident, streaming each
+    /// update to `callback`, which returns Ok(()) to continue or Err to stop.
+    /// Callers that hold the node lock for this block set changes for the
+    /// whole run: clone the resident with `resident()` instead.
     pub async fn generate_streaming<F>(
         &self,
         turns: &[ChatTurn],
@@ -159,46 +442,52 @@ impl ModelManager {
     where
         F: FnMut(TokenUpdate) -> Result<(), String> + Send,
     {
-        let model = match &self.model {
-            Some(Loaded::Whole(model)) => model,
-            Some(Loaded::Part(_)) => {
-                return Err("This node holds part of a pooled model, not a whole one".into())
-            }
-            None => return Err("Model not loaded".into()),
+        let Some(resident) = self.resident(None) else {
+            return Err("Model not loaded".into());
         };
-        model
+        resident
             .generate_streaming(turns, options, cancel, callback)
             .await
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.model.is_some()
+        !self.residents.is_empty()
     }
 
-    /// Drop the resident model, freeing its memory.
+    /// Drop the model under `key`, freeing its memory once no generation
+    /// holds it. Returns whether it was resident.
+    pub fn unload_model(&mut self, key: &str) -> bool {
+        self.residents.remove(key).is_some()
+    }
+
+    /// Drop every resident.
+    pub fn unload_all(&mut self) {
+        self.residents.clear();
+    }
+
+    /// Drop every resident: the one-slot meaning, for callers that name no
+    /// key.
     pub fn unload(&mut self) {
-        self.model = None;
-        self.model_path = None;
+        self.unload_all();
     }
 
-    /// The file the resident model was loaded from; None when nothing is loaded.
+    /// The file the most recently loaded resident was loaded from; None when
+    /// nothing is loaded.
     pub fn loaded_model_path(&self) -> Option<&Path> {
-        self.model.as_ref().and(self.model_path.as_deref())
+        self.latest(false).map(|r| r.path.as_path())
     }
 
-    /// Whether `model_name` is already loaded in memory - guards against
-    /// reloading (and briefly double-allocating GPU/Metal memory for) a
-    /// model the server asks for again on every fresh connection, even
-    /// though pausing/resuming sharing never unloads it (by design: the
-    /// model stays warm so resuming is instant).
+    /// Whether a model loaded from file `model_name` is already resident -
+    /// guards against reloading (and briefly double-allocating GPU/Metal
+    /// memory for) a model the server asks for again on every fresh
+    /// connection, even though pausing/resuming sharing never unloads it (by
+    /// design: the model stays warm so resuming is instant).
     pub fn is_model_loaded_and_matches(&self, model_name: &str) -> bool {
-        self.model.is_some()
-            && self
-                .model_path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|f| f == std::ffi::OsStr::new(model_name))
-                .unwrap_or(false)
+        self.residents.values().any(|r| {
+            r.path
+                .file_name()
+                .is_some_and(|f| f == std::ffi::OsStr::new(model_name))
+        })
     }
 
     pub fn cache_dir(&self) -> &Path {
@@ -256,6 +545,14 @@ impl ModelManager {
     }
 }
 
+/// The key a model loaded without one is filed under: its file name.
+fn key_for(path: &Path) -> String {
+    path.file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
 // Thread-safe global model manager
 pub type SharedModelManager = Arc<Mutex<ModelManager>>;
 
@@ -271,24 +568,30 @@ pub fn create_model_manager(cache_dir: PathBuf) -> SharedModelManager {
 /// (`GGML_ASSERT([rsets->data count] == 0)`) instead of exiting. Dropping the
 /// model first releases that memory.
 ///
-/// A generation holds the model_manager lock for its whole run, so in-flight
-/// generations are cancelled first (they stop within one token); the lock is
-/// then waited on for at most `lock_timeout`. Returns whether the model slot
-/// was released - false means something kept the lock, e.g. a model still
-/// loading.
+/// A generation holds its resident's lock for its whole run, so in-flight
+/// generations are cancelled first (they stop within one token); the node
+/// lock and then each resident's lock are waited on for at most
+/// `lock_timeout` in all. Returns whether every resident was released -
+/// false means something kept a lock, e.g. a model still loading.
 pub async fn release_for_exit(
     model_manager: &SharedModelManager,
     generations: &crate::generations::Generations,
     lock_timeout: std::time::Duration,
 ) -> bool {
     generations.drain(std::time::Duration::ZERO).await;
-    match tokio::time::timeout(lock_timeout, model_manager.lock()).await {
-        Ok(mut manager) => {
-            manager.unload();
-            true
+    let release = async {
+        let residents = {
+            let mut manager = model_manager.lock().await;
+            let residents = manager.residents();
+            manager.unload_all();
+            residents
+        };
+        for resident in residents {
+            // Once its generation lets go, this is the last reference.
+            drop(resident.loaded.lock().await);
         }
-        Err(_) => false,
-    }
+    };
+    tokio::time::timeout(lock_timeout, release).await.is_ok()
 }
 
 #[cfg(test)]
@@ -301,14 +604,13 @@ mod tests {
     async fn release_for_exit_empties_the_slot() {
         let dir = tempfile::tempdir().unwrap();
         let shared = create_model_manager(dir.path().to_path_buf());
-        shared.lock().await.model_path = Some(dir.path().join("model.gguf"));
 
         let released = release_for_exit(&shared, &Generations::new(), Duration::from_secs(1)).await;
 
         assert!(released);
         let manager = shared.lock().await;
         assert!(!manager.is_loaded());
-        assert!(manager.model_path.is_none());
+        assert!(manager.residents().is_empty());
     }
 
     #[tokio::test]
@@ -364,11 +666,10 @@ mod tests {
     fn unload_leaves_nothing_loaded() {
         let dir = tempfile::tempdir().unwrap();
         let mut manager = ModelManager::new(dir.path().to_path_buf());
-        manager.model_path = Some(dir.path().join("model.gguf"));
 
         manager.unload();
 
-        assert!(manager.model.is_none());
+        assert!(manager.residents().is_empty());
         assert!(!manager.is_loaded());
         assert!(manager.loaded_model_path().is_none());
         assert!(!manager.is_model_loaded_and_matches("model.gguf"));

@@ -162,6 +162,7 @@ pub async fn handle_message<E: NodeEvents>(
             tokio::spawn(async move {
                 let result = handle_chat_completion(
                     &core.model_manager,
+                    &core.generations,
                     &events,
                     &tx,
                     &device_id,
@@ -190,9 +191,9 @@ pub async fn handle_message<E: NodeEvents>(
         }
         ServerAction::Cancel { request_id } => {
             // The backend's client went away. Cancelling matters because
-            // handle_chat_completion holds the model_manager lock for the whole
-            // generation, so an abandoned request otherwise pins the node until
-            // it finishes on its own.
+            // handle_chat_completion holds its model's lock for the whole
+            // generation, so an abandoned request otherwise pins that model
+            // until it finishes on its own.
             if core.generations.cancel(&request_id).await {
                 events
                     .log(
@@ -327,6 +328,7 @@ async fn send_generation_error(
 #[allow(clippy::too_many_arguments)]
 async fn handle_chat_completion<E: NodeEvents>(
     model_manager: &SharedModelManager,
+    generations: &Generations,
     events: &E,
     tx: &Outbox,
     device_id: &str,
@@ -345,12 +347,14 @@ async fn handle_chat_completion<E: NodeEvents>(
         .log("ChatGenerate", &describe_chat_request(&turns))
         .await;
 
-    // Get a lock on the model manager
-    let model_mgr = model_manager.lock().await;
-
-    // Check if model is loaded
-    if !model_mgr.is_loaded() {
+    // The node lock only to find the model; the generation holds that
+    // model's own lock, so other residents keep serving (ADR-001).
+    let resident = model_manager.lock().await.resident(None);
+    let Some(resident) = resident else {
         return Err("Model not loaded".into());
+    };
+    if !generations.attach(request_id, resident.key()).await {
+        return Err("Node is switching models; retry on another node".into());
     }
 
     // Prepare variables for the callback
@@ -359,7 +363,7 @@ async fn handle_chat_completion<E: NodeEvents>(
     let request_id_clone = request_id.to_string();
 
     // Generate response with streaming - NOTE: This is now async
-    let outcome = model_mgr
+    let outcome = resident
         .generate_streaming(&turns, &options, cancel, move |update| {
             let generated_text = wire::generated_text(&request_id_clone, &update);
 
@@ -560,6 +564,7 @@ async fn handle_unload_model<E: NodeEvents>(core: &NodeCore, events: &E) {
     let was_loaded = reload::unload(
         &*core.model_manager,
         &core.generations,
+        None,
         ReloadTimeouts::default().drain,
     )
     .await;
@@ -659,6 +664,8 @@ async fn handle_load_model<E: NodeEvents>(
         "https://huggingface.co/{}/resolve/main/{}",
         model_ref, model_name
     );
+    // Residents are keyed by registry key; without one, by file name.
+    let resident_key = registry_key.as_deref().unwrap_or(model_name);
 
     // No model_manager lock anywhere in here: the current model keeps serving
     // for the whole download (see reload.rs).
@@ -745,6 +752,8 @@ async fn handle_load_model<E: NodeEvents>(
     let switch = reload::reload(
         &*core.model_manager,
         &core.generations,
+        resident_key,
+        reload::Others::Replace,
         download,
         ReloadTimeouts::default(),
         move |event| {
@@ -833,6 +842,7 @@ async fn handle_load_shard<E: NodeEvents>(
         return Ok(());
     }
 
+    let resident_key = registry_key.as_deref().unwrap_or(&plan.file_name);
     let cache_dir = core.model_cache_dir.clone();
     let dest = cache_dir.join(&plan.file_name);
     let range = plan.range;
@@ -928,6 +938,8 @@ async fn handle_load_shard<E: NodeEvents>(
     let switch = reload::reload(
         &*core.model_manager,
         &core.generations,
+        resident_key,
+        reload::Others::Replace,
         download,
         ReloadTimeouts::default(),
         move |event| {

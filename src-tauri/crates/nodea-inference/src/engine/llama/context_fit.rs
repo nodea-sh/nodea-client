@@ -139,6 +139,27 @@ fn fit_budget(
     )
 }
 
+/// What llama.cpp projects the model at `path` takes at `n_ctx` tokens:
+/// weights, KV cache and compute buffers, in MB. None when it cannot project.
+pub(super) fn projected_mb(
+    path: &Path,
+    n_gpu_layers: u32,
+    n_ctx: u32,
+    settings: &ContextSettings,
+) -> Option<u32> {
+    let _one_at_a_time = ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
+    let report = get_device_memory_data(
+        path,
+        &LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers),
+        &context_params(Some(n_ctx), settings),
+        llama_cpp_sys_4::GGML_LOG_LEVEL_ERROR,
+    )
+    .map_err(|error| eprintln!("Could not project memory at {n_ctx} tokens: {error}"))
+    .ok()?;
+    let bytes: u64 = report.entries.iter().map(|e| e.used() as u64).sum();
+    Some(crate::memory::bytes_to_mb(bytes))
+}
+
 /// Solve `used(n) <= budget` for the largest `n` in `[min, n_ctx_train]`.
 /// Memory grows linearly with the context (the KV cache), so two projections
 /// give the line; the answer is then checked against a real projection and
