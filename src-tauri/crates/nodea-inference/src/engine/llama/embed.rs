@@ -31,6 +31,14 @@ pub const MAX_EMBEDDING_CONTEXT: u32 = 8192;
 /// How many inputs one batch packs, at most.
 const MAX_SEQUENCES: u32 = 16;
 
+/// The most tokens one decode takes, unless a single input is longer. A chat
+/// model's prefill on the same device waits for the decode in flight, so a
+/// small one keeps chat's first token quick next to an embedding load.
+/// Measured with Qwen3-Embedding-0.6B beside a chat model on one GPU: chat's
+/// first token at 60 ms rather than 360 ms with 16 inputs a decode, for 6%
+/// of the embedding throughput.
+const BATCH_TOKENS: usize = 256;
+
 /// A loaded embedding model.
 pub struct EmbeddingModel {
     // Declared first so it drops first: the context goes before the model.
@@ -347,7 +355,9 @@ fn run(
     };
     for tokens in &tokenized {
         let used: usize = pending.iter().sum();
-        if used + tokens.len() > inner.n_ctx as usize || pending.len() == MAX_SEQUENCES as usize {
+        if used + tokens.len() > (inner.n_ctx as usize).min(BATCH_TOKENS)
+            || pending.len() == MAX_SEQUENCES as usize
+        {
             flush(&mut batch, &mut pending, &mut vectors)?;
         }
         batch
