@@ -8,12 +8,19 @@
 //! (`SharedModelManager`) is held only to change the set or to clone a
 //! resident's `Arc`, never for a whole request. Lock order: node lock, then
 //! resident lock, never the reverse.
+//!
+//! When a whole model does not fit next to the residents, the residents'
+//! contexts shrink, largest first and only as much as it needs, never below
+//! the floor; the weights stay loaded. When a model leaves, the ones that
+//! shrank grow back towards the context they loaded with.
 
 use nodea_inference::slice::{LayerRange, ModelSlice};
 use nodea_inference::Model;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -42,11 +49,14 @@ pub struct Resident {
     path: PathBuf,
     /// The layer range of a pool part; None for a whole model.
     range: Option<LayerRange>,
-    /// The context a whole model runs with; None for a pool part.
-    n_ctx: Option<u32>,
+    /// The context a whole model runs with now; 0 for a pool part. A shrink
+    /// to make room for another model lowers it.
+    n_ctx: AtomicU32,
+    /// The context a whole model loaded with: it never grows past it.
+    loaded_n_ctx: u32,
     /// The memory a whole model takes at its context, as llama.cpp projects
-    /// it once loaded; None for a pool part (it is resident alone).
-    memory_mb: Option<u32>,
+    /// it; 0 for a pool part (it is resident alone).
+    memory_mb: AtomicU32,
     /// A pool part's slice, for a stage to run on without the lock.
     slice: Option<Arc<ModelSlice>>,
     /// Load order: the most recently loaded resident has the largest.
@@ -68,11 +78,40 @@ impl Resident {
     }
 
     pub fn n_ctx(&self) -> Option<u32> {
-        self.n_ctx
+        Some(self.n_ctx.load(Ordering::Relaxed)).filter(|&n| n > 0)
     }
 
     pub fn memory_mb(&self) -> Option<u32> {
-        self.memory_mb
+        Some(self.memory_mb.load(Ordering::Relaxed)).filter(|&mb| mb > 0)
+    }
+
+    /// Whether the context is smaller than the one the model loaded with.
+    pub fn shrunk(&self) -> bool {
+        self.n_ctx().is_some_and(|n| n < self.loaded_n_ctx)
+    }
+
+    /// Resize a whole model's context to the largest that fits `budget_mb`,
+    /// between its floor and the context it loaded with. Waits for the
+    /// generation in progress, up to `wait` when given; the ones queued after
+    /// it wait for the resize. Returns the context it runs with afterwards.
+    pub async fn resize(&self, budget_mb: u32, wait: Option<Duration>) -> Result<u32, String> {
+        let loaded = match wait {
+            Some(wait) => tokio::time::timeout(wait, self.loaded.lock())
+                .await
+                .map_err(|_| format!("{} stayed busy; its context was not resized", self.key))?,
+            None => self.loaded.lock().await,
+        };
+        let Loaded::Whole(model) = &*loaded else {
+            return Err("A pool part's context is not resized".to_string());
+        };
+        let resized = model.resize_context(budget_mb).await;
+        // Even a failed resize may have changed the size (it falls back to
+        // the old one when it can): report what the model holds.
+        self.n_ctx.store(model.n_ctx(), Ordering::Relaxed);
+        if let Some(mb) = model.memory_mb() {
+            self.memory_mb.store(mb, Ordering::Relaxed);
+        }
+        resized
     }
 
     pub fn is_part(&self) -> bool {
@@ -122,8 +161,11 @@ enum PlanKind {
     Whole {
         options: LoadOptions,
         /// Set when other models are resident: the new one must fit in what
-        /// they leave of the budget, at its smallest context (R2.3).
+        /// they leave of the budget, at its smallest context (R2.3), after
+        /// shrinking their contexts if need be.
         must_fit_mb: Option<u32>,
+        /// The other whole models, whose contexts may shrink to make room.
+        others: Vec<Arc<Resident>>,
     },
     Part(LayerRange),
 }
@@ -142,10 +184,12 @@ impl LoadPlan {
     pub async fn build(self) -> Result<Built, String> {
         let (loaded, range, memory_mb) = match self.kind {
             PlanKind::Whole {
-                options,
+                mut options,
                 must_fit_mb,
+                others,
             } => {
                 let mut estimate = None;
+                let mut shrunk = Vec::new();
                 if let Some(available) = must_fit_mb {
                     let path = self.path.clone();
                     estimate = tokio::task::spawn_blocking(move || {
@@ -154,17 +198,31 @@ impl LoadPlan {
                     .await
                     .map_err(|e| format!("The memory estimate panicked: {e}"))?;
                     // A file that cannot be estimated fails in the load below.
-                    if estimate.is_some_and(|mb| mb > available) {
+                    if let Some(needed) = estimate.filter(|&mb| mb > available) {
                         eprintln!(
-                            "{:?} needs {} MB, {} MB left next to the residents",
+                            "{:?} needs {needed} MB, {available} MB left next to the residents",
                             self.path,
-                            estimate.unwrap_or_default(),
-                            available
                         );
-                        return Err(INSUFFICIENT_MEMORY.to_string());
+                        let freed;
+                        (freed, shrunk) = make_room(&others, needed - available).await;
+                        if available + freed < needed {
+                            grow_back(&shrunk).await;
+                            return Err(INSUFFICIENT_MEMORY.to_string());
+                        }
+                        // What the shrink freed is the new model's.
+                        options.n_ctx = ContextSize::Fit {
+                            min: options.n_ctx.floor(),
+                            budget_mb: Some(available + freed),
+                        };
                     }
                 }
-                let model = Model::load(&self.path, options).await?;
+                let model = match Model::load(&self.path, options).await {
+                    Ok(model) => model,
+                    Err(error) => {
+                        grow_back(&shrunk).await;
+                        return Err(error);
+                    }
+                };
                 let memory_mb = model.memory_mb().or(estimate);
                 (Loaded::Whole(model), None, memory_mb)
             }
@@ -186,6 +244,87 @@ impl LoadPlan {
             loaded,
             memory_mb,
         })
+    }
+}
+
+/// How long a shrink waits for the generation in progress on a model before
+/// giving up on that model, as a drain does.
+const SHRINK_WAIT: Duration = Duration::from_secs(60);
+
+/// Shrink the contexts of `others`, largest first, until `needed_mb` is free
+/// or none can shrink further. Returns what was freed, in MB, and each model
+/// that shrank with the memory it took before.
+async fn make_room(others: &[Arc<Resident>], needed_mb: u32) -> (u32, Vec<(Arc<Resident>, u32)>) {
+    let mut order: Vec<_> = others.iter().filter(|r| !r.is_part()).cloned().collect();
+    order.sort_by_key(|r| std::cmp::Reverse(r.n_ctx().unwrap_or(0)));
+    let mut freed = 0u32;
+    let mut shrunk = Vec::new();
+    for resident in order {
+        if freed >= needed_mb {
+            break;
+        }
+        let Some(before) = resident.memory_mb() else {
+            continue;
+        };
+        let budget = before.saturating_sub(needed_mb - freed);
+        let from = resident.n_ctx().unwrap_or(0);
+        if let Err(error) = resident.resize(budget, Some(SHRINK_WAIT)).await {
+            eprintln!("Could not shrink {}: {error}", resident.key());
+        }
+        let after = resident.memory_mb().unwrap_or(before);
+        if after < before {
+            println!(
+                "Shrank {}'s context from {from} to {} tokens to make room ({} MB freed)",
+                resident.key(),
+                resident.n_ctx().unwrap_or(0),
+                before - after
+            );
+            freed += before - after;
+            shrunk.push((resident, before));
+        }
+    }
+    (freed, shrunk)
+}
+
+/// Undo `make_room`: give each model back the memory it took before.
+async fn grow_back(shrunk: &[(Arc<Resident>, u32)]) {
+    for (resident, before) in shrunk {
+        if let Err(error) = resident.resize(*before, None).await {
+            eprintln!("Could not grow {} back: {error}", resident.key());
+        }
+    }
+}
+
+/// After a model leaves: grow each shrunk model back into the memory the
+/// others leave, oldest first, up to the context it loaded with. A model
+/// still busy after `wait` keeps its size.
+pub async fn regrow(manager: &Mutex<ModelManager>, wait: Duration) {
+    let shrunk: Vec<Arc<Resident>> = manager
+        .lock()
+        .await
+        .residents()
+        .into_iter()
+        .filter(|r| r.shrunk())
+        .collect();
+    for resident in shrunk {
+        let room = {
+            let manager = manager.lock().await;
+            manager
+                .budget()
+                .saturating_sub(manager.used_by_others_mb(resident.key()))
+        };
+        if resident.memory_mb().is_some_and(|mb| mb >= room) {
+            continue;
+        }
+        let from = resident.n_ctx().unwrap_or(0);
+        match resident.resize(room, Some(wait)).await {
+            Ok(to) if to > from => println!(
+                "Grew {}'s context back from {from} to {to} tokens",
+                resident.key()
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!("Could not grow {} back: {error}", resident.key()),
+        }
     }
 }
 
@@ -231,7 +370,7 @@ impl ModelManager {
         self.residents
             .values()
             .filter(|r| r.key != key)
-            .map(|r| r.memory_mb.unwrap_or(0))
+            .map(|r| r.memory_mb().unwrap_or(0))
             .fold(0u32, u32::saturating_add)
     }
 
@@ -242,8 +381,9 @@ impl ModelManager {
     /// - a whole model is refused while a pool part is resident (R2.1);
     /// - a whole model's context is fitted to the budget the other residents
     ///   leave (R2.5), and next to other residents it must fit at its
-    ///   smallest context or the build fails with `insufficient_memory`
-    ///   (R2.3). Alone, it loads as it always has.
+    ///   smallest context, once their contexts have shrunk as far as it
+    ///   needs, or the build fails with `insufficient_memory` and they grow
+    ///   back (R2.3). Alone, it loads as it always has.
     pub fn prepare_load(
         &mut self,
         key: &str,
@@ -262,6 +402,7 @@ impl ModelManager {
                 let budget = self.budget();
                 let used = self.used_by_others_mb(key);
                 let must_fit_mb = (!self.residents.is_empty()).then(|| budget.saturating_sub(used));
+                let others = self.residents.values().cloned().collect();
                 let options = LoadOptions {
                     n_ctx: ContextSize::Fit {
                         min: MIN_CONTEXT,
@@ -275,6 +416,7 @@ impl ModelManager {
                     kind: PlanKind::Whole {
                         options,
                         must_fit_mb,
+                        others,
                     },
                 })
             }
@@ -304,8 +446,9 @@ impl ModelManager {
             key: built.key.clone(),
             path: built.path,
             range: built.range,
-            n_ctx,
-            memory_mb: built.memory_mb,
+            n_ctx: AtomicU32::new(n_ctx.unwrap_or(0)),
+            loaded_n_ctx: n_ctx.unwrap_or(0),
+            memory_mb: AtomicU32::new(built.memory_mb.unwrap_or(0)),
             slice,
             seq: self.next_seq,
             loaded: Mutex::new(built.loaded),
@@ -419,7 +562,7 @@ impl ModelManager {
     /// tokens; None for a pool part (not reported: pools keep a fixed
     /// context) or nothing.
     pub fn loaded_n_ctx(&self) -> Option<u32> {
-        self.latest(true).and_then(|r| r.n_ctx)
+        self.latest(true).and_then(|r| r.n_ctx())
     }
 
     /// The range of the loaded pool part; None for whole models or nothing.

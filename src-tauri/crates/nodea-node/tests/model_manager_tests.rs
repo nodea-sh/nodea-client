@@ -358,6 +358,25 @@ mod multi_model {
         text
     }
 
+    /// Some output from `resident`, which may all be reasoning (Qwen3 thinks
+    /// first); panics if it fails or yields nothing.
+    async fn generates(resident: &Resident) {
+        let mut updates = 0;
+        resident
+            .generate_streaming(
+                &[ChatTurn::user("Say hello.")],
+                &GenerationOptions::greedy(8),
+                &CancellationToken::new(),
+                |_| {
+                    updates += 1;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{} failed: {e}", resident.key()));
+        assert!(updates > 0, "{} produced nothing", resident.key());
+    }
+
     /// Generate on `resident`; at its first token, tell `mine` and wait for
     /// `theirs`, the other generation's first token. Two generations that ran
     /// one after the other would never both get past this.
@@ -475,6 +494,52 @@ mod multi_model {
         assert_eq!(refused, Err(INSUFFICIENT_MEMORY.to_string()));
         assert_eq!(manager.residents().len(), 1);
         reply(&manager.resident(Some("smoke")).unwrap()).await;
+    }
+
+    /// A second model that does not fit shrinks the first model's context
+    /// only as far as it needs; unloading it grows the first back.
+    #[tokio::test]
+    async fn multi_model_a_second_model_shrinks_the_first_and_it_grows_back() {
+        let Some((smoke, tools)) =
+            both("multi_model_a_second_model_shrinks_the_first_and_it_grows_back")
+        else {
+            return;
+        };
+        // The 0.6B model alone fills it, past its 8,192-token floor. Small
+        // enough that the budget, not free memory, decides its context even
+        // while other tests load models.
+        const BUDGET_MB: u32 = 3072;
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.set_budget_mb(BUDGET_MB);
+        manager.load_model_as("tools", &tools).await.unwrap();
+        let first = manager.resident(Some("tools")).unwrap();
+        let n_alone = first.n_ctx().unwrap();
+        assert!(n_alone > 12288, "{n_alone}");
+
+        manager.load_model_as("smoke", &smoke).await.unwrap();
+
+        let second = manager.resident(Some("smoke")).unwrap();
+        let n_shrunk = first.n_ctx().unwrap();
+        assert!(first.shrunk());
+        assert!(
+            (8192..n_alone).contains(&n_shrunk),
+            "{n_shrunk} of {n_alone}"
+        );
+        // Only as far as the second model needs at its floor.
+        assert!(n_alone - n_shrunk < 8192, "{n_alone} -> {n_shrunk}");
+        let used = first.memory_mb().unwrap() + second.memory_mb().unwrap();
+        assert!(used <= BUDGET_MB, "{used} MB of {BUDGET_MB}");
+        generates(&first).await;
+        reply(&second).await;
+
+        assert!(manager.unload_model("smoke"));
+        let manager = tokio::sync::Mutex::new(manager);
+        nodea_node::model_manager::regrow(&manager, Duration::from_secs(5)).await;
+
+        assert_eq!(first.n_ctx(), Some(n_alone));
+        assert!(!first.shrunk());
+        generates(&first).await;
     }
 
     #[tokio::test]

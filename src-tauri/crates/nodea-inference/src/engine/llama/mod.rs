@@ -23,7 +23,8 @@ use llama_cpp_4::llama_backend::LlamaBackend;
 use llama_cpp_4::model::params::LlamaModelParams;
 use llama_cpp_4::model::{AddBos, LlamaModel};
 use std::ffi::{c_char, c_void, CStr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
 
@@ -99,11 +100,20 @@ pub struct Model {
 pub(super) struct Inner {
     model: LlamaModel,
     templates: ChatTemplates,
-    n_ctx: u32,
+    /// The context the decoder holds now. It changes only on the decoder
+    /// thread, between requests (`Model::resize_context`).
+    n_ctx: AtomicU32,
+    /// The context the model loaded with: a resize never grows past it.
+    loaded_n_ctx: u32,
+    /// The smallest context a resize may shrink to.
+    min_ctx: u32,
     context: context::ContextSettings,
     info: ModelInfo,
-    /// llama.cpp's projection of what this load takes at its context, in MB.
-    memory_mb: Option<u32>,
+    /// llama.cpp's projection of what this load takes at its current
+    /// context, in MB; 0 when it could not project.
+    memory_mb: AtomicU32,
+    path: PathBuf,
+    n_gpu_layers: u32,
 }
 
 impl Model {
@@ -119,14 +129,64 @@ impl Model {
     }
 
     pub fn info(&self) -> ModelInfo {
-        self.inner.info.clone()
+        ModelInfo {
+            n_ctx: Some(self.inner.n_ctx()),
+            ..self.inner.info.clone()
+        }
+    }
+
+    /// The context window the model runs with now.
+    pub fn n_ctx(&self) -> u32 {
+        self.inner.n_ctx()
     }
 
     /// The memory this load takes - weights, KV cache and compute buffers at
     /// the context it loaded with - in MB, as llama.cpp projects it. None
     /// when it could not project.
     pub fn memory_mb(&self) -> Option<u32> {
-        self.inner.memory_mb
+        Some(self.inner.memory_mb.load(Ordering::Relaxed)).filter(|&mb| mb > 0)
+    }
+
+    /// Rebuild the context at the largest size whose weights, KV cache and
+    /// compute buffers fit `budget_mb`, never above the context the model
+    /// loaded with nor below its floor. Only the context is rebuilt: the
+    /// weights stay loaded. It runs on the decoder thread, after the request
+    /// in progress, so the caller must not start a generation it plans with
+    /// the old size in the meantime (the node holds the model's lock).
+    /// Returns the new context size.
+    pub async fn resize_context(&self, budget_mb: u32) -> Result<u32, String> {
+        let inner = self.inner.clone();
+        let target = tokio::task::spawn_blocking(move || {
+            context_fit::resize_target(
+                &inner.path,
+                inner.n_gpu_layers,
+                budget_mb,
+                inner.min_ctx,
+                inner.loaded_n_ctx,
+                &inner.context,
+            )
+        })
+        .await
+        .map_err(|e| format!("The context estimate panicked: {e}"))?;
+        let previous = self.inner.n_ctx();
+        // No projection: stay where the model is rather than guess.
+        let Some(target) = target.filter(|&n| n != previous) else {
+            return Ok(previous);
+        };
+        let started = std::time::Instant::now();
+        self.decoder.resize(target).await?;
+        let rebuilt = started.elapsed();
+        let inner = self.inner.clone();
+        let memory = tokio::task::spawn_blocking(move || {
+            context_fit::projected_mb(&inner.path, inner.n_gpu_layers, target, &inner.context)
+        })
+        .await
+        .map_err(|e| format!("The memory projection panicked: {e}"))?;
+        self.inner
+            .memory_mb
+            .store(memory.unwrap_or(0), Ordering::Relaxed);
+        eprintln!("Context resized from {previous} to {target} tokens in {rebuilt:?}");
+        Ok(target)
     }
 
     /// The prompt, grammar and chat format a request renders to.
@@ -239,7 +299,7 @@ impl Model {
             ChatInputs::from_request(turns, options).map_err(GenerationError::invalid_request)?;
         let applied = self.inner.apply(&inputs)?;
         let plan = generate::Plan::new(&self.inner, &inputs, applied, options)?;
-        let n_ctx = self.inner.n_ctx;
+        let n_ctx = self.inner.n_ctx();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let inner = self.inner.clone();
@@ -262,6 +322,14 @@ impl Model {
 }
 
 impl Inner {
+    fn n_ctx(&self) -> u32 {
+        self.n_ctx.load(Ordering::Relaxed)
+    }
+
+    fn set_n_ctx(&self, n_ctx: u32) {
+        self.n_ctx.store(n_ctx, Ordering::Relaxed);
+    }
+
     fn apply(&self, inputs: &ChatInputs) -> Result<ChatParams, String> {
         let params = inputs.apply_params(self.model.add_bos_token(), self.model.add_eos_token());
         self.templates
@@ -317,9 +385,13 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         info: ModelInfo::default(),
         model,
         templates,
-        n_ctx,
+        n_ctx: AtomicU32::new(n_ctx),
+        loaded_n_ctx: n_ctx,
+        min_ctx: options.n_ctx.floor().min(n_ctx),
         context: settings,
-        memory_mb,
+        memory_mb: AtomicU32::new(memory_mb.unwrap_or(0)),
+        path: path.to_path_buf(),
+        n_gpu_layers: options.n_gpu_layers,
     };
     inner.info = describe(&inner);
     let inner = Arc::new(inner);
@@ -356,7 +428,7 @@ fn describe(inner: &Inner) -> ModelInfo {
     ModelInfo {
         engine: "llama.cpp",
         architecture: inner.model.meta_val_str("general.architecture", 128).ok(),
-        n_ctx: Some(inner.n_ctx),
+        n_ctx: Some(inner.n_ctx()),
         n_vocab: Some(inner.model.n_vocab() as u32),
         chat_format: with_tools
             .as_ref()

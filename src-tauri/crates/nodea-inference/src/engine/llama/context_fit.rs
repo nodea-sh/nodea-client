@@ -139,6 +139,26 @@ fn fit_budget(
     )
 }
 
+/// The context a loaded model resizes to for `budget_mb`: the largest that
+/// fits it by llama.cpp's projection, within `[min, ceiling]` (the context it
+/// loaded with), in whole `GRANULE`s; None when it cannot project. Free
+/// memory is not asked: a shrink
+/// frees memory, and a regrow only gives back what the model held at load.
+pub(super) fn resize_target(
+    path: &Path,
+    n_gpu_layers: u32,
+    budget_mb: u32,
+    min: u32,
+    ceiling: u32,
+    settings: &ContextSettings,
+) -> Option<u32> {
+    let budget = {
+        let _one_at_a_time = ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
+        fit_budget(path, n_gpu_layers, budget_mb, min, ceiling, settings)
+    }?;
+    Some(choose_context(Some(ceiling), Some(budget), min, ceiling))
+}
+
 /// What llama.cpp projects the model at `path` takes at `n_ctx` tokens:
 /// weights, KV cache and compute buffers, in MB. None when it cannot project.
 pub(super) fn projected_mb(

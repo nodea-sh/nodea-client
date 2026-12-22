@@ -56,6 +56,13 @@ pub trait ModelSlot: Send {
     /// Build the model, holding no lock.
     fn build(plan: Self::Plan) -> BoxFuture<'static, Result<Self::Built, String>>;
     fn insert(&mut self, built: Self::Built);
+    /// After models leave, give the others back context they gave up.
+    fn regrow(_manager: &Mutex<Self>, _wait: Duration) -> BoxFuture<'_, ()>
+    where
+        Self: Sized,
+    {
+        Box::pin(async {})
+    }
 }
 
 impl ModelSlot for ModelManager {
@@ -90,6 +97,10 @@ impl ModelSlot for ModelManager {
 
     fn insert(&mut self, built: Built) {
         ModelManager::insert(self, built);
+    }
+
+    fn regrow(manager: &Mutex<Self>, wait: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(crate::model_manager::regrow(manager, wait))
     }
 }
 
@@ -263,8 +274,8 @@ where
 
 /// Free the model under `key`, or every resident when `key` is None: the
 /// backend's UnloadModel. Drains first, as a switch does, so a straggling
-/// generation cannot hold the model for its whole run. Returns whether a
-/// model was resident.
+/// generation cannot hold the model for its whole run. The models left grow
+/// back into what it freed. Returns whether a model was resident.
 pub async fn unload<M: ModelSlot>(
     manager: &Mutex<M>,
     generations: &Generations,
@@ -291,6 +302,9 @@ pub async fn unload<M: ModelSlot>(
         }
     }
     resume(generations, scope).await;
+    if key.is_some() {
+        M::regrow(manager, timeout).await;
+    }
     true
 }
 
