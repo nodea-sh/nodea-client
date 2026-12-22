@@ -68,6 +68,13 @@ impl NodeCore {
             }),
             self.generations.clone(),
         );
+        p2p.serve_embeddings(
+            Arc::new(crate::infer::ModelGenerator {
+                model_manager: self.model_manager.clone(),
+                cache_dir: (*self.model_cache_dir).clone(),
+            }),
+            self.generations.clone(),
+        );
         self.p2p = p2p;
         self
     }

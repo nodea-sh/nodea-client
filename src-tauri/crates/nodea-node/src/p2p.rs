@@ -67,6 +67,10 @@ type Inference = (
     Arc<dyn crate::infer::Generator>,
     Arc<crate::generations::Generations>,
 );
+type Embedding = (
+    Arc<dyn crate::embed_direct::Embedder>,
+    Arc<crate::generations::Generations>,
+);
 
 /// How the node runs the P2P base. The test fields exist for the network
 /// e2e harness and are set only by `nodea-node --p2p-test`; the desktop app
@@ -156,6 +160,11 @@ struct Inner {
     lease_changed: tokio::sync::Notify,
     /// P2P project 2 §4.5: local endpoint requests nodea is serving, by id.
     relayed: Mutex<HashMap<String, tokio::sync::mpsc::Sender<crate::proto::LocalChatEvent>>>,
+    /// Local endpoint embeddings nodea is serving, by id: one answer each.
+    relayed_embeddings:
+        Mutex<HashMap<String, tokio::sync::oneshot::Sender<crate::proto::LocalEmbeddingEvent>>>,
+    /// What `embed/1` embeds with, once set.
+    embedding: Mutex<Option<Embedding>>,
     /// P2P project 2 §5.2: the org's policy, as nodea last sent it. Kept
     /// while nodea is unreachable: private mode holds offline too.
     policy: Mutex<crate::proto::OrgPolicy>,
@@ -208,6 +217,8 @@ impl P2pRuntime {
                 leases: Default::default(),
                 lease_changed: tokio::sync::Notify::new(),
                 relayed: Mutex::new(HashMap::new()),
+                relayed_embeddings: Mutex::new(HashMap::new()),
+                embedding: Mutex::new(None),
                 policy: Mutex::new(crate::proto::OrgPolicy::default()),
                 private_refusals: Mutex::new(std::collections::VecDeque::new()),
                 reflexive: Mutex::new(None),
@@ -232,6 +243,16 @@ impl P2pRuntime {
         generations: Arc<crate::generations::Generations>,
     ) {
         *self.inner.inference.lock().unwrap() = Some((generator, generations));
+    }
+
+    /// Serve `embed/1` from this embedder once the link starts. Set before
+    /// the backend session, by the node that owns it.
+    pub fn serve_embeddings(
+        &self,
+        embedder: Arc<dyn crate::embed_direct::Embedder>,
+        generations: Arc<crate::generations::Generations>,
+    ) {
+        *self.inner.embedding.lock().unwrap() = Some((embedder, generations));
     }
 
     /// Receipts waiting for the next `UsageReceipts` report (§8).
@@ -415,8 +436,17 @@ impl P2pRuntime {
                     let _ = tx.try_send(event);
                 }
             }
-            // The local endpoint sends no embeddings through nodea yet.
-            P2pMessage::LocalEmbeddingEvent(_) => {}
+            P2pMessage::LocalEmbeddingEvent(event) => {
+                let tx = self
+                    .inner
+                    .relayed_embeddings
+                    .lock()
+                    .unwrap()
+                    .remove(&event.request_id);
+                if let Some(tx) = tx {
+                    let _ = tx.send(event);
+                }
+            }
             P2pMessage::LeaseWithdraw(w) => {
                 let ended = self.inner.leases.lock().unwrap().withdraw(&w);
                 self.keep_lease_pins().await;
@@ -736,6 +766,21 @@ impl P2pRuntime {
                     max_frame: crate::direct::MAX_FRAME,
                 },
                 crate::direct::StageHandler { sessions },
+            );
+        }
+        if let Some((embedder, generations)) = self.inner.embedding.lock().unwrap().clone() {
+            links.on_stream(
+                crate::embed_direct::PURPOSE,
+                PurposeLimits {
+                    max_frame: crate::embed_direct::MAX_FRAME,
+                },
+                crate::embed_direct::EmbedHandler::new(
+                    embedder,
+                    generations,
+                    key.clone(),
+                    &self.inner.device_id,
+                    self.inner.receipts.clone(),
+                ),
             );
         }
         if let Some((generator, generations)) = self.inner.inference.lock().unwrap().clone() {
@@ -1111,6 +1156,132 @@ impl P2pRuntime {
         })
     }
 
+    /// Serve an embeddings request directly on the model's lease, as `route`
+    /// does a chat request: the units in order, then the reason to fall back.
+    /// In private mode a request no unit took is tried again for up to
+    /// `PRIVATE_RETRY`.
+    pub async fn route_embedding(
+        &self,
+        model_ref: &str,
+        request: &crate::proto::EmbeddingRequest,
+    ) -> RoutedEmbedding {
+        if !self.private() {
+            return self.route_embedding_once(model_ref, request).await;
+        }
+        let deadline = Instant::now() + PRIVATE_RETRY;
+        loop {
+            match self.route_embedding_once(model_ref, request).await {
+                RoutedEmbedding::Fallback(_) if Instant::now() + PRIVATE_RETRY_EVERY < deadline => {
+                    tokio::time::sleep(PRIVATE_RETRY_EVERY).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn route_embedding_once(
+        &self,
+        model_ref: &str,
+        request: &crate::proto::EmbeddingRequest,
+    ) -> RoutedEmbedding {
+        let (Some(links), Some(key)) = (self.links().await, self.inner.key.clone()) else {
+            return RoutedEmbedding::Fallback("p2p_off".into());
+        };
+        let lease = match self.lease_for(model_ref).await {
+            Ok(l) => l,
+            Err(reason) => return RoutedEmbedding::Fallback(reason),
+        };
+        let mut last = "no_unit";
+        // Embedding models are never pooled: a pooled unit is not for them.
+        for (i, unit) in lease.units.iter().filter(|u| u.head.is_none()).enumerate() {
+            let ctx = crate::proto::InferContext {
+                request_id: request_id(),
+                lease_id: lease.lease_id.clone(),
+                model_ref: model_ref.to_string(),
+            };
+            let out = crate::embed_direct::request(
+                &links,
+                &key,
+                &unit.device_id,
+                unit.grant.clone(),
+                ctx,
+                request,
+            )
+            .await;
+            match out {
+                Ok((result, receipt)) => {
+                    if let Some(r) = &receipt {
+                        self.inner.receipts.push(r.clone());
+                    }
+                    return RoutedEmbedding::Served {
+                        provider: unit.device_id.clone(),
+                        result,
+                    };
+                }
+                Err(e) if e.try_next() => {
+                    if i == 0 {
+                        let reason = match e {
+                            crate::infer::InferError::Busy => "primary_busy",
+                            _ => "primary_unreachable",
+                        };
+                        self.send(stream_events_request::Msg::LeaseRequest(
+                            crate::proto::LeaseRequest {
+                                model_ref: model_ref.to_string(),
+                                reason: reason.into(),
+                            },
+                        ))
+                        .await;
+                    }
+                    last = e.reason();
+                }
+                Err(e) => return RoutedEmbedding::Failed(e.reason().into()),
+            }
+        }
+        RoutedEmbedding::Fallback(last.into())
+    }
+
+    /// Send a local endpoint embeddings request through nodea. Its one
+    /// answer comes on the returned guard. None without a backend stream.
+    pub fn embed_through_nodea(
+        &self,
+        body: Vec<u8>,
+        fallback_reason: &str,
+    ) -> Option<RelayedEmbedding> {
+        let tx = self.inner.outbox.lock().unwrap().clone()?;
+        let request_id = request_id();
+        let (answer_tx, answer) = tokio::sync::oneshot::channel();
+        self.inner
+            .relayed_embeddings
+            .lock()
+            .unwrap()
+            .insert(request_id.clone(), answer_tx);
+        let msg = stream_events_request::Msg::LocalEmbeddingRequest(
+            crate::proto::LocalEmbeddingRequest {
+                request_id: request_id.clone(),
+                body,
+                fallback_reason: fallback_reason.to_string(),
+            },
+        );
+        let sent = tx.try_send(StreamEventsRequest {
+            msg: Some(msg),
+            user_id: String::new(),
+            device_id: self.inner.device_id.clone(),
+        });
+        if sent.is_err() {
+            self.inner
+                .relayed_embeddings
+                .lock()
+                .unwrap()
+                .remove(&request_id);
+            return None;
+        }
+        Some(RelayedEmbedding {
+            rt: self.clone(),
+            request_id,
+            answer: Some(answer),
+        })
+    }
+
     /// Send `LeaseInterest` when the models in use change (§4.1).
     async fn send_interest(&self) {
         let changed = self.inner.leases.lock().unwrap().interest(Instant::now());
@@ -1453,6 +1624,46 @@ pub enum Routed {
     Fallback(String),
     /// The provider failed mid-request: an error to the caller, no resend.
     Failed(String),
+}
+
+/// How `route_embedding` ended.
+#[derive(Debug)]
+pub enum RoutedEmbedding {
+    /// Served by `provider`: its result, which may be a refusal (an
+    /// overlong input) the caller passes on.
+    Served {
+        provider: String,
+        result: crate::proto::EmbeddingResult,
+    },
+    /// No provider took it: the reason, for the path through nodea.
+    Fallback(String),
+    /// The provider failed mid-request: an error to the caller, no resend.
+    Failed(String),
+}
+
+/// A local endpoint embeddings request nodea is serving.
+pub struct RelayedEmbedding {
+    rt: P2pRuntime,
+    request_id: String,
+    answer: Option<tokio::sync::oneshot::Receiver<crate::proto::LocalEmbeddingEvent>>,
+}
+
+impl RelayedEmbedding {
+    /// Nodea's answer; None if the backend stream went away first.
+    pub async fn answer(&mut self) -> Option<crate::proto::local_embedding_event::Event> {
+        self.answer.take()?.await.ok()?.event
+    }
+}
+
+impl Drop for RelayedEmbedding {
+    fn drop(&mut self) {
+        self.rt
+            .inner
+            .relayed_embeddings
+            .lock()
+            .unwrap()
+            .remove(&self.request_id);
+    }
 }
 
 /// How long a private-mode request keeps trying the lease's units (§4.5).
