@@ -8,9 +8,14 @@
 //! - `Model::tokenize(text) -> Result<Vec<u32>, String>`
 //! - `Model::generate_streaming(turns, options, cancel, callback)` (async)
 //!
+//! `EmbeddingModel` is its counterpart for embedding models:
+//!
+//! - `EmbeddingModel::load(path, n_gpu_layers) -> Result<EmbeddingModel, String>` (async)
+//! - `EmbeddingModel::embed(inputs, dimensions) -> Result<Embeddings, EmbedError>` (async)
+//!
 //! A future engine implements the same API under `engine/` and has to pass
 //! the same contract suite (tests/contract_*.rs).
 
 pub mod llama;
 pub use self::llama::slice;
-pub use self::llama::{estimate_memory_mb, Model};
+pub use self::llama::{estimate_embedding_memory_mb, estimate_memory_mb, EmbeddingModel, Model};

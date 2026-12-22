@@ -5,6 +5,7 @@ mod context;
 mod context_fit;
 mod decoder;
 mod distributed;
+mod embed;
 mod generate;
 mod logits_source;
 mod logprobs;
@@ -18,6 +19,7 @@ use crate::types::{
     RenderedPrompt, TokenUpdate,
 };
 use chat::ChatInputs;
+pub use embed::{estimate_embedding_memory_mb, EmbeddingModel};
 use llama_cpp_4::chat::{ChatParams, ChatTemplates};
 use llama_cpp_4::llama_backend::LlamaBackend;
 use llama_cpp_4::model::params::LlamaModelParams;
@@ -441,6 +443,10 @@ fn describe(inner: &Inner) -> ModelInfo {
             && with_tools.is_ok(),
         supports_thinking: plain.map(|a| a.supports_thinking).unwrap_or(false)
             || inner.templates.supports_enable_thinking(),
+        kind: crate::types::ModelKind::Chat,
+        n_ctx_train: Some(inner.model.n_ctx_train()).filter(|&n| n > 0),
+        n_embd_out: None,
+        pooling: None,
     }
 }
 

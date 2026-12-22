@@ -17,6 +17,6 @@ pub mod wire;
 
 pub use capabilities::node_capabilities;
 pub use engine::slice;
-pub use engine::{estimate_memory_mb, Model};
+pub use engine::{estimate_embedding_memory_mb, estimate_memory_mb, EmbeddingModel, Model};
 pub use nodea_proto as proto;
 pub use types::*;

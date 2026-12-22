@@ -35,3 +35,27 @@ file     = "gemma-3-1b-it-Q4_K_M.gguf"
 size     = 806058240
 sha256   = "8ccc5cd1f1b3602548715ae25a66ed73fd5dc68a210412eea643eb20eb75a135"
 arch     = "gemma3"
+
+[embed_mean]    # embeddings: a BERT with mean pooling (all-MiniLM-L6-v2)
+repo     = "second-state/All-MiniLM-L6-v2-Embedding-GGUF"
+revision = "544f204f2eaa2d71361ffc74d6df7170285b286a"
+file     = "all-MiniLM-L6-v2-Q8_0.gguf"
+size     = 25008064
+sha256   = "263215c3cadd6e16740741a7624ab4cbb6c8e777688bd5331ecfbf5681c2f8ed"
+arch     = "bert"
+
+[embed_cls]     # embeddings: a BERT with CLS pooling (bge-small-en-v1.5)
+repo     = "CompendiumLabs/bge-small-en-v1.5-gguf"
+revision = "d32f8c040ea3b516330eeb75b72bcc2d3a780ab7"
+file     = "bge-small-en-v1.5-q8_0.gguf"
+size     = 36806944
+sha256   = "ec38e8da142596baa913124ae50550de284b6916bf59577ef2f0cb9660c2f514"
+arch     = "bert"
+
+[embed_decoder] # embeddings: a causal decoder with last-token pooling (Qwen3-Embedding 0.6B)
+repo     = "Qwen/Qwen3-Embedding-0.6B-GGUF"
+revision = "370f27d7550e0def9b39c1f16d3fbaa13aa67728"
+file     = "Qwen3-Embedding-0.6B-Q8_0.gguf"
+size     = 639150592
+sha256   = "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
+arch     = "qwen3"
