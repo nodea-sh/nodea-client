@@ -312,6 +312,9 @@ async fn embeddings(State(api): State<Arc<LocalApi>>, headers: HeaderMap, body: 
             eprintln!("[local api] the embeddings provider failed ({reason})");
             return failed();
         }
+        RoutedEmbedding::Refused(r) => {
+            return error_response(openai_error(400, &r.message, Some(r.param), Some(r.code)))
+        }
         RoutedEmbedding::Fallback(reason) => reason,
     };
     // Private mode (§4.5): never a path where nodea reads content.
@@ -438,6 +441,7 @@ impl Answer {
                 Routed::Failed(reason) => {
                     eprintln!("[local api] the provider failed after {ms} ms ({reason})")
                 }
+                Routed::Refused(r) => eprintln!("[local api] refused from the lease ({})", r.code),
             }
             let _ = tx.send(Direct::Over(routed));
         });
@@ -466,6 +470,15 @@ impl Answer {
                     Some(Direct::Over(Routed::Served { .. })) => {
                         self.over = true;
                         self.pending.extend(self.events.end());
+                    }
+                    Some(Direct::Over(Routed::Refused(r))) => {
+                        self.over = true;
+                        return Some(Step::Refused(openai_error(
+                            400,
+                            &r.message,
+                            Some(r.param),
+                            Some(r.code),
+                        )));
                     }
                     // Private mode (§4.5): never a path where nodea reads content.
                     Some(Direct::Over(Routed::Fallback(_))) if self.p2p.private() => {

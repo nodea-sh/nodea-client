@@ -1041,6 +1041,9 @@ impl P2pRuntime {
             Ok(l) => l,
             Err(reason) => return Routed::Fallback(reason),
         };
+        if let Some(r) = lease.refuse_chat() {
+            return Routed::Refused(r);
+        }
         let mut last = "no_unit";
         for (i, unit) in lease.units.iter().enumerate() {
             let ctx = crate::proto::InferContext {
@@ -1191,6 +1194,9 @@ impl P2pRuntime {
             Ok(l) => l,
             Err(reason) => return RoutedEmbedding::Fallback(reason),
         };
+        if let Some(r) = lease.refuse_embedding(request.dimensions) {
+            return RoutedEmbedding::Refused(r);
+        }
         let mut last = "no_unit";
         // Embedding models are never pooled: a pooled unit is not for them.
         for (i, unit) in lease.units.iter().filter(|u| u.head.is_none()).enumerate() {
@@ -1624,6 +1630,9 @@ pub enum Routed {
     Fallback(String),
     /// The provider failed mid-request: an error to the caller, no resend.
     Failed(String),
+    /// Refused here, from the lease, as the public API refuses it; nothing
+    /// was sent.
+    Refused(crate::leases::Refusal),
 }
 
 /// How `route_embedding` ended.
@@ -1639,6 +1648,9 @@ pub enum RoutedEmbedding {
     Fallback(String),
     /// The provider failed mid-request: an error to the caller, no resend.
     Failed(String),
+    /// Refused here, from the lease, as the public API refuses it; nothing
+    /// was sent.
+    Refused(crate::leases::Refusal),
 }
 
 /// A local endpoint embeddings request nodea is serving.

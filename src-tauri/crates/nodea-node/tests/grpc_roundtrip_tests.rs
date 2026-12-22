@@ -518,6 +518,8 @@ async fn route_leases_and_withdrawals_are_recognised_over_the_wire() {
                 grant: vec![1, 2, 3],
             }],
         }],
+        model_kind: "embedding".to_string(),
+        matryoshka_dims: vec![256, 768],
     };
     let withdraw = LeaseWithdraw {
         lease_id: "lease-1".to_string(),

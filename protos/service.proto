@@ -720,6 +720,11 @@ message RouteLease {
   string model_ref = 2;                // registry key
   repeated ServingUnit units = 3;      // ranked, primary first
   int64  expires_at_ms = 4;
+  // The model's kind, "chat" or "embedding", so the requester refuses a
+  // request of the other kind itself; empty from an older backend.
+  string model_kind = 5;
+  // An embedding model's allowed `dimensions`; empty: its full size only.
+  repeated uint32 matryoshka_dims = 6;
 }
 
 message ServingUnit {
