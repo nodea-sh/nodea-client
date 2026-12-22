@@ -18,4 +18,6 @@
 
 pub mod llama;
 pub use self::llama::slice;
-pub use self::llama::{estimate_embedding_memory_mb, estimate_memory_mb, EmbeddingModel, Model};
+pub use self::llama::{
+    estimate_embedding_memory_mb, estimate_memory_mb, model_kind, EmbeddingModel, Model,
+};

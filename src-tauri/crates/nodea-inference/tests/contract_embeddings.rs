@@ -4,7 +4,7 @@
 
 mod support;
 
-use nodea_inference::{EmbeddingModel, ModelKind};
+use nodea_inference::{model_kind, EmbeddingModel, ModelKind};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use support::{model_path, rt};
@@ -233,5 +233,21 @@ fn embedding_counts_prompt_tokens() {
             .unwrap();
         assert!(one.prompt_tokens > 0, "{name}");
         assert_eq!(two.prompt_tokens, 2 * one.prompt_tokens, "{name}");
+    }
+}
+
+#[test]
+fn embedding_models_are_told_from_chat_models_by_their_header() {
+    for &(name, _) in MODELS {
+        let Some(path) = model_path(name) else {
+            continue;
+        };
+        assert_eq!(model_kind(&path), Ok(ModelKind::Embedding), "{name}");
+    }
+    for name in ["smoke", "tools"] {
+        let Some(path) = model_path(name) else {
+            continue;
+        };
+        assert_eq!(model_kind(&path), Ok(ModelKind::Chat), "{name}");
     }
 }

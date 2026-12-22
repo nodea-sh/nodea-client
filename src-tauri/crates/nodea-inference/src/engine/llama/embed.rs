@@ -132,6 +132,36 @@ pub fn estimate_embedding_memory_mb(path: &Path, n_gpu_layers: u32) -> Option<u3
     project(path, n_gpu_layers, None)
 }
 
+/// What the GGUF at `path` is for, read from its header without loading
+/// the weights: an embedding model names a pooling (`<arch>.pooling_type`,
+/// not 0 = none); a chat model names none. The backend applies the same rule
+/// when an admin adds the model.
+pub fn model_kind(path: &Path) -> Result<ModelKind, String> {
+    if !path.exists() {
+        return Err(format!("Model file not found: {:?}", path));
+    }
+    let backend = backend();
+    take_last_error();
+    let params = LlamaModelParams::default().with_vocab_only(true);
+    let model = LlamaModel::load_from_file(backend, path, &params).map_err(|e| {
+        let reason = take_last_error();
+        if reason.is_empty() {
+            format!("Failed to read the model: {e}")
+        } else {
+            format!("Failed to read the model: {reason}")
+        }
+    })?;
+    let arch = model
+        .meta_val_str("general.architecture", 128)
+        .map_err(|e| format!("Failed to read the model's architecture: {e}"))?;
+    Ok(
+        match model.meta_val_str(&format!("{arch}.pooling_type"), 32) {
+            Ok(pooling) if !matches!(pooling.trim(), "" | "0") => ModelKind::Embedding,
+            _ => ModelKind::Chat,
+        },
+    )
+}
+
 fn project(path: &Path, n_gpu_layers: u32, n_ctx: Option<u32>) -> Option<u32> {
     let n_ctx = n_ctx.unwrap_or(MAX_EMBEDDING_CONTEXT);
     let report = get_device_memory_data(

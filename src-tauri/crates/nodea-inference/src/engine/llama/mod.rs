@@ -19,7 +19,7 @@ use crate::types::{
     RenderedPrompt, TokenUpdate,
 };
 use chat::ChatInputs;
-pub use embed::{estimate_embedding_memory_mb, EmbeddingModel};
+pub use embed::{estimate_embedding_memory_mb, model_kind, EmbeddingModel};
 use llama_cpp_4::chat::{ChatParams, ChatTemplates};
 use llama_cpp_4::llama_backend::LlamaBackend;
 use llama_cpp_4::model::params::LlamaModelParams;

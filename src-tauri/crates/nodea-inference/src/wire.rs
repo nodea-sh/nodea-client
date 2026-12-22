@@ -1,8 +1,43 @@
 //! What the node puts on the wire for a generation: `TokenUpdate`s and
-//! failures, as the proto's `GeneratedText`.
+//! failures, as the proto's `GeneratedText`; and for an embeddings request,
+//! its `EmbeddingResult`.
 
-use crate::types::{GenerationError, TokenUpdate};
-use nodea_proto::{GeneratedText, Usage};
+use crate::types::{EmbedError, Embeddings, GenerationError, TokenUpdate};
+use nodea_proto::{Embedding, EmbeddingResult, GeneratedText, Usage};
+
+/// The answer to an embeddings request: its vectors in input order with the
+/// prompt tokens they took, or why it failed.
+pub fn embedding_result(
+    request_id: &str,
+    outcome: Result<Embeddings, EmbedError>,
+) -> EmbeddingResult {
+    match outcome {
+        Ok(embeddings) => EmbeddingResult {
+            request_id: request_id.to_string(),
+            data: embeddings
+                .vectors
+                .into_iter()
+                .enumerate()
+                .map(|(index, values)| Embedding {
+                    index: index as u32,
+                    values,
+                })
+                .collect(),
+            usage: Some(Usage {
+                prompt_tokens: embeddings.prompt_tokens,
+                completion_tokens: 0,
+            }),
+            ..Default::default()
+        },
+        Err(error) => EmbeddingResult {
+            request_id: request_id.to_string(),
+            error: Some(error.message),
+            error_code: Some(error.code.to_string()),
+            error_index: error.index,
+            ..Default::default()
+        },
+    }
+}
 
 /// One streamed update. Terminal metadata rides the terminal token, so the
 /// backend never has to correlate two messages.
