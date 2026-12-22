@@ -192,6 +192,11 @@ fn context_for(n_ctx_train: u32) -> u32 {
 }
 
 fn project(path: &Path, n_gpu_layers: u32, n_ctx: u32) -> Option<u32> {
+    // One projection at a time, chat ones included: each swaps the global
+    // logger (see `context_fit::ESTIMATE`).
+    let _one_at_a_time = super::context_fit::ESTIMATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let report = get_device_memory_data(
         path,
         &LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers),
