@@ -7,6 +7,7 @@ pub mod capabilities;
 pub mod download;
 pub mod engine;
 pub mod memory;
+pub mod openai_embeddings;
 pub mod openai_request;
 pub mod openai_response;
 pub mod partial;
