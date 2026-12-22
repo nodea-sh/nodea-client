@@ -126,10 +126,23 @@ pub fn estimate_embedding_memory_mb(path: &Path, n_gpu_layers: u32) -> Option<u3
     if !path.exists() {
         return None;
     }
-    backend();
-    // The trained context is not known before the model loads; the
-    // projection reads it from the file when n_ctx is left to the model.
-    project(path, n_gpu_layers, None)
+    // Project at the context the load will use: the trained one, capped.
+    // Small encoders train at 512, and a projection at the cap would count a
+    // compute buffer many times what they allocate. A header-only load fills
+    // in no hyperparameters, so the trained context comes from the metadata.
+    let header = LlamaModel::load_from_file(
+        backend(),
+        path,
+        &LlamaModelParams::default().with_vocab_only(true),
+    )
+    .ok()?;
+    let n_ctx_train = header
+        .meta_val_str("general.architecture", 128)
+        .and_then(|arch| header.meta_val_str(&format!("{arch}.context_length"), 32))
+        .ok()
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0);
+    project(path, n_gpu_layers, context_for(n_ctx_train))
 }
 
 /// What the GGUF at `path` is for, read from its header without loading
@@ -162,8 +175,15 @@ pub fn model_kind(path: &Path) -> Result<ModelKind, String> {
     )
 }
 
-fn project(path: &Path, n_gpu_layers: u32, n_ctx: Option<u32>) -> Option<u32> {
-    let n_ctx = n_ctx.unwrap_or(MAX_EMBEDDING_CONTEXT);
+/// The context an embedding model is loaded with: its trained one, capped.
+fn context_for(n_ctx_train: u32) -> u32 {
+    match n_ctx_train {
+        0 => MAX_EMBEDDING_CONTEXT,
+        n => n.min(MAX_EMBEDDING_CONTEXT),
+    }
+}
+
+fn project(path: &Path, n_gpu_layers: u32, n_ctx: u32) -> Option<u32> {
     let report = get_device_memory_data(
         path,
         &LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers),
@@ -173,7 +193,11 @@ fn project(path: &Path, n_gpu_layers: u32, n_ctx: Option<u32>) -> Option<u32> {
     .map_err(|error| eprintln!("Could not project an embedding model's memory: {error}"))
     .ok()?;
     let bytes: u64 = report.entries.iter().map(|e| e.used() as u64).sum();
-    Some(crate::memory::bytes_to_mb(bytes))
+    // The projection leaves out what the process gains besides the buffers
+    // (threads, vocabulary, scratch): measured on CPU, 20-40 MB more for the
+    // small encoders and about 21% more for Qwen3-Embedding-0.6B.
+    let mb = crate::memory::bytes_to_mb(bytes);
+    Some(mb + mb / 4 + 48)
 }
 
 fn context_params(n_ctx: u32) -> LlamaContextParams {
@@ -206,15 +230,12 @@ fn load_blocking(path: &Path, n_gpu_layers: u32) -> Result<EmbeddingModel, Strin
         }
     })?;
     let n_ctx_train = model.n_ctx_train();
-    let n_ctx = match n_ctx_train {
-        0 => MAX_EMBEDDING_CONTEXT,
-        n => n.min(MAX_EMBEDDING_CONTEXT),
-    };
+    let n_ctx = context_for(n_ctx_train);
     let n_embd = u32::try_from(model.n_embd_out()).unwrap_or(0);
     if n_embd == 0 {
         return Err("Failed to load model: it reports no embedding size".to_string());
     }
-    let memory_mb = project(path, n_gpu_layers, Some(n_ctx));
+    let memory_mb = project(path, n_gpu_layers, n_ctx);
     let inner = Arc::new(Inner {
         info: ModelInfo {
             engine: "llama.cpp",
