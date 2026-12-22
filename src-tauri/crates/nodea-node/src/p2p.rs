@@ -415,6 +415,8 @@ impl P2pRuntime {
                     let _ = tx.try_send(event);
                 }
             }
+            // The local endpoint sends no embeddings through nodea yet.
+            P2pMessage::LocalEmbeddingEvent(_) => {}
             P2pMessage::LeaseWithdraw(w) => {
                 let ended = self.inner.leases.lock().unwrap().withdraw(&w);
                 self.keep_lease_pins().await;

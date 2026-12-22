@@ -225,6 +225,23 @@ pub async fn handle_message<E: NodeEvents>(
                 }
             });
         }
+        ServerAction::Embed { request_id, .. } => {
+            // Embedding models come with the engine's embed path; until then
+            // no resident can serve one.
+            let result = crate::proto::EmbeddingResult {
+                request_id,
+                error: Some("This node holds no embedding model".into()),
+                error_code: Some("model_not_loaded".into()),
+                ..Default::default()
+            };
+            let _ = tx
+                .send(StreamEventsRequest {
+                    msg: Some(stream_events_request::Msg::EmbeddingResult(result)),
+                    user_id: String::new(),
+                    device_id: device_id.to_string(),
+                })
+                .await;
+        }
         ServerAction::Cancel { request_id } => {
             // The backend's client went away. Cancelling matters because
             // handle_chat_completion holds its model's lock for the whole
