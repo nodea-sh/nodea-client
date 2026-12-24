@@ -461,7 +461,7 @@ const localApi = {
 }
 const localApiView = () => ({
   enabled: localApi.enabled,
-  url: localApi.enabled ? 'http://127.0.0.1:47615/v1' : null,
+  url: localApi.enabled ? 'http://127.0.0.1:47615/openai/v1' : null,
   port: localApi.enabled ? 47615 : null,
   token: localApi.enabled ? localApi.token : null,
   served_last_hour: localApi.enabled ? 12 : 0,

@@ -3,18 +3,20 @@
 //! token, checked first; then `Host` and `Origin`, against DNS rebinding. A
 //! request is checked as the public API checks it, sent direct on a route
 //! lease when it can be (§4.1), and otherwise through nodea on this node's
-//! stream (§4.5). Either way the answer has the public API's shape.
+//! stream (§4.5). Either way the answer has the public API's shape. The
+//! routes are the public API's, under `/openai/v1`; the model list is nodea's
+//! answer for this device's organization.
 //!
 //! Never logged: the token, the body, the text.
 
 use crate::local_token;
 use crate::p2p::{P2pRuntime, Relayed, Routed};
-use crate::proto::{local_chat_event, GeneratedText};
+use crate::proto::{local_chat_event, GeneratedText, LocalChatRefused};
 use axum::body::{Bytes, StreamBody};
-use axum::extract::State;
+use axum::extract::{Path as UrlPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, post};
+use axum::routing::{any, get, post};
 use axum::Router;
 use nodea_inference::openai_request::{self, Parsed};
 use nodea_inference::openai_response::{
@@ -94,7 +96,10 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let app = Router::new()
-        .route("/v1/chat/completions", post(chat_completions))
+        .route("/openai/v1/chat/completions", post(chat_completions))
+        .route("/openai/v1/models", get(list_models))
+        // A model ref has slashes (org/repo:quant), sent raw or as %2F.
+        .route("/openai/v1/models/*model", get(retrieve_model))
         .fallback(any(not_found))
         .with_state(api);
     axum::Server::from_tcp(listener)
@@ -182,18 +187,101 @@ fn check_origin(headers: &HeaderMap, port: u16) -> Result<(), ErrorResponse> {
     Ok(())
 }
 
-async fn not_found(State(api): State<Arc<LocalApi>>, headers: HeaderMap) -> Response {
+/// The token, then `Host` and `Origin`: first on every request (§4.7).
+fn admit(api: &LocalApi, headers: &HeaderMap) -> Result<(), ErrorResponse> {
     let expected = api.token.read().unwrap().clone();
-    if let Err(e) = check_token(&headers, &expected).and_then(|_| check_origin(&headers, api.port))
-    {
+    check_token(headers, &expected).and_then(|_| check_origin(headers, api.port))
+}
+
+async fn not_found(State(api): State<Arc<LocalApi>>, headers: HeaderMap) -> Response {
+    if let Err(e) = admit(&api, &headers) {
         return error_response(e);
     }
     error_response(openai_error(
         404,
-        "The local API serves POST /v1/chat/completions only.",
+        "The local API serves POST /openai/v1/chat/completions and GET /openai/v1/models only.",
         None,
         Some("not_found"),
     ))
+}
+
+/// The public API's error, as nodea sent it.
+fn refused_error(r: LocalChatRefused) -> ErrorResponse {
+    let mut e = openai_error(
+        r.status as u16,
+        &r.message,
+        r.param.as_deref(),
+        r.code.as_deref(),
+    );
+    if !r.error_type.is_empty() {
+        e.body["error"]["type"] = r.error_type.into();
+    }
+    e.retry_after = match r.retry_after.as_str() {
+        "1" => Some("1"),
+        "5" => Some("5"),
+        _ => None,
+    };
+    e
+}
+
+/// The organization's model refs, as nodea lists them, or the error to answer.
+async fn org_models(api: &LocalApi) -> Result<Vec<String>, ErrorResponse> {
+    match api.p2p.models_from_nodea().await {
+        Some(m) => match m.refused {
+            Some(r) => Err(refused_error(r)),
+            None => Ok(m.model_refs),
+        },
+        None => Err(openai_error(
+            503,
+            "nodea is not reachable, so the list of models is not available.",
+            None,
+            Some("nodea_unreachable"),
+        )),
+    }
+}
+
+/// A model object, as the public API's GET /openai/v1/models has it.
+fn model_object(id: &str, created: i64) -> serde_json::Value {
+    serde_json::json!({"id": id, "object": "model", "created": created, "owned_by": "ai4all"})
+}
+
+async fn list_models(State(api): State<Arc<LocalApi>>, headers: HeaderMap) -> Response {
+    if let Err(e) = admit(&api, &headers) {
+        return error_response(e);
+    }
+    match org_models(&api).await {
+        Ok(refs) => {
+            let created = unix_now();
+            let data: Vec<_> = refs.iter().map(|r| model_object(r, created)).collect();
+            json(
+                StatusCode::OK,
+                &serde_json::json!({"object": "list", "data": data}),
+            )
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+async fn retrieve_model(
+    State(api): State<Arc<LocalApi>>,
+    headers: HeaderMap,
+    UrlPath(model): UrlPath<String>,
+) -> Response {
+    if let Err(e) = admit(&api, &headers) {
+        return error_response(e);
+    }
+    match org_models(&api).await {
+        Ok(refs) if refs.contains(&model) => {
+            json(StatusCode::OK, &model_object(&model, unix_now()))
+        }
+        Ok(_) => error_response(openai_error(
+            404,
+            &format!("The model '{model}' does not exist or you do not have access to it."),
+            Some("model"),
+            Some("model_not_found"),
+        )),
+        Err(e) => error_response(e),
+    }
 }
 
 async fn chat_completions(
@@ -201,9 +289,7 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let expected = api.token.read().unwrap().clone();
-    if let Err(e) = check_token(&headers, &expected).and_then(|_| check_origin(&headers, api.port))
-    {
+    if let Err(e) = admit(&api, &headers) {
         return error_response(e);
     }
     if body.len() > MAX_BODY_BYTES {
@@ -376,21 +462,7 @@ impl Answer {
                 Path::Nodea(relayed) => match relayed.next().await {
                     Some(local_chat_event::Event::Refused(r)) => {
                         self.over = true;
-                        let mut e = openai_error(
-                            r.status as u16,
-                            &r.message,
-                            r.param.as_deref(),
-                            r.code.as_deref(),
-                        );
-                        if !r.error_type.is_empty() {
-                            e.body["error"]["type"] = r.error_type.into();
-                        }
-                        e.retry_after = match r.retry_after.as_str() {
-                            "1" => Some("1"),
-                            "5" => Some("5"),
-                            _ => None,
-                        };
-                        return Some(Step::Refused(e));
+                        return Some(Step::Refused(refused_error(r)));
                     }
                     Some(local_chat_event::Event::Accepted(a)) => return Some(Step::Accepted(a)),
                     Some(local_chat_event::Event::Token(t)) => {

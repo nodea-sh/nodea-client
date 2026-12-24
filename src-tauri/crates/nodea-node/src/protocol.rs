@@ -14,9 +14,9 @@ use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
     stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, LocalChatEvent,
-    OrgPolicy, P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks, PoolPlacement, PoolRole,
-    ProbeRequest, PunchRequest, RelaySession, RouteLease, StageForward, StageTransport,
-    StreamEventsResponse,
+    LocalModels, OrgPolicy, P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks,
+    PoolPlacement, PoolRole, ProbeRequest, PunchRequest, RelaySession, RouteLease, StageForward,
+    StageTransport, StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -140,6 +140,9 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::LocalChatEvent(event)) => {
             ServerAction::P2p(P2pMessage::LocalChatEvent(event))
         }
+        Some(stream_events_response::Msg::LocalModels(models)) => {
+            ServerAction::P2p(P2pMessage::LocalModels(models))
+        }
         Some(stream_events_response::Msg::OrgPolicy(policy)) => {
             ServerAction::P2p(P2pMessage::OrgPolicy(policy))
         }
@@ -176,6 +179,8 @@ pub enum P2pMessage {
     /// P2P project 2 §4.5: nodea's answer to a local endpoint request it
     /// serves.
     LocalChatEvent(LocalChatEvent),
+    /// Nodea's answer to the local endpoint's GET /openai/v1/models.
+    LocalModels(LocalModels),
     /// P2P project 2 §5.2: the org's private-mode policy.
     OrgPolicy(OrgPolicy),
     /// P2P project 2 §7 (P2.7): dial a peer beyond the LAN, or reach it
