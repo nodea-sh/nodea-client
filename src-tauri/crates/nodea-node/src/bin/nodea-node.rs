@@ -282,8 +282,8 @@ fn show_local_token(data_dir: &std::path::Path, port: Option<u16>) -> ! {
     match local_token(data_dir).get_or_create() {
         Ok(token) => {
             match port {
-                Some(port) => println!("url: http://127.0.0.1:{port}/v1"),
-                None => println!("url: http://127.0.0.1:<--local-endpoint-port>/v1"),
+                Some(port) => println!("url: http://127.0.0.1:{port}/openai/v1"),
+                None => println!("url: http://127.0.0.1:<--local-endpoint-port>/openai/v1"),
             }
             println!("token: {token}");
             std::process::exit(0)
@@ -313,7 +313,9 @@ fn start_local_endpoint(args: &Args, p2p: &nodea_node::p2p::P2pRuntime) -> Resul
         }
     });
     // Never the token itself.
-    println!("local API on http://127.0.0.1:{port}/v1 (token: nodea-node --show-local-token)");
+    println!(
+        "local API on http://127.0.0.1:{port}/openai/v1 (token: nodea-node --show-local-token)"
+    );
     Ok(())
 }
 

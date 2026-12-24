@@ -1,13 +1,14 @@
 //! The local endpoint over real HTTP on loopback (P2P project 2 §4.4, §4.7):
 //! the token first, then Host and Origin, then the public API's checks; a
 //! request with no direct route goes through nodea on the node's stream, whose
-//! side the test plays through the runtime's outbox.
+//! side the test plays through the runtime's outbox. The model list is
+//! nodea's too, asked on the same stream.
 
 use nodea_node::local_endpoint::{self, LocalApi};
 use nodea_node::p2p::{P2pOptions, P2pRuntime, SessionGuard};
 use nodea_node::proto::{
     local_chat_event::Event, stream_events_request::Msg, GeneratedText, LocalChatAccepted,
-    LocalChatEnd, LocalChatEvent, LocalChatRefused, StreamEventsRequest, Usage,
+    LocalChatEnd, LocalChatEvent, LocalChatRefused, LocalModels, StreamEventsRequest, Usage,
 };
 use nodea_node::protocol::P2pMessage;
 use nodea_p2p::keystore::DeviceKey;
@@ -19,7 +20,9 @@ use tokio::sync::mpsc;
 const TOKEN: &str = "nodea_local_test-token-0000000000000000000000000000000";
 
 struct Local {
+    /// The chat completions route; `base` is the OpenAI base URL.
     url: String,
+    base: String,
     rt: P2pRuntime,
     rx: mpsc::Receiver<StreamEventsRequest>,
     _session: Option<SessionGuard>,
@@ -49,7 +52,8 @@ async fn local(with_backend: bool) -> Local {
         let _ = stopped.await;
     }));
     Local {
-        url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        url: format!("http://127.0.0.1:{port}/openai/v1/chat/completions"),
+        base: format!("http://127.0.0.1:{port}/openai/v1"),
         rt,
         rx,
         _session: session,
@@ -99,6 +103,37 @@ async fn nodea_answers(l: &mut Local, events: Vec<Event>) -> nodea_node::proto::
         .await;
     }
     req
+}
+
+/// Play nodea: take the next LocalModelsRequest and answer it.
+async fn nodea_lists(l: &mut Local, refs: &[&str], refused: Option<LocalChatRefused>) {
+    let req = loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), l.rx.recv())
+            .await
+            .expect("a LocalModelsRequest")
+            .unwrap();
+        if let Some(Msg::LocalModelsRequest(r)) = m.msg {
+            break r;
+        }
+    };
+    l.rt.handle(P2pMessage::LocalModels(LocalModels {
+        request_id: req.request_id,
+        model_refs: refs.iter().map(|r| r.to_string()).collect(),
+        refused,
+    }))
+    .await;
+}
+
+fn get(url: &str) -> tokio::task::JoinHandle<reqwest::Response> {
+    let url = url.to_string();
+    tokio::spawn(async move {
+        reqwest::Client::new()
+            .get(&url)
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+    })
 }
 
 fn served(text: &[&str]) -> Vec<Event> {
@@ -370,16 +405,128 @@ async fn without_nodea_and_without_a_route_the_answer_is_503() {
 #[tokio::test]
 async fn other_paths_answer_404_behind_the_token() {
     let l = local(true).await;
-    let models = l.url.replace("/chat/completions", "/models");
-    let r = reqwest::Client::new().get(&models).send().await.unwrap();
+    let embeddings = format!("{}/embeddings", l.base);
+    let r = reqwest::Client::new()
+        .get(&embeddings)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 401);
     let r = reqwest::Client::new()
-        .get(&models)
+        .get(&embeddings)
         .bearer_auth(TOKEN)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
+async fn the_routes_without_the_openai_prefix_are_gone() {
+    let l = local(true).await;
+    let old = l.url.replace("/openai/v1/", "/v1/");
+    let (status, e) = error_of(
+        post(&old, Some(TOKEN))
+            .json(&body(json!({})))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((status, e["code"].as_str()), (404, Some("not_found")));
+    assert!(e["message"]
+        .as_str()
+        .unwrap()
+        .contains("/openai/v1/chat/completions"));
+}
+
+#[tokio::test]
+async fn the_models_route_checks_the_token_first() {
+    let l = local(true).await;
+    let r = reqwest::Client::new()
+        .get(format!("{}/models", l.base))
+        .send()
+        .await
+        .unwrap();
+    let (status, e) = error_of(r).await;
+    assert_eq!(
+        (status, e["code"].as_str()),
+        (401, Some("invalid_local_token"))
+    );
+}
+
+#[tokio::test]
+async fn the_models_are_the_organizations_as_nodea_lists_them() {
+    let mut l = local(true).await;
+    let call = get(&format!("{}/models", l.base));
+    nodea_lists(&mut l, &["llama-3.2-1b", "org/repo-GGUF:Q4_K_M"], None).await;
+    let r = call.await.unwrap();
+    assert_eq!(r.status(), 200);
+    let list: Value = r.json().await.unwrap();
+    assert_eq!(list["object"], "list");
+    let data = list["data"].as_array().unwrap();
+    let ids: Vec<_> = data.iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["llama-3.2-1b", "org/repo-GGUF:Q4_K_M"]);
+    assert_eq!(data[0]["object"], "model");
+    assert_eq!(data[0]["owned_by"], "ai4all");
+    assert!(data[0]["created"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn one_model_is_found_by_its_ref_raw_or_percent_encoded() {
+    let mut l = local(true).await;
+    for path in ["org/repo-GGUF:Q4_K_M", "org%2Frepo-GGUF:Q4_K_M"] {
+        let call = get(&format!("{}/models/{path}", l.base));
+        nodea_lists(&mut l, &["llama-3.2-1b", "org/repo-GGUF:Q4_K_M"], None).await;
+        let r = call.await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        let model: Value = r.json().await.unwrap();
+        assert_eq!(
+            (model["id"].as_str(), model["object"].as_str()),
+            (Some("org/repo-GGUF:Q4_K_M"), Some("model"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_model_the_organization_has_not_enabled_is_404() {
+    let mut l = local(true).await;
+    let call = get(&format!("{}/models/qwen-2.5", l.base));
+    nodea_lists(&mut l, &["llama-3.2-1b"], None).await;
+    let (status, e) = error_of(call.await.unwrap()).await;
+    assert_eq!(
+        (status, e["code"].as_str(), e["param"].as_str()),
+        (404, Some("model_not_found"), Some("model"))
+    );
+}
+
+#[tokio::test]
+async fn a_models_refusal_from_nodea_keeps_its_status() {
+    let mut l = local(true).await;
+    let call = get(&format!("{}/models", l.base));
+    let refused = LocalChatRefused {
+        status: 403,
+        message: "The local API is turned off.".into(),
+        code: Some("local_api_off".into()),
+        error_type: "permission_error".into(),
+        ..Default::default()
+    };
+    nodea_lists(&mut l, &[], Some(refused)).await;
+    let (status, e) = error_of(call.await.unwrap()).await;
+    assert_eq!(
+        (status, e["code"].as_str(), e["type"].as_str()),
+        (403, Some("local_api_off"), Some("permission_error"))
+    );
+}
+
+#[tokio::test]
+async fn without_nodea_the_models_answer_is_503() {
+    let l = local(false).await;
+    let (status, e) = error_of(get(&format!("{}/models", l.base)).await.unwrap()).await;
+    assert_eq!(
+        (status, e["code"].as_str()),
+        (503, Some("nodea_unreachable"))
+    );
 }
 
 /// P2P project 2 §4.5, T18: "Direct only" never sends a request through

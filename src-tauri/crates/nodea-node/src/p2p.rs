@@ -156,6 +156,8 @@ struct Inner {
     lease_changed: tokio::sync::Notify,
     /// P2P project 2 §4.5: local endpoint requests nodea is serving, by id.
     relayed: Mutex<HashMap<String, tokio::sync::mpsc::Sender<crate::proto::LocalChatEvent>>>,
+    /// The local endpoint's model lists asked of nodea, by request id.
+    models_asked: Mutex<HashMap<String, tokio::sync::oneshot::Sender<crate::proto::LocalModels>>>,
     /// P2P project 2 §5.2: the org's policy, as nodea last sent it. Kept
     /// while nodea is unreachable: private mode holds offline too.
     policy: Mutex<crate::proto::OrgPolicy>,
@@ -208,6 +210,7 @@ impl P2pRuntime {
                 leases: Default::default(),
                 lease_changed: tokio::sync::Notify::new(),
                 relayed: Mutex::new(HashMap::new()),
+                models_asked: Mutex::new(HashMap::new()),
                 policy: Mutex::new(crate::proto::OrgPolicy::default()),
                 private_refusals: Mutex::new(std::collections::VecDeque::new()),
                 reflexive: Mutex::new(None),
@@ -302,6 +305,7 @@ impl P2pRuntime {
         // The answers to requests sent through nodea on that stream can no
         // longer come: end them (an error to the app, never a hang).
         self.inner.relayed.lock().unwrap().clear();
+        self.inner.models_asked.lock().unwrap().clear();
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(this.inner.opts.backend_grace).await;
@@ -408,6 +412,17 @@ impl P2pRuntime {
                     // A full buffer means the app stopped reading; nodea is
                     // told by the cancel when its request drops.
                     let _ = tx.try_send(event);
+                }
+            }
+            P2pMessage::LocalModels(models) => {
+                let tx = self
+                    .inner
+                    .models_asked
+                    .lock()
+                    .unwrap()
+                    .remove(&models.request_id);
+                if let Some(tx) = tx {
+                    let _ = tx.send(models);
                 }
             }
             P2pMessage::LeaseWithdraw(w) => {
@@ -1072,6 +1087,38 @@ impl P2pRuntime {
     /// Send a local endpoint request through nodea (§4.5). The events come
     /// on the returned receiver; dropping the guard forgets the request and,
     /// unless it ended, cancels it at nodea. None without a backend stream.
+    /// The organization's models, asked of nodea for the local endpoint's
+    /// GET /openai/v1/models. None when nodea is unreachable or does not
+    /// answer within `MODELS_WAIT`.
+    pub async fn models_from_nodea(&self) -> Option<crate::proto::LocalModels> {
+        let tx = self.inner.outbox.lock().unwrap().clone()?;
+        let request_id = request_id();
+        let (answer_tx, answer) = tokio::sync::oneshot::channel();
+        self.inner
+            .models_asked
+            .lock()
+            .unwrap()
+            .insert(request_id.clone(), answer_tx);
+        let msg =
+            stream_events_request::Msg::LocalModelsRequest(crate::proto::LocalModelsRequest {
+                request_id: request_id.clone(),
+            });
+        let sent = tx.try_send(StreamEventsRequest {
+            msg: Some(msg),
+            user_id: String::new(),
+            device_id: self.inner.device_id.clone(),
+        });
+        let answer = match sent {
+            Ok(()) => tokio::time::timeout(MODELS_WAIT, answer)
+                .await
+                .ok()
+                .and_then(Result::ok),
+            Err(_) => None,
+        };
+        self.inner.models_asked.lock().unwrap().remove(&request_id);
+        answer
+    }
+
     pub fn through_nodea(&self, body: Vec<u8>, fallback_reason: &str) -> Option<Relayed> {
         let tx = self.inner.outbox.lock().unwrap().clone()?;
         let request_id = request_id();
@@ -1455,6 +1502,9 @@ const PRIVATE_RETRY_EVERY: Duration = Duration::from_millis(200);
 
 /// Events buffered per relayed request before the app reads them.
 const RELAY_BUFFER: usize = 1024;
+
+/// How long the local endpoint waits for nodea's model list.
+pub const MODELS_WAIT: Duration = Duration::from_secs(5);
 
 /// A local endpoint request nodea is serving (§4.5).
 pub struct Relayed {
