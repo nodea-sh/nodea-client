@@ -27,6 +27,8 @@ The app is built with:
 - Rust 1.88+ (`llama-cpp-4`'s minimum)
 - CMake and clang/libclang: llama.cpp is built from source. Release builds for
   Windows and Linux also need the Vulkan SDK (`glslc`), for `--features vulkan`.
+  `--features cuda` (nodea-node on Linux with NVIDIA GPUs) needs the CUDA
+  toolkit instead; set `CMAKE_CUDA_ARCHITECTURES` to the GPUs it should run on.
 - Node.js 20+
 - On Linux, the Tauri v2 system packages: `libgtk-3-dev libwebkit2gtk-4.1-dev
   libayatana-appindicator3-dev libxdo-dev librsvg2-dev patchelf libssl-dev`.
