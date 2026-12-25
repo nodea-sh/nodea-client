@@ -13,9 +13,13 @@
 //! contexts shrink, largest first and only as much as it needs, never below
 //! the floor; the weights stay loaded. When a model leaves, the ones that
 //! shrank grow back towards the context they loaded with.
+//!
+//! An embedding model is one more whole resident, of kind `Embedding`. It
+//! serves `embed`, never a chat completion, and its context never shrinks:
+//! it has no conversation cache to give back.
 
 use nodea_inference::slice::{LayerRange, ModelSlice};
-use nodea_inference::Model;
+use nodea_inference::{EmbedError, EmbeddingModel, Embeddings, Model, ModelKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -39,6 +43,7 @@ pub const INSUFFICIENT_MEMORY: &str = "insufficient_memory";
 pub enum Loaded {
     Whole(Model),
     Part(Arc<ModelSlice>),
+    Embedding(EmbeddingModel),
 }
 
 /// One loaded model and its own lock. A generation holds the lock for its
@@ -49,6 +54,7 @@ pub struct Resident {
     path: PathBuf,
     /// The layer range of a pool part; None for a whole model.
     range: Option<LayerRange>,
+    kind: ModelKind,
     /// The context a whole model runs with now; 0 for a pool part. A shrink
     /// to make room for another model lowers it.
     n_ctx: AtomicU32,
@@ -102,7 +108,7 @@ impl Resident {
             None => self.loaded.lock().await,
         };
         let Loaded::Whole(model) = &*loaded else {
-            return Err("A pool part's context is not resized".to_string());
+            return Err("Only a whole chat model's context is resized".to_string());
         };
         let resized = model.resize_context(budget_mb).await;
         // Even a failed resize may have changed the size (it falls back to
@@ -116,6 +122,34 @@ impl Resident {
 
     pub fn is_part(&self) -> bool {
         self.range.is_some()
+    }
+
+    pub fn kind(&self) -> ModelKind {
+        self.kind
+    }
+
+    /// A whole chat model: what a chat completion, a shrink or a request
+    /// that names no model can use.
+    fn is_chat(&self) -> bool {
+        !self.is_part() && self.kind == ModelKind::Chat
+    }
+
+    /// Embed `inputs` with this model. One request at a time per model: a
+    /// second waits here.
+    pub async fn embed(
+        &self,
+        inputs: Vec<String>,
+        dimensions: Option<u32>,
+    ) -> Result<Embeddings, EmbedError> {
+        let loaded = self.loaded.lock().await;
+        match &*loaded {
+            Loaded::Embedding(model) => model.embed(inputs, dimensions).await,
+            Loaded::Whole(_) | Loaded::Part(_) => Err(EmbedError {
+                code: "wrong_model_kind",
+                message: format!("{} is not an embedding model", self.key),
+                index: None,
+            }),
+        }
     }
 
     /// Whether a generation is running on this model.
@@ -145,6 +179,10 @@ impl Resident {
             Loaded::Part(_) => {
                 Err("This node holds part of a pooled model, not a whole one".into())
             }
+            Loaded::Embedding(_) => Err(GenerationError::invalid_request(format!(
+                "{} is an embedding model",
+                self.key
+            ))),
         }
     }
 }
@@ -175,6 +213,7 @@ pub struct Built {
     key: String,
     path: PathBuf,
     range: Option<LayerRange>,
+    kind: ModelKind,
     loaded: Loaded,
     memory_mb: Option<u32>,
 }
@@ -182,7 +221,49 @@ pub struct Built {
 impl LoadPlan {
     /// Build the model. Takes no lock: the residents keep serving.
     pub async fn build(self) -> Result<Built, String> {
+        let kind = match &self.kind {
+            PlanKind::Whole { .. } => {
+                let path = self.path.clone();
+                tokio::task::spawn_blocking(move || nodea_inference::model_kind(&path))
+                    .await
+                    .map_err(|e| format!("Reading the model's header panicked: {e}"))??
+            }
+            PlanKind::Part(_) => ModelKind::Chat,
+        };
         let (loaded, range, memory_mb) = match self.kind {
+            PlanKind::Whole {
+                options,
+                must_fit_mb,
+                others,
+            } if kind == ModelKind::Embedding => {
+                let mut shrunk = Vec::new();
+                let path = self.path.clone();
+                let n_gpu_layers = options.n_gpu_layers;
+                let estimate = tokio::task::spawn_blocking(move || {
+                    nodea_inference::estimate_embedding_memory_mb(&path, n_gpu_layers)
+                })
+                .await
+                .map_err(|e| format!("The memory estimate panicked: {e}"))?;
+                if let (Some(available), Some(needed)) = (must_fit_mb, estimate) {
+                    if needed > available {
+                        let freed;
+                        (freed, shrunk) = make_room(&others, needed - available).await;
+                        if available + freed < needed {
+                            grow_back(&shrunk).await;
+                            return Err(INSUFFICIENT_MEMORY.to_string());
+                        }
+                    }
+                }
+                let model = match EmbeddingModel::load(&self.path, n_gpu_layers).await {
+                    Ok(model) => model,
+                    Err(error) => {
+                        grow_back(&shrunk).await;
+                        return Err(error);
+                    }
+                };
+                let memory_mb = model.memory_mb().or(estimate);
+                (Loaded::Embedding(model), None, memory_mb)
+            }
             PlanKind::Whole {
                 mut options,
                 must_fit_mb,
@@ -241,6 +322,7 @@ impl LoadPlan {
             key: self.key,
             path: self.path,
             range,
+            kind,
             loaded,
             memory_mb,
         })
@@ -255,7 +337,7 @@ const SHRINK_WAIT: Duration = Duration::from_secs(60);
 /// or none can shrink further. Returns what was freed, in MB, and each model
 /// that shrank with the memory it took before.
 async fn make_room(others: &[Arc<Resident>], needed_mb: u32) -> (u32, Vec<(Arc<Resident>, u32)>) {
-    let mut order: Vec<_> = others.iter().filter(|r| !r.is_part()).cloned().collect();
+    let mut order: Vec<_> = others.iter().filter(|r| r.is_chat()).cloned().collect();
     order.sort_by_key(|r| std::cmp::Reverse(r.n_ctx().unwrap_or(0)));
     let mut freed = 0u32;
     let mut shrunk = Vec::new();
@@ -435,17 +517,19 @@ impl ModelManager {
     pub fn insert(&mut self, built: Built) {
         let n_ctx = match &built.loaded {
             Loaded::Whole(model) => model.info().n_ctx,
+            Loaded::Embedding(model) => Some(model.max_input_tokens()),
             Loaded::Part(_) => None,
         };
         let slice = match &built.loaded {
             Loaded::Part(slice) => Some(slice.clone()),
-            Loaded::Whole(_) => None,
+            Loaded::Whole(_) | Loaded::Embedding(_) => None,
         };
         self.next_seq += 1;
         let resident = Resident {
             key: built.key.clone(),
             path: built.path,
             range: built.range,
+            kind: built.kind,
             n_ctx: AtomicU32::new(n_ctx.unwrap_or(0)),
             loaded_n_ctx: n_ctx.unwrap_or(0),
             memory_mb: AtomicU32::new(built.memory_mb.unwrap_or(0)),
@@ -508,13 +592,14 @@ impl ModelManager {
         self.load_part_as(&key_for(path), path, range).await
     }
 
-    /// The resident under `key`; with no key, the node's only whole (chat)
-    /// model, None when it holds none or several (R1.4).
+    /// The resident under `key`; with no key, the node's only whole chat
+    /// model, None when it holds none or several (R1.4). Embedding models
+    /// are always named.
     pub fn resident(&self, key: Option<&str>) -> Option<Arc<Resident>> {
         match key {
             Some(key) => self.residents.get(key).cloned(),
             None => {
-                let mut whole = self.residents.values().filter(|r| !r.is_part());
+                let mut whole = self.residents.values().filter(|r| r.is_chat());
                 match (whole.next(), whole.next()) {
                     (Some(only), None) => Some(only.clone()),
                     _ => None,
@@ -541,10 +626,13 @@ impl ModelManager {
         all
     }
 
+    /// The most recently loaded chat model (or pool part, unless
+    /// `whole_only`): what the single-model fields old backends read
+    /// describe. Embedding models are never one of them.
     fn latest(&self, whole_only: bool) -> Option<&Arc<Resident>> {
         self.residents
             .values()
-            .filter(|r| !whole_only || !r.is_part())
+            .filter(|r| r.kind == ModelKind::Chat && (!whole_only || !r.is_part()))
             .max_by_key(|r| r.seq)
     }
 

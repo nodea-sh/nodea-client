@@ -405,15 +405,15 @@ async fn without_nodea_and_without_a_route_the_answer_is_503() {
 #[tokio::test]
 async fn other_paths_answer_404_behind_the_token() {
     let l = local(true).await;
-    let embeddings = format!("{}/embeddings", l.base);
+    let completions = format!("{}/completions", l.base);
     let r = reqwest::Client::new()
-        .get(&embeddings)
+        .get(&completions)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 401);
     let r = reqwest::Client::new()
-        .get(&embeddings)
+        .get(&completions)
         .bearer_auth(TOKEN)
         .send()
         .await
@@ -588,4 +588,207 @@ async fn leaving_private_mode_sends_requests_through_nodea_again() {
     });
     nodea_answers(&mut l, served(&["ok"])).await;
     assert_eq!(call.await.unwrap().status(), 200);
+}
+
+// POST /v1/embeddings (embeddings R9): the same gates, then one answer.
+
+fn embed_url(l: &Local) -> String {
+    l.url.replace("/chat/completions", "/embeddings")
+}
+
+/// Play nodea for an embeddings request: take the next LocalEmbeddingRequest
+/// and answer it with `event`.
+async fn nodea_embeds(
+    l: &mut Local,
+    event: nodea_node::proto::local_embedding_event::Event,
+) -> nodea_node::proto::LocalEmbeddingRequest {
+    let req = loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), l.rx.recv())
+            .await
+            .expect("a LocalEmbeddingRequest")
+            .unwrap();
+        if let Some(Msg::LocalEmbeddingRequest(r)) = m.msg {
+            break r;
+        }
+    };
+    l.rt.handle(P2pMessage::LocalEmbeddingEvent(
+        nodea_node::proto::LocalEmbeddingEvent {
+            request_id: req.request_id.clone(),
+            event: Some(event),
+        },
+    ))
+    .await;
+    req
+}
+
+fn embedded(vectors: &[&[f32]]) -> nodea_node::proto::local_embedding_event::Event {
+    nodea_node::proto::local_embedding_event::Event::Result(nodea_node::proto::EmbeddingResult {
+        data: vectors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| nodea_node::proto::Embedding {
+                index: i as u32,
+                values: v.to_vec(),
+            })
+            .collect(),
+        usage: Some(Usage {
+            prompt_tokens: 6,
+            completion_tokens: 0,
+        }),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn embed_requests_check_the_token_and_the_body() {
+    let l = local(true).await;
+    let url = embed_url(&l);
+    let r = post(&url, None)
+        .json(&json!({"model": "e", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = post(&url, Some(TOKEN))
+        .json(&json!({"model": "e"}))
+        .send()
+        .await
+        .unwrap();
+    let (status, e) = error_of(r).await;
+    assert_eq!((status, e["param"].as_str()), (400, Some("input")));
+    assert_eq!(e["code"], "missing_required_parameter");
+}
+
+#[tokio::test]
+async fn embed_requests_without_a_route_go_through_nodea() {
+    let mut l = local(true).await;
+    let url = embed_url(&l);
+    let call = tokio::spawn(async move {
+        post(&url, Some(TOKEN))
+            .json(&json!({"model": "minilm", "input": ["a", "b"]}))
+            .send()
+            .await
+            .unwrap()
+    });
+    let req = nodea_embeds(&mut l, embedded(&[&[0.6, 0.8], &[1.0, 0.0]])).await;
+    assert_eq!(req.fallback_reason, "p2p_off");
+    let sent: Value = serde_json::from_slice(&req.body).unwrap();
+    assert_eq!(sent["input"], json!(["a", "b"]));
+
+    let r = call.await.unwrap();
+    assert_eq!(r.status(), 200);
+    let answer: Value = r.json().await.unwrap();
+    assert_eq!(answer["object"], "list");
+    assert_eq!(answer["model"], "minilm");
+    assert_eq!(answer["data"][1]["index"], 1);
+    let first: Vec<f64> = serde_json::from_value(answer["data"][0]["embedding"].clone()).unwrap();
+    assert!((first[0] - 0.6).abs() < 1e-6 && (first[1] - 0.8).abs() < 1e-6);
+    assert_eq!(answer["usage"]["prompt_tokens"], 6);
+    assert_eq!(answer["usage"]["total_tokens"], 6);
+}
+
+#[tokio::test]
+async fn embed_answers_in_base64_when_asked() {
+    use base64::Engine;
+    let mut l = local(true).await;
+    let url = embed_url(&l);
+    let call = tokio::spawn(async move {
+        post(&url, Some(TOKEN))
+            .json(&json!({"model": "minilm", "input": "a", "encoding_format": "base64"}))
+            .send()
+            .await
+            .unwrap()
+    });
+    nodea_embeds(&mut l, embedded(&[&[0.5, -1.0]])).await;
+    let answer: Value = call.await.unwrap().json().await.unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(answer["data"][0]["embedding"].as_str().unwrap())
+        .unwrap();
+    let floats: Vec<f32> = bytes
+        .chunks(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(floats, vec![0.5, -1.0]);
+}
+
+#[tokio::test]
+async fn embed_refusals_and_failures_keep_the_public_api_shape() {
+    let mut l = local(true).await;
+    for (event, status, code, param) in [
+        (
+            nodea_node::proto::local_embedding_event::Event::Refused(LocalChatRefused {
+                status: 404,
+                message: "The model 'x' does not exist.".into(),
+                code: Some("model_not_found".into()),
+                param: Some("model".into()),
+                ..Default::default()
+            }),
+            404,
+            "model_not_found",
+            Some("model"),
+        ),
+        (
+            nodea_node::proto::local_embedding_event::Event::Result(
+                nodea_node::proto::EmbeddingResult {
+                    error: Some("input 1 is too long".into()),
+                    error_code: Some("input_too_long".into()),
+                    error_index: Some(1),
+                    ..Default::default()
+                },
+            ),
+            400,
+            "input_too_long",
+            Some("input[1]"),
+        ),
+    ] {
+        let url = embed_url(&l);
+        let call = tokio::spawn(async move {
+            post(&url, Some(TOKEN))
+                .json(&json!({"model": "x", "input": ["a", "b"]}))
+                .send()
+                .await
+                .unwrap()
+        });
+        nodea_embeds(&mut l, event).await;
+        let (s, e) = error_of(call.await.unwrap()).await;
+        assert_eq!(s, status);
+        assert_eq!(e["code"], code);
+        assert_eq!(e["param"].as_str(), param);
+    }
+}
+
+#[tokio::test]
+async fn embed_without_nodea_and_without_a_route_is_503() {
+    let l = local(false).await;
+    let r = post(&embed_url(&l), Some(TOKEN))
+        .json(&json!({"model": "e", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    let (status, e) = error_of(r).await;
+    assert_eq!((status, e["code"].as_str()), (503, Some("no_route")));
+}
+
+#[tokio::test]
+async fn embed_in_private_mode_is_refused_and_never_sent_to_nodea() {
+    let mut l = local(true).await;
+    l.rt.handle(P2pMessage::OrgPolicy(nodea_node::proto::OrgPolicy {
+        private_data_plane: true,
+        ..Default::default()
+    }))
+    .await;
+    let r = post(&embed_url(&l), Some(TOKEN))
+        .json(&json!({"model": "e", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    let (status, e) = error_of(r).await;
+    assert_eq!(
+        (status, e["code"].as_str()),
+        (503, Some("private_route_unavailable"))
+    );
+    assert_eq!(l.rt.private_refusals_last_hour(), 1);
+    while let Ok(m) = l.rx.try_recv() {
+        assert!(!matches!(m.msg, Some(Msg::LocalEmbeddingRequest(_))));
+    }
 }

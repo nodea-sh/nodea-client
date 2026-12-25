@@ -13,10 +13,10 @@
 use crate::model_manager::{ChatTurn, GenerationOptions};
 use crate::openai_request::{chat_turns, generation_options};
 use crate::proto::{
-    stream_events_response, DeviceCert, DiscoveryKey, LeaseWithdraw, LoadShard, LocalChatEvent,
-    LocalModels, OrgPolicy, P2pTestCommand, PeerCandidates, PeerRevocations, PoolLinks,
-    PoolPlacement, PoolRole, ProbeRequest, PunchRequest, RelaySession, RouteLease, StageForward,
-    StageTransport, StreamEventsResponse,
+    stream_events_response, DeviceCert, DiscoveryKey, EmbeddingRequest, LeaseWithdraw, LoadShard,
+    LocalChatEvent, LocalEmbeddingEvent, LocalModels, OrgPolicy, P2pTestCommand, PeerCandidates,
+    PeerRevocations, PoolLinks, PoolPlacement, PoolRole, ProbeRequest, PunchRequest, RelaySession,
+    RouteLease, StageForward, StageTransport, StreamEventsResponse,
 };
 
 /// A backend instruction, with the request id it applies to.
@@ -59,6 +59,12 @@ pub enum ServerAction {
     StageForward(Box<StageForward>),
     /// The pooled request is over; drop its stage session.
     EndStage { request_id: String },
+    /// Embed the inputs with the resident embedding model `model_key`, and
+    /// answer one EmbeddingResult with this request id.
+    Embed {
+        request_id: String,
+        request: EmbeddingRequest,
+    },
     /// Stop generating for this request; its client went away.
     Cancel { request_id: String },
     /// Free the model under `model_key`, or with None every model, and stay
@@ -101,6 +107,10 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
             model_ref: load_model.model_ref,
             model_key: load_model.model_key,
             keep_others: load_model.keep_others.unwrap_or(false),
+        },
+        Some(stream_events_response::Msg::EmbeddingRequest(request)) => ServerAction::Embed {
+            request_id,
+            request,
         },
         Some(stream_events_response::Msg::CancelGeneration(_)) => {
             ServerAction::Cancel { request_id }
@@ -151,6 +161,9 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         Some(stream_events_response::Msg::LocalChatEvent(event)) => {
             ServerAction::P2p(P2pMessage::LocalChatEvent(event))
         }
+        Some(stream_events_response::Msg::LocalEmbeddingEvent(event)) => {
+            ServerAction::P2p(P2pMessage::LocalEmbeddingEvent(event))
+        }
         Some(stream_events_response::Msg::LocalModels(models)) => {
             ServerAction::P2p(P2pMessage::LocalModels(models))
         }
@@ -190,6 +203,8 @@ pub enum P2pMessage {
     /// P2P project 2 §4.5: nodea's answer to a local endpoint request it
     /// serves.
     LocalChatEvent(LocalChatEvent),
+    /// Nodea's answer to a local endpoint embeddings request it serves.
+    LocalEmbeddingEvent(LocalEmbeddingEvent),
     /// Nodea's answer to the local endpoint's GET /openai/v1/models.
     LocalModels(LocalModels),
     /// P2P project 2 §5.2: the org's private-mode policy.

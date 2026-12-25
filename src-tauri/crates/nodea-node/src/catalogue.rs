@@ -133,13 +133,18 @@ pub fn resident(manager: &crate::model_manager::ModelManager, cache_dir: &Path) 
                 model_key: key_of(r)?,
                 model_ref: manager.model_ref(r.key()).unwrap_or_default().to_string(),
                 n_ctx: r.n_ctx().unwrap_or_default(),
-                kind: "chat".to_string(),
+                kind: r.kind().as_str().to_string(),
                 memory_mb: r.memory_mb().unwrap_or_default(),
             })
         })
         .collect();
     Resident {
-        model_ref: residents.last().and_then(|r| key_of(r)),
+        // Old backends know chat models only.
+        model_ref: residents
+            .iter()
+            .rev()
+            .find(|r| r.kind() == nodea_inference::ModelKind::Chat)
+            .and_then(|r| key_of(r)),
         n_ctx: manager.loaded_n_ctx(),
         models,
     }

@@ -20,8 +20,8 @@ use axum::routing::{any, get, post};
 use axum::Router;
 use nodea_inference::openai_request::{self, Parsed};
 use nodea_inference::openai_response::{
-    openai_error, Accumulator, Completion, ErrorResponse, Event, Events, Failure, StreamStep,
-    StreamWriter, IGNORED_PARAMS_HEADER,
+    failure_response, openai_error, Accumulator, Completion, ErrorResponse, Event, Events, Failure,
+    StreamStep, StreamWriter, IGNORED_PARAMS_HEADER,
 };
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -97,6 +97,7 @@ pub async fn serve(
 ) -> Result<(), String> {
     let app = Router::new()
         .route("/openai/v1/chat/completions", post(chat_completions))
+        .route("/openai/v1/embeddings", post(embeddings))
         .route("/openai/v1/models", get(list_models))
         // A model ref has slashes (org/repo:quant), sent raw or as %2F.
         .route("/openai/v1/models/*model", get(retrieve_model))
@@ -199,7 +200,7 @@ async fn not_found(State(api): State<Arc<LocalApi>>, headers: HeaderMap) -> Resp
     }
     error_response(openai_error(
         404,
-        "The local API serves POST /openai/v1/chat/completions and GET /openai/v1/models only.",
+        "The local API serves POST /openai/v1/chat/completions, POST /openai/v1/embeddings and GET /openai/v1/models only.",
         None,
         Some("not_found"),
     ))
@@ -324,6 +325,131 @@ async fn chat_completions(
     })
 }
 
+/// `POST /v1/embeddings`: checked as the public API checks it, then sent
+/// direct on the model's lease (`embed/1`), or through nodea when no device
+/// takes it. One answer, never a stream.
+async fn embeddings(State(api): State<Arc<LocalApi>>, headers: HeaderMap, body: Bytes) -> Response {
+    use crate::p2p::RoutedEmbedding;
+    use crate::proto::local_embedding_event::Event as Answer;
+    use nodea_inference::openai_embeddings;
+    let expected = api.token.read().unwrap().clone();
+    if let Err(e) = check_token(&headers, &expected).and_then(|_| check_origin(&headers, api.port))
+    {
+        return error_response(e);
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return error_response(openai_error(
+            413,
+            "The request body is too large.",
+            None,
+            None,
+        ));
+    }
+    let parsed = match openai_embeddings::parse_body(&body) {
+        Ok(p) => p,
+        Err(r) => {
+            return error_response(openai_error(
+                400,
+                &r.message,
+                r.param.as_deref(),
+                r.code.as_deref(),
+            ))
+        }
+    };
+    api.count();
+    let request = crate::proto::EmbeddingRequest {
+        model_key: parsed.model.clone(),
+        inputs: parsed.inputs.clone(),
+        dimensions: parsed.dimensions,
+    };
+    let answered = |result: crate::proto::EmbeddingResult| {
+        if result.error.is_some() {
+            let (status, message, param, code) = openai_embeddings::failure(&result);
+            error_response(openai_error(
+                status,
+                &message,
+                param.as_deref(),
+                code.as_deref(),
+            ))
+        } else {
+            json(
+                StatusCode::OK,
+                &openai_embeddings::response(&result, &parsed.model, parsed.encoding),
+            )
+        }
+    };
+    let failed = || {
+        error_response(failure_response(&Failure {
+            kind: "node_error",
+            message: "The device serving this model failed during the request.".into(),
+            code: None,
+        }))
+    };
+    let started = Instant::now();
+    let reason = match api.p2p.route_embedding(&parsed.model, &request).await {
+        RoutedEmbedding::Served { provider, result } => {
+            eprintln!(
+                "[local api] embeddings served by {provider} in {} ms",
+                started.elapsed().as_millis()
+            );
+            return answered(result);
+        }
+        RoutedEmbedding::Failed(reason) => {
+            eprintln!("[local api] the embeddings provider failed ({reason})");
+            return failed();
+        }
+        RoutedEmbedding::Refused(r) => {
+            return error_response(openai_error(400, &r.message, Some(r.param), Some(r.code)))
+        }
+        RoutedEmbedding::Fallback(reason) => reason,
+    };
+    // Private mode (§4.5): never a path where nodea reads content.
+    if api.p2p.private() {
+        eprintln!("[local api] no direct route for embeddings ({reason}): private mode, refused");
+        api.p2p.note_private_refusal();
+        return error_response(openai_error(
+            503,
+            PRIVATE_ROUTE_UNAVAILABLE_MESSAGE,
+            None,
+            Some("private_route_unavailable"),
+        ));
+    }
+    eprintln!("[local api] no direct route for embeddings ({reason}): through nodea");
+    let Some(mut relayed) = api.p2p.embed_through_nodea(body.to_vec(), &reason) else {
+        return error_response(openai_error(
+            503,
+            "No device on this network can serve this model and nodea is not reachable.",
+            None,
+            Some("no_route"),
+        ));
+    };
+    match relayed.answer().await {
+        Some(Answer::Result(result)) => answered(result),
+        Some(Answer::Refused(r)) => {
+            let mut e = openai_error(
+                r.status as u16,
+                &r.message,
+                r.param.as_deref(),
+                r.code.as_deref(),
+            );
+            if !r.error_type.is_empty() {
+                e.body["error"]["type"] = r.error_type.into();
+            }
+            e.retry_after = match r.retry_after.as_str() {
+                "1" => Some("1"),
+                "5" => Some("5"),
+                _ => None,
+            };
+            error_response(e)
+        }
+        None => error_response(failure_response(&Failure {
+            kind: "node_error",
+            message: "The connection to nodea was lost during the request.".into(),
+            code: None,
+        })),
+    }
+}
+
 /// The answer when "Direct only" leaves a request no device could take (§4.5).
 pub const PRIVATE_ROUTE_UNAVAILABLE_MESSAGE: &str =
     "Your organization allows direct requests only, and no device on this network could take this one.";
@@ -401,6 +527,7 @@ impl Answer {
                 Routed::Failed(reason) => {
                     eprintln!("[local api] the provider failed after {ms} ms ({reason})")
                 }
+                Routed::Refused(r) => eprintln!("[local api] refused from the lease ({})", r.code),
             }
             let _ = tx.send(Direct::Over(routed));
         });
@@ -429,6 +556,15 @@ impl Answer {
                     Some(Direct::Over(Routed::Served { .. })) => {
                         self.over = true;
                         self.pending.extend(self.events.end());
+                    }
+                    Some(Direct::Over(Routed::Refused(r))) => {
+                        self.over = true;
+                        return Some(Step::Refused(openai_error(
+                            400,
+                            &r.message,
+                            Some(r.param),
+                            Some(r.code),
+                        )));
                     }
                     // Private mode (§4.5): never a path where nodea reads content.
                     Some(Direct::Over(Routed::Fallback(_))) if self.p2p.private() => {

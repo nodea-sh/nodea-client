@@ -861,6 +861,19 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "crates/nodea-node/tests/infer_tests.rs (multi_model)",
         ],
     ),
+    // Embedding models load next to chat models and answer EmbeddingRequest
+    // with vectors that match the reference; the node serves them on gRPC,
+    // embed/1 and its local API.
+    (
+        "embeddings_v1",
+        &[
+            "contract_embeddings::embedding_vectors_match_the_reference",
+            "contract_embeddings::embedding_alone_or_in_a_batch_is_the_same",
+            "contract_embeddings::embedding_an_overlong_input_is_refused_with_its_index",
+            "crates/nodea-node/tests/model_manager_tests.rs (embed)",
+            "crates/nodea-node/tests/node_tests.rs (embed)",
+        ],
+    ),
     // The backend routes architectures beyond the previous engine's list only
     // to nodes that report this.
     (

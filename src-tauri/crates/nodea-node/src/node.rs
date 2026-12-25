@@ -68,6 +68,13 @@ impl NodeCore {
             }),
             self.generations.clone(),
         );
+        p2p.serve_embeddings(
+            Arc::new(crate::infer::ModelGenerator {
+                model_manager: self.model_manager.clone(),
+                cache_dir: (*self.model_cache_dir).clone(),
+            }),
+            self.generations.clone(),
+        );
         self.p2p = p2p;
         self
     }
@@ -142,6 +149,24 @@ pub async fn handle_message<E: NodeEvents>(
     // P2P project 2 §5.2: an org whose policy turns the public API off has
     // its devices serve none of it, even if nodea dispatched some.
     if core.p2p.policy().public_api_disabled {
+        if let ServerAction::Embed { request_id, .. } = &action {
+            let result = wire::embedding_result(
+                request_id,
+                Err(nodea_inference::EmbedError {
+                    code: "public_api_disabled",
+                    message: "Your organization turned the public API off for its devices.".into(),
+                    index: None,
+                }),
+            );
+            let _ = tx
+                .send(StreamEventsRequest {
+                    msg: Some(stream_events_request::Msg::EmbeddingResult(result)),
+                    user_id: String::new(),
+                    device_id: device_id.to_string(),
+                })
+                .await;
+            return;
+        }
         if let ServerAction::Generate { request_id, .. } | ServerAction::Stage { request_id, .. } =
             &action
         {
@@ -223,6 +248,32 @@ pub async fn handle_message<E: NodeEvents>(
                     // to everyone but whoever had the node's console open.
                     send_generation_error(&tx, &device_id, &request_id, &e).await;
                 }
+            });
+        }
+        ServerAction::Embed {
+            request_id,
+            request,
+        } => {
+            events
+                .log(
+                    "EmbeddingRequest",
+                    &format!(
+                        "EmbeddingRequest for {} with {} input(s)",
+                        request.model_key,
+                        request.inputs.len()
+                    ),
+                )
+                .await;
+            let (core, tx, device_id) = (core.clone(), tx.clone(), device_id.to_string());
+            tokio::spawn(async move {
+                let result = handle_embedding(&core, &request_id, request).await;
+                let _ = tx
+                    .send(StreamEventsRequest {
+                        msg: Some(stream_events_request::Msg::EmbeddingResult(result)),
+                        user_id: String::new(),
+                        device_id,
+                    })
+                    .await;
             });
         }
         ServerAction::Cancel { request_id } => {
@@ -367,6 +418,46 @@ async fn send_generation_error(
     if let Err(e) = tx.send(request).await {
         eprintln!("Could not report generation error to the backend: {}", e);
     }
+}
+
+/// Embed `request`'s inputs with the resident it names. The node lock only
+/// to find the model; the embedding holds that model's own lock (ADR-001).
+pub async fn handle_embedding(
+    core: &NodeCore,
+    request_id: &str,
+    request: crate::proto::EmbeddingRequest,
+) -> crate::proto::EmbeddingResult {
+    let not_loaded = |message: String| {
+        wire::embedding_result(
+            request_id,
+            Err(nodea_inference::EmbedError {
+                code: MODEL_NOT_LOADED,
+                message,
+                index: None,
+            }),
+        )
+    };
+    let resident = core
+        .model_manager
+        .lock()
+        .await
+        .resident(Some(&request.model_key));
+    let Some(resident) = resident else {
+        return not_loaded(format!(
+            "Model {} is not loaded on this node",
+            request.model_key
+        ));
+    };
+    // Tracked like a generation, so a reload of this model waits for it.
+    if core.generations.begin(request_id).await.is_none()
+        || !core.generations.attach(request_id, resident.key()).await
+    {
+        core.generations.finish(request_id).await;
+        return not_loaded("Node is switching models; retry on another node".to_string());
+    }
+    let outcome = resident.embed(request.inputs, request.dimensions).await;
+    core.generations.finish(request_id).await;
+    wire::embedding_result(request_id, outcome)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -124,6 +124,9 @@ fn every_case_is_refused_or_built_as_the_public_api_does() {
     assert!(cases.len() >= 90, "the table has its cases");
     let mut failures = Vec::new();
     for (case, body) in cases.iter().zip(&bodies) {
+        if case["endpoint"] == "embeddings" {
+            continue;
+        }
         let name = case["name"].as_str().unwrap();
         let caps: Vec<&str> = case["capabilities"]
             .as_array()
@@ -147,6 +150,51 @@ fn every_case_is_refused_or_built_as_the_public_api_does() {
                 "{name}:\n  expected {}\n  got      {got}",
                 case["expect"]
             ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Embedding cases the node cannot decide: they need the model registry (the
+/// model's kind, its allowed `dimensions`), which only nodea has. The
+/// provider still refuses a `dimensions` above the model's size.
+const EMBED_CASES_NEEDING_THE_REGISTRY: &[&str] = &[
+    "embeddings_chat_model",
+    "embeddings_dimensions_not_allowed",
+    "embeddings_dimensions_fixed_model",
+];
+
+#[test]
+fn every_embedding_case_is_refused_or_read_as_the_public_api_does() {
+    use nodea_inference::openai_embeddings::{self, Encoding};
+    let table: Value = serde_json::from_slice(&table_bytes()).unwrap();
+    let cases: Vec<&Value> = table["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["endpoint"] == "embeddings")
+        .collect();
+    assert!(cases.len() >= 30, "the table has its embedding cases");
+    let mut failures = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        if EMBED_CASES_NEEDING_THE_REGISTRY.contains(&name) {
+            continue;
+        }
+        let got = match openai_embeddings::parse_value(&case["body"]) {
+            Err(r) => json!({"error": {"message": r.message, "param": r.param, "code": r.code}}),
+            Ok(b) => json!({"ok": {
+                "model": b.model,
+                "inputs": b.inputs,
+                "encoding_format": match b.encoding {
+                    Encoding::Float => "float",
+                    Encoding::Base64 => "base64",
+                },
+                "dimensions": b.dimensions,
+            }}),
+        };
+        if got != case["expect"] {
+            failures.push(format!("{name}:\n  want {}\n  got  {got}", case["expect"]));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

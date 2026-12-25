@@ -266,6 +266,35 @@ impl Default for LoadOptions {
     }
 }
 
+/// What a model is for: chat completions, or embeddings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    #[default]
+    Chat,
+    Embedding,
+}
+
+impl ModelKind {
+    /// The name on the wire (`LoadedModel.kind`, the registry's `kind`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelKind::Chat => "chat",
+            ModelKind::Embedding => "embedding",
+        }
+    }
+
+    /// The kind a wire name means. Anything but "embedding", including an
+    /// empty string from an old backend, is chat.
+    pub fn from_wire(name: &str) -> Self {
+        if name == "embedding" {
+            ModelKind::Embedding
+        } else {
+            ModelKind::Chat
+        }
+    }
+}
+
 /// What a loaded model can tell us about itself. Fields an engine cannot
 /// report are `None`.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -280,6 +309,54 @@ pub struct ModelInfo {
     pub chat_format: Option<String>,
     pub supports_tools: bool,
     pub supports_thinking: bool,
+    pub kind: ModelKind,
+    /// The context the model was trained with (GGUF `<arch>.context_length`).
+    pub n_ctx_train: Option<u32>,
+    /// An embedding model's vector length.
+    pub n_embd_out: Option<u32>,
+    /// An embedding model's pooling: "mean", "cls", "last" or "none".
+    pub pooling: Option<String>,
+}
+
+/// Why an embeddings request failed. `code` is the wire's
+/// `EmbeddingResult.error_code`; `index` is the input it refers to, if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbedError {
+    pub code: &'static str,
+    pub message: String,
+    pub index: Option<u32>,
+}
+
+impl EmbedError {
+    pub fn invalid_input(message: impl Into<String>, index: Option<u32>) -> Self {
+        Self {
+            code: "invalid_input",
+            message: message.into(),
+            index,
+        }
+    }
+
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            code: "embedding_failed",
+            message: message.into(),
+            index: None,
+        }
+    }
+}
+
+impl std::fmt::Display for EmbedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The vectors for an embeddings request, in input order, and the tokens
+/// its inputs took.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Embeddings {
+    pub vectors: Vec<Vec<f32>>,
+    pub prompt_tokens: u32,
 }
 
 /// The prompt a request renders to, for debugging templates and tool calls.

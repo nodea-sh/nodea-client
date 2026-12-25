@@ -635,3 +635,133 @@ async fn multi_model_load_model_replaces_unless_keep_others_is_set() {
 
     core.model_manager.lock().await.unload_all();
 }
+
+/// The pinned test models `names`, linked into a fresh cache; their file
+/// names in that order.
+fn models_in_cache(test: &str, names: &[&str]) -> Option<(tempfile::TempDir, Vec<String>)> {
+    let cache = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for name in names {
+        let path = nodea_inference::test_models::get(name).unwrap().path();
+        if !path.exists() {
+            if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+                panic!("{name} model missing at {}", path.display());
+            }
+            eprintln!("SKIP {test}: {name} model not fetched");
+            return None;
+        }
+        let file_name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let dest = cache.path().join(&file_name);
+        if std::fs::hard_link(&path, &dest).is_err() {
+            std::fs::copy(&path, &dest).unwrap();
+        }
+        files.push(file_name);
+    }
+    Some((cache, files))
+}
+
+fn embedding_request(request_id: &str, model_key: &str, inputs: &[&str]) -> StreamEventsResponse {
+    StreamEventsResponse {
+        request_id: request_id.to_string(),
+        msg: Some(stream_events_response::Msg::EmbeddingRequest(
+            nodea_node::proto::EmbeddingRequest {
+                model_key: model_key.to_string(),
+                inputs: inputs.iter().map(|s| s.to_string()).collect(),
+                dimensions: None,
+            },
+        )),
+    }
+}
+
+async fn embedding_result(
+    rx: &mut mpsc::Receiver<StreamEventsRequest>,
+) -> nodea_node::proto::EmbeddingResult {
+    match next(rx).await {
+        stream_events_request::Msg::EmbeddingResult(result) => result,
+        other => panic!("expected an EmbeddingResult, got {other:?}"),
+    }
+}
+
+/// R9.1: an embedding model loads next to a chat model and is listed as
+/// kind "embedding"; an EmbeddingRequest for it is answered with one
+/// EmbeddingResult under the same request id; one for a chat model or an
+/// unknown key is refused; a chat request that names no model still goes to
+/// the one chat model.
+#[tokio::test(flavor = "multi_thread")]
+async fn embed_requests_are_answered_by_the_embedding_resident() {
+    let Some((cache, files)) = models_in_cache(
+        "embed_requests_are_answered_by_the_embedding_resident",
+        &["smoke", "embed_mean"],
+    ) else {
+        return;
+    };
+    let core = NodeCore::new(cache.path().to_path_buf());
+    let events = Recorder {
+        identity: true,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel(256);
+    const EMBED_REPO: &str = "second-state/All-MiniLM-L6-v2-Embedding-GGUF";
+
+    let loads = [
+        (&files[0], "bartowski/SmolLM2-135M-Instruct-GGUF", "smoke"),
+        (&files[1], EMBED_REPO, "embed"),
+    ];
+    let mut identity = None;
+    for (file, repo, key) in loads {
+        node::handle_message(&core, &events, &tx, DEVICE, add_model(file, repo, key)).await;
+        let statuses = load_statuses(&mut rx).await;
+        assert_eq!(statuses.last().unwrap().status, "ready", "{statuses:?}");
+        identity = Some(identity_keys(&mut rx).await);
+    }
+    let (keys, identity) = identity.unwrap();
+    assert_eq!(keys, ["smoke", "embed"]);
+    let embed = &identity.loaded_models[1];
+    assert_eq!(
+        (embed.kind.as_str(), embed.model_ref.as_str(), embed.n_ctx),
+        ("embedding", EMBED_REPO, 512)
+    );
+    assert!(embed.memory_mb > 0, "{embed:?}");
+    // What old backends read describes the chat model only.
+    assert_eq!(identity.loaded_model_ref.as_deref(), Some("smoke"));
+
+    node::handle_message(
+        &core,
+        &events,
+        &tx,
+        DEVICE,
+        embedding_request("emb-1", "embed", &["hello", "world"]),
+    )
+    .await;
+    let result = embedding_result(&mut rx).await;
+    assert_eq!(result.request_id, "emb-1");
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.data.len(), 2);
+    assert!(result
+        .data
+        .iter()
+        .enumerate()
+        .all(|(i, e)| e.index == i as u32 && e.values.len() == 384));
+    let usage = result.usage.unwrap();
+    assert!(usage.prompt_tokens > 0 && usage.completion_tokens == 0);
+
+    for (key, code) in [("smoke", "wrong_model_kind"), ("nope", "model_not_loaded")] {
+        node::handle_message(
+            &core,
+            &events,
+            &tx,
+            DEVICE,
+            embedding_request("emb-2", key, &["x"]),
+        )
+        .await;
+        let refused = embedding_result(&mut rx).await;
+        assert_eq!(refused.error_code.as_deref(), Some(code), "{key}");
+        assert!(refused.data.is_empty());
+    }
+
+    // A chat request naming no model: the embedding model is not a candidate.
+    node::handle_message(&core, &events, &tx, DEVICE, chat_with("unkeyed", None)).await;
+    assert!(outcome(&mut rx).await.is_ok());
+
+    core.model_manager.lock().await.unload();
+}

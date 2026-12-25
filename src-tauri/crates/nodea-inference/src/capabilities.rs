@@ -75,6 +75,11 @@ pub fn node_capabilities() -> Vec<String> {
         // in loaded_models. The backend uses none of it with a node that
         // does not report this.
         "multi_model_v1".to_string(),
+        // Loads embedding models (told apart by their GGUF header) next to
+        // chat models, answers EmbeddingRequest with EmbeddingResult, serves
+        // embed/1 and the local endpoint's /v1/embeddings. The backend sends
+        // no embedding model to a node that does not report this.
+        "embeddings_v1".to_string(),
     ]
 }
 
@@ -108,6 +113,7 @@ mod tests {
             "infer_direct_v1",
             "p2p_traversal_v1",
             "multi_model_v1",
+            "embeddings_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

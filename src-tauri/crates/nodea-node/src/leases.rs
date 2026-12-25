@@ -38,6 +38,18 @@ pub struct Lease {
     /// Ranked, primary first.
     pub units: Vec<Unit>,
     pub expires_at: Instant,
+    /// The model's kind, "chat" or "embedding"; empty from an older backend.
+    pub model_kind: String,
+    /// An embedding model's allowed `dimensions`; empty: its full size only.
+    pub matryoshka_dims: Vec<u32>,
+}
+
+/// A request the requester refuses itself, as the public API would (400).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    pub message: String,
+    pub param: &'static str,
+    pub code: &'static str,
 }
 
 impl Lease {
@@ -89,6 +101,58 @@ impl Lease {
             model_ref: msg.model_ref,
             units,
             expires_at: now + remaining.min(MAX_LEASE),
+            model_kind: msg.model_kind,
+            matryoshka_dims: msg.matryoshka_dims,
+        }
+    }
+
+    /// The refusal of a chat request on this lease: an embedding model's.
+    pub fn refuse_chat(&self) -> Option<Refusal> {
+        (self.model_kind == "embedding").then(|| Refusal {
+            message: format!(
+                "The model '{}' is an embedding model; it is served by /v1/embeddings.",
+                self.model_ref
+            ),
+            param: "model",
+            code: "model_kind_mismatch",
+        })
+    }
+
+    /// The refusal of an embeddings request on this lease: a model of
+    /// another kind, or `dimensions` the model does not allow. An empty kind
+    /// (an older backend) refuses nothing.
+    pub fn refuse_embedding(&self, dimensions: Option<u32>) -> Option<Refusal> {
+        let model = &self.model_ref;
+        match self.model_kind.as_str() {
+            "" => None,
+            "embedding" => {
+                let d = dimensions?;
+                let message = if self.matryoshka_dims.is_empty() {
+                    format!("The model '{model}' does not support 'dimensions'.")
+                } else if !self.matryoshka_dims.contains(&d) {
+                    let allowed: Vec<String> =
+                        self.matryoshka_dims.iter().map(u32::to_string).collect();
+                    format!(
+                        "'dimensions' must be one of {} for the model '{model}'",
+                        allowed.join(", ")
+                    )
+                } else {
+                    return None;
+                };
+                Some(Refusal {
+                    message,
+                    param: "dimensions",
+                    code: "invalid_value",
+                })
+            }
+            kind => Some(Refusal {
+                message: format!(
+                    "The model '{model}' is a {kind} model, not an embedding model; \
+                     it is served by /v1/chat/completions."
+                ),
+                param: "model",
+                code: "model_kind_mismatch",
+            }),
         }
     }
 }
@@ -217,6 +281,7 @@ mod tests {
                 })
                 .collect(),
             expires_at_ms: 0,
+            ..Default::default()
         }
     }
 
@@ -231,6 +296,67 @@ mod tests {
                     .collect()
             },
         )
+    }
+
+    fn kind_lease(kind: &str, dims: &[u32]) -> Lease {
+        let mut m = msg("l1", "m", &["a"]);
+        m.model_kind = kind.into();
+        m.matryoshka_dims = dims.to_vec();
+        Lease::from_msg(m, Duration::from_secs(60), Instant::now(), |_| vec![])
+    }
+
+    #[test]
+    fn an_embedding_lease_refuses_a_chat_request_and_a_chat_lease_an_embeddings_one() {
+        let chat_refused = kind_lease("embedding", &[]).refuse_chat().unwrap();
+        assert_eq!(
+            chat_refused.message,
+            "The model 'm' is an embedding model; it is served by /v1/embeddings."
+        );
+        assert_eq!(
+            (chat_refused.param, chat_refused.code),
+            ("model", "model_kind_mismatch")
+        );
+        assert_eq!(kind_lease("chat", &[]).refuse_chat(), None);
+
+        let embed_refused = kind_lease("chat", &[]).refuse_embedding(None).unwrap();
+        assert_eq!(
+            embed_refused.message,
+            "The model 'm' is a chat model, not an embedding model; \
+             it is served by /v1/chat/completions."
+        );
+        assert_eq!(
+            (embed_refused.param, embed_refused.code),
+            ("model", "model_kind_mismatch")
+        );
+    }
+
+    #[test]
+    fn an_embedding_lease_refuses_dimensions_the_model_does_not_allow() {
+        let lease = kind_lease("embedding", &[256, 768]);
+        assert_eq!(lease.refuse_embedding(None), None);
+        assert_eq!(lease.refuse_embedding(Some(256)), None);
+        let r = lease.refuse_embedding(Some(100)).unwrap();
+        assert_eq!(
+            r.message,
+            "'dimensions' must be one of 256, 768 for the model 'm'"
+        );
+        assert_eq!((r.param, r.code), ("dimensions", "invalid_value"));
+
+        let fixed = kind_lease("embedding", &[])
+            .refuse_embedding(Some(384))
+            .unwrap();
+        assert_eq!(
+            fixed.message,
+            "The model 'm' does not support 'dimensions'."
+        );
+        assert_eq!((fixed.param, fixed.code), ("dimensions", "invalid_value"));
+    }
+
+    #[test]
+    fn a_lease_from_an_older_backend_refuses_no_embed_or_chat_request() {
+        let lease = kind_lease("", &[]);
+        assert_eq!(lease.refuse_chat(), None);
+        assert_eq!(lease.refuse_embedding(Some(100)), None);
     }
 
     fn withdraw(lease_id: &str, model: &str, reason: &str) -> LeaseWithdraw {
