@@ -565,7 +565,7 @@ mod tests {
         assert!(is_oauth_callback("nodea://auth/callback?code=abc"));
         // Invitation and confirm-email links must still reach the frontend.
         assert!(!is_oauth_callback("nodea://invitation/some-token"));
-        assert!(!is_oauth_callback("https://app.getnodea.com/auth/callback"));
+        assert!(!is_oauth_callback("https://app.nodea.ai/auth/callback"));
     }
 
     // The guard only serialises these tests against each other; holding it

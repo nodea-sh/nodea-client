@@ -24,8 +24,8 @@ async function stubPasswordReset(page: Page) {
         return route.fulfill({ status: 410, json: { error: 'Invalid or expired password reset link' } })
       }
       return request.method() === 'GET'
-        ? route.fulfill({ json: { email: 'person@getnodea.com' } })
-        : route.fulfill({ json: { message: 'Password updated', email: 'person@getnodea.com' } })
+        ? route.fulfill({ json: { email: 'person@nodea.ai' } })
+        : route.fulfill({ json: { message: 'Password updated', email: 'person@nodea.ai' } })
     }
   )
   return requests
@@ -36,24 +36,24 @@ test.describe('Forgot password', () => {
     const requests = await stubPasswordReset(page)
 
     await page.goto('/login')
-    await page.fill('#email', 'person@getnodea.com')
+    await page.fill('#email', 'person@nodea.ai')
     await page.getByRole('link', { name: /forgot password/i }).click()
 
     await expect(page).toHaveURL(/\/forgot-password$/)
-    await expect(page.locator('#email')).toHaveValue('person@getnodea.com')
+    await expect(page.locator('#email')).toHaveValue('person@nodea.ai')
     await page.getByRole('button', { name: /send reset link/i }).click()
 
     await expect(page.getByRole('status')).toContainText(/if an account exists for/i)
     expect(requests).toHaveLength(1)
     expect(requests[0].method()).toBe('POST')
-    expect(requests[0].postDataJSON()).toEqual({ email: 'person@getnodea.com', client: 'desktop' })
+    expect(requests[0].postDataJSON()).toEqual({ email: 'person@nodea.ai', client: 'desktop' })
   })
 
   test('sets a new password and lands on sign in with the email filled in', async ({ page }) => {
     const requests = await stubPasswordReset(page)
 
     await page.goto(`/reset-password/${GOOD_TOKEN}`)
-    await expect(page.getByText('person@getnodea.com')).toBeVisible()
+    await expect(page.getByText('person@nodea.ai')).toBeVisible()
 
     // Refused before anything is sent, so the link is not spent.
     await page.getByLabel('New password', { exact: true }).fill('short')
@@ -72,7 +72,7 @@ test.describe('Forgot password', () => {
 
     await expect(page).toHaveURL(/\/login$/)
     await expect(page.getByRole('status')).toContainText(/your password was changed/i)
-    await expect(page.locator('#email')).toHaveValue('person@getnodea.com')
+    await expect(page.locator('#email')).toHaveValue('person@nodea.ai')
     const reset = requests.find((r) => r.method() === 'POST')!
     expect(reset.postDataJSON()).toEqual({ password: 'newpass123' })
   })
