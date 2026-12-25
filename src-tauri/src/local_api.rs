@@ -136,7 +136,7 @@ impl LocalApiService {
         let port = running.as_ref().map(|r| r.api.port());
         LocalApiView {
             enabled,
-            url: port.map(|p| format!("http://127.0.0.1:{p}/v1")),
+            url: port.map(|p| format!("http://127.0.0.1:{p}/openai/v1")),
             port,
             token: if enabled {
                 self.token.current().ok().flatten()
@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(on.port, Some(port));
         assert_eq!(
             on.url.as_deref(),
-            Some(&*format!("http://127.0.0.1:{port}/v1"))
+            Some(&*format!("http://127.0.0.1:{port}/openai/v1"))
         );
         let token = on.token.clone().unwrap();
         assert!(token.starts_with("nodea_local_"));
@@ -340,7 +340,7 @@ mod tests {
             .await
             .unwrap();
         let request = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+            "POST /openai/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
              Authorization: Bearer {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         );
         c.write_all(request.as_bytes()).await.unwrap();

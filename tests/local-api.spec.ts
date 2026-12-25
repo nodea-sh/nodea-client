@@ -35,13 +35,13 @@ test.describe('Local API', () => {
     await page.goto('/settings?demo=true')
     await page.getByRole('switch', { name: 'Local API' }).click()
     await expect(page.getByRole('switch', { name: 'Local API' })).toHaveAttribute('aria-checked', 'true')
-    await expect(page.getByTestId('local-api-url')).toHaveText('http://127.0.0.1:47615/v1')
+    await expect(page.getByTestId('local-api-url')).toHaveText('http://127.0.0.1:47615/openai/v1')
     const token = page.getByTestId('local-api-token')
     await expect(token).toHaveText('nodea_local_…1f9a')
 
     let dialog = await openSnippets(page)
     const snippet = page.getByTestId('local-api-snippet')
-    await expect(snippet).toContainText('base_url="http://127.0.0.1:47615/v1"')
+    await expect(snippet).toContainText('base_url="http://127.0.0.1:47615/openai/v1"')
     // Masked in the snippet too until Show.
     await expect(snippet).toContainText('api_key="nodea_local_…1f9a"')
     await page.keyboard.press('Escape')
@@ -55,7 +55,7 @@ test.describe('Local API', () => {
     await expect(snippet).toContainText('api_key="nodea_local_demo0001token1f9a"')
     await expect(dialog.getByRole('tab', { name: 'Python' })).toHaveAttribute('aria-selected', 'true')
     for (const [tab, text] of [
-      ['JavaScript', 'baseURL: "http://127.0.0.1:47615/v1"'],
+      ['JavaScript', 'baseURL: "http://127.0.0.1:47615/openai/v1"'],
       ['Environment', 'export OPENAI_API_KEY="nodea_local_demo0001token1f9a"'],
       ['curl', 'Authorization: Bearer nodea_local_demo0001token1f9a'],
     ]) {
@@ -81,7 +81,7 @@ test.describe('Local API', () => {
 
     await section(page).getByRole('button', { name: 'Copy URL' }).click()
     await expect(section(page).getByRole('button', { name: 'Copied' })).toBeVisible()
-    expect(await clipboard()).toBe('http://127.0.0.1:47615/v1')
+    expect(await clipboard()).toBe('http://127.0.0.1:47615/openai/v1')
 
     await section(page).getByRole('button', { name: 'Copy token' }).click()
     await expect(section(page).getByRole('button', { name: 'Copy URL' })).toBeVisible()

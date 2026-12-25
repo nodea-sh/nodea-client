@@ -71,7 +71,10 @@ fn show_local_token(dir: &std::path::Path, extra: &[&str]) -> String {
 fn show_local_token_prints_the_url_and_a_lasting_token_and_exits() {
     let dir = tempfile::tempdir().unwrap();
     let first = show_local_token(dir.path(), &["--local-endpoint-port", "4891"]);
-    assert!(first.contains("url: http://127.0.0.1:4891/v1"), "{first}");
+    assert!(
+        first.contains("url: http://127.0.0.1:4891/openai/v1"),
+        "{first}"
+    );
     let token = first
         .lines()
         .find_map(|l| l.strip_prefix("token: "))
