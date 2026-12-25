@@ -61,7 +61,7 @@ test.describe('Login Page', () => {
     // handler and the redirect without a Supabase project or a backend.
     await page.goto('/login?demo=true')
 
-    await page.fill('#email', 'demo@getnodea.com')
+    await page.fill('#email', 'demo@nodea.ai')
     await page.fill('#password', 'whatever')
     await page.click('button[type="submit"]')
 

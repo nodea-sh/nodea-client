@@ -138,7 +138,7 @@ describe('demo mode outside development builds', () => {
 
     expect(invoke).toHaveBeenCalledWith('auto_login')
     expect(screen.queryByText('Demo User')).toBeNull()
-    expect(screen.queryByText('demo@getnodea.com')).toBeNull()
+    expect(screen.queryByText('demo@nodea.ai')).toBeNull()
     expect(accountButton().textContent).toContain('Ada Lovelace')
   })
 })

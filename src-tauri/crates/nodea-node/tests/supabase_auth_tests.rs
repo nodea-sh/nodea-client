@@ -97,7 +97,7 @@ fn login(url: &str) -> PasswordLogin {
     PasswordLogin {
         supabase_url: format!("{url}/"),
         anon_key: "anon-key".into(),
-        email: "demo+maya@getnodea.com".into(),
+        email: "demo+maya@nodea.ai".into(),
         password: "s3cret".into(),
     }
 }
@@ -133,7 +133,7 @@ async fn with_no_session_it_signs_in_with_the_password_and_keeps_the_session() {
     assert_eq!(m.grants, ["password"]);
     assert_eq!(
         m.bodies[0],
-        json!({"email": "demo+maya@getnodea.com", "password": "s3cret"})
+        json!({"email": "demo+maya@nodea.ai", "password": "s3cret"})
     );
     assert_eq!(m.apikeys[0], "anon-key");
     let kept: Value = serde_json::from_slice(&store(&dir).load().unwrap().unwrap()).unwrap();

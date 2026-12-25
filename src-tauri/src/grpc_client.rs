@@ -447,7 +447,7 @@ pub async fn connect_and_stream_with_server(
         Err(e) if is_device_limit_error(&e) => {
             // The org has hit its plan's device limit - retrying won't help,
             // so this is surfaced as a distinct, non-retryable status.
-            let error_msg = "You've reached the device limit for your plan. Contact hello@getnodea.com to increase it.".to_string();
+            let error_msg = "You've reached the device limit for your plan. Contact hello@nodea.ai to increase it.".to_string();
             log_connection_error(&state, &app_handle, "Device Limit Reached", &error_msg).await;
             set_connection_status(
                 &state,

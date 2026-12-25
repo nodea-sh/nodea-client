@@ -251,7 +251,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Auto-login for demo mode with mock organization data
       setUser({
         uuid: 'demo-user-uuid',
-        email: 'demo@getnodea.com',
+        email: 'demo@nodea.ai',
         name: 'Demo User',
         role: demoRole(),
         organization_id: 1,
@@ -468,7 +468,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Auto-succeed in demo mode
       setUser({
         uuid: 'demo-user-uuid',
-        email: 'demo@getnodea.com',
+        email: 'demo@nodea.ai',
         name: 'Demo User',
         role: 'admin',
         organization_id: 1,

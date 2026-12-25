@@ -11,8 +11,8 @@ export function DeviceLimitBlockedScreen({ message }: { message: string }) {
         <p className="text-muted-foreground mb-4">{message}</p>
         <p className="text-sm text-muted-foreground">
           Contact{' '}
-          <a href="mailto:hello@getnodea.com" className="text-primary underline">
-            hello@getnodea.com
+          <a href="mailto:hello@nodea.ai" className="text-primary underline">
+            hello@nodea.ai
           </a>{' '}
           to increase your device limit.
         </p>
