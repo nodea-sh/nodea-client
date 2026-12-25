@@ -68,6 +68,13 @@ pub fn node_capabilities() -> Vec<String> {
         // reflector in DiscoveryKey and advertises it, obeys PunchRequest and
         // joins RelaySession. `nodea-node --traversal off` drops it.
         "p2p_traversal_v1".to_string(),
+        // Holds several whole models at once, each with its own lock: a
+        // LoadModel adds one, UnloadModel{model_key} drops one, a
+        // ChatCompletionRequest picks one by model_key, infer/1 grants are
+        // checked against every resident, and DeviceIdentity lists them all
+        // in loaded_models. The backend uses none of it with a node that
+        // does not report this.
+        "multi_model_v1".to_string(),
     ]
 }
 
@@ -100,6 +107,7 @@ mod tests {
             "pool_direct_v1",
             "infer_direct_v1",
             "p2p_traversal_v1",
+            "multi_model_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

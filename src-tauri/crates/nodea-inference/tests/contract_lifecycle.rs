@@ -5,7 +5,9 @@ mod support;
 use nodea_inference::{ContextSize, GenerationOutcome, KvCacheType, LoadOptions, Model};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::{assert_invariants, model, model_path, req, rt, run, run_with, FIXTURE_LOAD};
+use support::{
+    assert_invariants, model, model_path, req, rt, run, run_side_by_side, run_with, FIXTURE_LOAD,
+};
 use tokio_util::sync::CancellationToken;
 
 #[test]
@@ -51,6 +53,30 @@ fn cancel_stops_within_one_step() {
         "took {since_cancel:?} to stop after the cancel; one step took {time_to_first_token:?}"
     );
     assert_eq!(run.messages.len(), 1, "nothing is sent after the cancel");
+}
+
+#[test]
+fn two_models_generate_side_by_side() {
+    let (Some(smoke), Some(tools)) = (model("smoke"), model("tools")) else {
+        return;
+    };
+    let request = req(
+        r#"{"messages":[{"role":"user","content":"Count from one to twenty."}],
+        "max_tokens":16,"temperature":0}"#,
+    );
+
+    let ((a, a_met), (b, b_met)) = run_side_by_side(smoke, tools, &request);
+
+    for (name, run, met) in [("smoke", &a, a_met), ("tools", &b, b_met)] {
+        assert_eq!(
+            run.outcome,
+            Ok(GenerationOutcome::Completed),
+            "{name}: {:#?}",
+            run.messages
+        );
+        assert_invariants(&request, run);
+        assert!(met, "{name} went on without the other model generating");
+    }
 }
 
 #[test]

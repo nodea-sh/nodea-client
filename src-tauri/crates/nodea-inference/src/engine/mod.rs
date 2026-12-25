@@ -13,4 +13,4 @@
 
 pub mod llama;
 pub use self::llama::slice;
-pub use self::llama::Model;
+pub use self::llama::{estimate_memory_mb, Model};

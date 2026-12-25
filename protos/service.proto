@@ -195,12 +195,28 @@ message DeviceIdentity {
   // serving: chosen at load to fit the device, at most the model's trained
   // context. Unset from a node that predates it, or with nothing loaded.
   optional uint32 loaded_model_n_ctx = 14;
+  // Every model resident on a multi_model_v1 node, one entry each. Empty from
+  // a node that predates it. loaded_model_ref and loaded_model_n_ctx stay for
+  // old backends: such a node fills them from its most recently loaded chat
+  // model, and a new backend reads this list instead.
+  repeated LoadedModel loaded_models = 15;
+}
+
+// One model resident on a node (DeviceIdentity.loaded_models).
+message LoadedModel {
+  string model_key = 1;              // REGISTRY KEY, as LoadModel.model_key
+  string model_ref = 2;              // HF repo, as LoadModel.model_ref
+  uint32 n_ctx = 3;                  // context window it was loaded with, in tokens
+  string kind = 4;                   // "chat"
+  uint32 memory_mb = 5;              // memory it actually uses, measured after load
 }
 
 
 // Node -> backend progress of a model load, written through to the device's
 // history rows. A reassignment downloads while the old model keeps serving,
-// then drains, unloads and loads.
+// then drains, unloads and loads. On a multi_model_v1 node every status
+// refers to the one model named by model_ref, and the other resident models
+// keep serving throughout.
 message ModelLoadStatus {
   string model_ref = 1;              // REGISTRY KEY, not a GGUF filename
   string status = 2;                 // downloading|draining|loading|ready|failed
@@ -304,12 +320,14 @@ message StreamEventsResponse {
 message CancelGeneration {
 }
 
-// Free the node's loaded model and leave it connected but unassigned. Empty:
-// a node holds one model, so there is nothing to name. The scheduler only
-// sends it when no other model fits the node; otherwise a LoadModel replaces
-// the resident model. It unloads whatever the device holds - a whole model or
-// a pool part - so it stays empty even with pools (spec §11.1, D11).
+// Free resident models. With model_key unset it unloads everything the node
+// holds - whole models or a pool part - and leaves it connected but
+// unassigned: today's meaning, and all an old backend or an old node knows
+// (spec §11.1, D11). With model_key set, a multi_model_v1 node unloads only
+// that model and the others keep serving; the backend sets it only for a node
+// that advertises multi_model_v1.
 message UnloadModel {
+  optional string model_key = 1;   // REGISTRY KEY; unset = unload everything
 }
 
 // Backend -> node: load a pool part (a layer range of a model), analogous to
@@ -401,6 +419,13 @@ message ChatCompletionRequest {
   // Only with placement (P2P project 1 §4.3): how this request's stage traffic
   // travels. Every member of one request gets the same value. Unset = RELAY.
   optional StageTransport stage_transport = 19;
+
+  // The REGISTRY KEY of the resident model to serve this request with. A
+  // multi_model_v1 node picks that model. Unset, it uses its only chat model
+  // if it holds exactly one, and otherwise refuses with error_code
+  // "model_not_loaded"; a key it does not hold is refused the same way. An
+  // old node ignores the field and serves whatever it has loaded.
+  optional string model_key = 20;
 }
 
 enum StageTransport {
@@ -425,6 +450,11 @@ message ChatMessage {
   optional string tool_call_id = 5;
 }
 
+// Backend -> node: load a whole model. Without keep_others the node replaces
+// whatever it holds, which is what every node did before multi_model_v1 and
+// what an old backend still expects. With keep_others (sent only to
+// multi_model_v1 nodes) the node adds it next to the models already resident;
+// to swap, the backend sends an UnloadModel{model_key} first, then the LoadModel.
 message LoadModel {
   // The GGUF file to download, and the Hugging Face repo to download it from.
   string model_name = 1;
@@ -442,6 +472,9 @@ message LoadModel {
   // the node silently unroutable, so the backend states it rather than
   // letting each node guess.
   string model_key = 3;
+  // Add next to the resident models instead of replacing them (R1.2). Unset:
+  // replace, as before. The backend sets it only for multi_model_v1 nodes.
+  optional bool keep_others = 4;
 }
 
 

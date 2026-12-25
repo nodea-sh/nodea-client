@@ -7,9 +7,10 @@
 //! countersigns the receipt; both report their copy in `UsageReceipts`.
 //!
 //! The provider runs the same generation code as a dispatched request
-//! (`Generator` for the model manager), refuses with `overloaded` while it is
-//! busy so the requester fails over (§4.1), and accepts only a grant whose
-//! scope names the model it has loaded and the stream's lease. There is no
+//! (`Generator` for the model manager), refuses with `overloaded` while the
+//! model asked for is busy so the requester fails over (§4.1), and accepts
+//! only a grant whose scope names a model it has resident and the stream's
+//! lease. Different resident models serve in parallel (R2.6). There is no
 //! token budget (M2 decision).
 
 use crate::generations::Generations;
@@ -29,7 +30,6 @@ use prost::Message;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
@@ -55,18 +55,21 @@ pub type GenFuture<'a> = std::pin::Pin<
 /// What a provider generates with. The model manager in production; a fake
 /// in tests (`cargo test` on macOS can't create a Metal device).
 pub trait Generator: Send + Sync + 'static {
-    /// Whether a generation is running (a dispatched one or another
-    /// `infer/1`): the provider then refuses with `overloaded`.
-    fn busy(&self) -> bool;
-    /// The registry key of the model loaded now, whole or a pool part of it.
-    fn loaded_model_ref(&self) -> Option<String>;
+    /// Whether a generation is running on the model `model_ref` (a dispatched
+    /// one or another `infer/1`): the provider then refuses with
+    /// `overloaded`. Other models do not count.
+    fn busy(&self, model_ref: &str) -> bool;
+    /// The registry keys of every model resident now, whole or a pool part.
+    fn loaded_model_refs(&self) -> Vec<String>;
     /// What runs a pool member's stage (§4.3); None where pools are not
     /// served over `infer/1`.
     fn stage_engine(&self) -> Option<Arc<dyn crate::stage::StageEngine>> {
         None
     }
+    /// Generate with the resident model `model_ref`.
     fn generate<'a>(
         &'a self,
+        model_ref: &'a str,
         turns: Vec<ChatTurn>,
         options: GenerationOptions,
         cancel: CancellationToken,
@@ -81,15 +84,46 @@ pub struct ModelGenerator {
     pub cache_dir: PathBuf,
 }
 
-impl Generator for ModelGenerator {
-    fn busy(&self) -> bool {
-        self.model_manager.try_lock().is_err()
+impl ModelGenerator {
+    /// The resident `model_ref` names: loaded under that key, or (loaded
+    /// without one) from a file the manifest knows by it.
+    fn find(
+        &self,
+        mm: &crate::model_manager::ModelManager,
+        model_ref: &str,
+    ) -> Option<Arc<crate::model_manager::Resident>> {
+        mm.resident(Some(model_ref)).or_else(|| {
+            mm.residents()
+                .into_iter()
+                .find(|r| self.registry_key(r).as_deref() == Some(model_ref))
+        })
     }
 
-    fn loaded_model_ref(&self) -> Option<String> {
-        let mm = self.model_manager.try_lock().ok()?;
-        let name = mm.loaded_model_path()?.file_name()?.to_str()?.to_string();
-        crate::catalogue::registry_key(&self.cache_dir, &name)
+    fn registry_key(&self, r: &crate::model_manager::Resident) -> Option<String> {
+        let name = r.path().file_name()?.to_str()?;
+        if r.key() != name {
+            return Some(r.key().to_string());
+        }
+        crate::catalogue::registry_key(&self.cache_dir, name)
+    }
+}
+
+impl Generator for ModelGenerator {
+    fn busy(&self, model_ref: &str) -> bool {
+        // A set change holds the node lock; a generation, its model's lock.
+        self.model_manager.try_lock().map_or(true, |mm| {
+            self.find(&mm, model_ref).is_some_and(|r| r.busy())
+        })
+    }
+
+    fn loaded_model_refs(&self) -> Vec<String> {
+        let Ok(mm) = self.model_manager.try_lock() else {
+            return Vec::new();
+        };
+        mm.residents()
+            .iter()
+            .filter_map(|r| self.registry_key(r))
+            .collect()
     }
 
     fn stage_engine(&self) -> Option<Arc<dyn crate::stage::StageEngine>> {
@@ -100,14 +134,19 @@ impl Generator for ModelGenerator {
 
     fn generate<'a>(
         &'a self,
+        model_ref: &'a str,
         turns: Vec<ChatTurn>,
         options: GenerationOptions,
         cancel: CancellationToken,
         on_update: Box<dyn FnMut(TokenUpdate) -> Result<(), String> + Send + 'a>,
     ) -> GenFuture<'a> {
         Box::pin(async move {
-            let mm = self.model_manager.lock().await;
-            mm.generate_streaming(&turns, &options, &cancel, on_update)
+            let resident = {
+                let mm = self.model_manager.lock().await;
+                self.find(&mm, model_ref).ok_or("Model not loaded")?
+            };
+            resident
+                .generate_streaming(&turns, &options, &cancel, on_update)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -192,7 +231,8 @@ pub struct InferHandler {
     pub receipts: ReceiptBox,
     /// Set where this device can serve its part of a pool (§4.3).
     pub pooled: Option<PooledDeps>,
-    in_flight: Arc<AtomicUsize>,
+    /// `infer/1` streams open, per model: one at a time per model (D3).
+    in_flight: Arc<InFlight>,
     /// (lease, request id) already accepted, until the grant's exp: no replay.
     seen: Mutex<HashMap<(String, String), i64>>,
 }
@@ -212,7 +252,7 @@ impl InferHandler {
             device_id: device_id.to_string(),
             receipts,
             pooled: None,
-            in_flight: Arc::new(AtomicUsize::new(0)),
+            in_flight: Arc::default(),
             seen: Mutex::new(HashMap::new()),
         }
     }
@@ -223,10 +263,10 @@ impl InferHandler {
     }
 
     async fn serve_stream(&self, stream: &mut PeerStream) {
-        let _slot = Slot::take(&self.in_flight);
         let Ok(ctx) = InferContext::decode(stream.context.as_slice()) else {
             return;
         };
+        let _slot = Slot::take(&self.in_flight, &ctx.model_ref);
         let started = Instant::now();
         let request = match frame::read_link_frame(&mut stream.recv, MAX_FRAME).await {
             Ok(Some(bytes)) => ChatCompletionRequest::decode(bytes.as_slice()).ok(),
@@ -441,9 +481,14 @@ impl InferHandler {
         let Some(cancel) = self.generations.begin(&gen_id).await else {
             return Err("the node is switching models".into());
         };
+        if !self.generations.attach(&gen_id, &ctx.model_ref).await {
+            self.generations.finish(&gen_id).await;
+            return Err("the node is switching this model".into());
+        }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<GeneratedText>();
         let request_id = ctx.request_id.clone();
         let generation = self.generator.generate(
+            &ctx.model_ref,
             turns,
             options,
             cancel.clone(),
@@ -490,18 +535,43 @@ impl InferHandler {
     }
 }
 
-struct Slot(Arc<AtomicUsize>);
+/// Open `infer/1` streams by model.
+#[derive(Default)]
+struct InFlight(Mutex<HashMap<String, usize>>);
+
+impl InFlight {
+    fn any_for(&self, model_ref: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(model_ref)
+            .is_some_and(|n| *n > 0)
+    }
+}
+
+struct Slot(Arc<InFlight>, String);
 
 impl Slot {
-    fn take(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Slot(counter.clone())
+    fn take(counter: &Arc<InFlight>, model_ref: &str) -> Self {
+        *counter
+            .0
+            .lock()
+            .unwrap()
+            .entry(model_ref.to_string())
+            .or_default() += 1;
+        Slot(counter.clone(), model_ref.to_string())
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut counts = self.0 .0.lock().unwrap();
+        if let Some(n) = counts.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -555,10 +625,14 @@ impl StreamHandler for InferHandler {
             return Err(codes::SCOPE_REFUSED);
         }
         let stages_busy = self.pooled.as_ref().is_some_and(|p| !p.sessions.is_empty());
-        if self.in_flight.load(Ordering::SeqCst) > 0 || self.generator.busy() || stages_busy {
+        // Busy is per model: another resident's generation does not count.
+        if self.in_flight.any_for(&ctx.model_ref)
+            || self.generator.busy(&ctx.model_ref)
+            || stages_busy
+        {
             return Err(codes::OVERLOADED);
         }
-        if self.generator.loaded_model_ref().as_deref() != Some(ctx.model_ref.as_str()) {
+        if !self.generator.loaded_model_refs().contains(&ctx.model_ref) {
             return Err(codes::SCOPE_REFUSED);
         }
         let mut seen = self.seen.lock().unwrap();

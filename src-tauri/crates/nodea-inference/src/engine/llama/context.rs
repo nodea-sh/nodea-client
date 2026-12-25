@@ -30,6 +30,16 @@ impl ContextSettings {
         }
     }
 
+    /// For a memory projection before the model is loaded: threads do not
+    /// change what a context takes, the KV cache type does.
+    pub(super) fn for_estimate(options: &LoadOptions) -> Self {
+        Self {
+            decode_threads: 1,
+            batch_threads: 1,
+            kv_cache: options.kv_cache,
+        }
+    }
+
     pub(super) fn apply(&self, params: LlamaContextParams) -> LlamaContextParams {
         let kv = match self.kv_cache {
             KvCacheType::F16 => GgmlType::F16,

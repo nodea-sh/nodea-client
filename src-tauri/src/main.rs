@@ -270,6 +270,9 @@ struct AppState {
     // ai4all_tauri::node::PoolPart): the Node page's pool_placement, and what a
     // pause reports as draining.
     pool_part: Arc<Mutex<Option<ai4all_tauri::node::PoolPart>>>,
+    // Every whole model resident, for the Status page (R2.8); updated when
+    // the resident set changes.
+    loaded_models: Arc<Mutex<Vec<status::LoadedModelView>>>,
     // Created on first use: picking GPU or CPU probes the accelerator.
     usage_sampler: Arc<std::sync::Mutex<Option<nodea_usage::UsageSampler>>>,
     // The device key (p2p shared base §4.2), reported in DeviceKey after
@@ -476,10 +479,13 @@ async fn get_all_status(
         .as_ref()
         .map(|p| p.view.clone());
 
+    let loaded_models = state.loaded_models.lock().await.clone();
+
     Ok(status::StatusSnapshot {
         connection,
         model,
         pool_placement,
+        loaded_models,
     })
 }
 
@@ -513,6 +519,18 @@ async fn regenerate_local_token(
     state: tauri::State<'_, AppState>,
 ) -> Result<ai4all_tauri::local_api::LocalApiView, String> {
     state.local_api.regenerate().await
+}
+
+/// Record every whole model now resident, and tell the Status page.
+pub(crate) async fn set_loaded_models(
+    state: &AppState,
+    app_handle: &tauri::AppHandle,
+    loaded: Vec<status::LoadedModelView>,
+) {
+    *state.loaded_models.lock().await = loaded.clone();
+    if let Err(e) = app_handle.emit("loaded-models-changed", &loaded) {
+        eprintln!("Failed to emit loaded models event: {}", e);
+    }
 }
 
 /// Set (or clear) the pool part this device holds, and tell the Node page.
@@ -798,6 +816,8 @@ async fn load_model(
     let started = std::time::Instant::now();
     let result = model_mgr.load_model(model_path).await;
     let load_ms = Some(started.elapsed().as_millis() as u32);
+    drop(model_mgr);
+    grpc_client::residents_changed_locally(&state, &app_handle).await;
 
     match result {
         Ok(_) => {
@@ -1056,6 +1076,8 @@ async fn load_model_auto(
     let started = std::time::Instant::now();
     let result = model_mgr.load_model(model_path).await;
     let load_ms = Some(started.elapsed().as_millis() as u32);
+    drop(model_mgr);
+    grpc_client::residents_changed_locally(&state, &app_handle).await;
 
     match result {
         Ok(_) => {
@@ -1562,6 +1584,7 @@ fn main() {
                 model_cache_dir: Arc::new(model_cache_dir),
                 model_switch: Arc::new(Mutex::new(())),
                 pool_part: Arc::new(Mutex::new(None)),
+                loaded_models: Arc::new(Mutex::new(Vec::new())),
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),
                 device_key,
                 p2p,

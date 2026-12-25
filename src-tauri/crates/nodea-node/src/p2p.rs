@@ -289,6 +289,11 @@ impl P2pRuntime {
         }
     }
 
+    /// The backend stream's outbox while connected.
+    pub fn outbox(&self) -> Option<Outbox> {
+        self.inner.outbox.lock().unwrap().clone()
+    }
+
     /// `connected` now; `disconnected` when the returned guard drops, so
     /// every way out of a connection loop counts.
     pub async fn session(&self, tx: Outbox) -> SessionGuard {

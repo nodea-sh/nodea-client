@@ -227,6 +227,64 @@ pub fn run_with(
     }
 }
 
+/// `run` on two models at once, as a node holding both does (multi_model_v1).
+/// At its first token each generation waits for the other's first token, so
+/// two generations that could only run one after the other fail here. Returns
+/// both runs and whether each saw the other start before it went on.
+pub fn run_side_by_side(
+    a: Arc<Model>,
+    b: Arc<Model>,
+    req: &ChatCompletionRequest,
+) -> ((Run, bool), (Run, bool)) {
+    let _serialised = generation_lock();
+    let (a_started, a_seen) = std::sync::mpsc::channel();
+    let (b_started, b_seen) = std::sync::mpsc::channel();
+    let a = rt().spawn(run_meeting(a, req.clone(), a_started, b_seen));
+    let b = rt().spawn(run_meeting(b, req.clone(), b_started, a_seen));
+    rt().block_on(async { (a.await.unwrap(), b.await.unwrap()) })
+}
+
+async fn run_meeting(
+    model: Arc<Model>,
+    req: ChatCompletionRequest,
+    started: std::sync::mpsc::Sender<()>,
+    other: std::sync::mpsc::Receiver<()>,
+) -> (Run, bool) {
+    let turns = request::chat_turns(&req);
+    let options = request::generation_options(&req);
+    // The callback must be Send; a Receiver alone is not Sync.
+    let other = Mutex::new(other);
+    let mut met = None;
+    let mut messages = Vec::new();
+    let start = Instant::now();
+    let outcome = model
+        .generate_streaming(&turns, &options, &CancellationToken::new(), |update| {
+            if met.is_none() {
+                let _ = started.send(());
+                met = Some(
+                    other
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(60))
+                        .is_ok(),
+                );
+            }
+            messages.push(wire::generated_text("test", &update));
+            Ok(())
+        })
+        .await;
+    let elapsed = start.elapsed();
+    if let Err(error) = &outcome {
+        messages.push(wire::generation_error("test", error));
+    }
+    let run = Run {
+        messages,
+        outcome,
+        elapsed,
+    };
+    (run, met == Some(true))
+}
+
 /// The prompt a request renders to.
 pub fn render(model: &Model, req: &ChatCompletionRequest) -> RenderedPrompt {
     model
@@ -791,6 +849,18 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
     ),
     // App-level: the reload path is driven with a fake model slot.
     ("scheduler_v1", &["src-tauri/src/reload.rs tests"]),
+    // Two whole models generate at the same time (the engine's part); the
+    // node's resident set, routing by model_key, per-model grants and
+    // DeviceIdentity.loaded_models are nodea-node's.
+    (
+        "multi_model_v1",
+        &[
+            "contract_lifecycle::two_models_generate_side_by_side",
+            "crates/nodea-node/tests/model_manager_tests.rs (multi_model)",
+            "crates/nodea-node/tests/node_tests.rs (multi_model)",
+            "crates/nodea-node/tests/infer_tests.rs (multi_model)",
+        ],
+    ),
     // The backend routes architectures beyond the previous engine's list only
     // to nodes that report this.
     (
