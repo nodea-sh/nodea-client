@@ -26,7 +26,7 @@ const mockApiKeys: ApiKeyResponse[] = [
     id: 1,
     name: 'Production Server',
     value: 'Xk3...9fQa',
-    created_by: 'demo@getnodea.com',
+    created_by: 'demo@nodea.ai',
     created_by_former_member: false,
     disabled: false,
     created_at: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(),
@@ -35,7 +35,7 @@ const mockApiKeys: ApiKeyResponse[] = [
     id: 2,
     name: 'Support bot',
     value: 'p0Q...Lm2w',
-    created_by: 'alice@getnodea.com',
+    created_by: 'alice@nodea.ai',
     created_by_former_member: false,
     disabled: false,
     created_at: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
@@ -44,7 +44,7 @@ const mockApiKeys: ApiKeyResponse[] = [
     id: 3,
     name: 'Old CI',
     value: 'Zr8...0dTe',
-    created_by: 'gone@getnodea.com',
+    created_by: 'gone@nodea.ai',
     created_by_former_member: true,
     disabled: true,
     created_at: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
@@ -171,7 +171,7 @@ const mockMembers: OrganizationMember[] = [
   {
     id: '1',
     uuid: 'demo-user-uuid',
-    email: 'demo@getnodea.com',
+    email: 'demo@nodea.ai',
     name: 'Demo User',
     full_name: 'Demo User',
     role: 'admin',
@@ -183,7 +183,7 @@ const mockMembers: OrganizationMember[] = [
   {
     id: '2',
     uuid: 'user-2-uuid',
-    email: 'alice@getnodea.com',
+    email: 'alice@nodea.ai',
     name: 'Alice Johnson',
     full_name: 'Alice Johnson',
     role: 'admin',
@@ -195,7 +195,7 @@ const mockMembers: OrganizationMember[] = [
   {
     id: '3',
     uuid: 'user-3-uuid',
-    email: 'bob@getnodea.com',
+    email: 'bob@nodea.ai',
     name: 'Bob Smith',
     full_name: 'Bob Smith',
     role: 'standard',
@@ -207,7 +207,7 @@ const mockMembers: OrganizationMember[] = [
   {
     id: '4',
     uuid: 'user-4-uuid',
-    email: 'charlie@getnodea.com',
+    email: 'charlie@nodea.ai',
     name: 'Charlie Davis',
     full_name: 'Charlie Davis',
     role: 'standard',
@@ -219,7 +219,7 @@ const mockMembers: OrganizationMember[] = [
   {
     id: '5',
     uuid: 'user-5-uuid',
-    email: 'diana@getnodea.com',
+    email: 'diana@nodea.ai',
     name: 'Diana Prince',
     full_name: 'Diana Prince',
     role: 'standard',
@@ -331,7 +331,7 @@ export class MockApiClient {
     const inOrg = state !== 'orgless' && state !== 'new'
     return {
       uuid: 'demo-user-uuid',
-      email: 'demo@getnodea.com',
+      email: 'demo@nodea.ai',
       full_name: 'Demo User',
       role: state === 'only-admin' || state === 'last-member' ? 'admin' : 'standard',
       is_active: state !== 'inactive',
@@ -357,7 +357,7 @@ export class MockApiClient {
 
   async deleteAccount(confirm: string): Promise<{ organization_deleted: boolean; auth_user_deleted: boolean }> {
     await delay(200)
-    if (confirm.trim().toLowerCase() !== 'demo@getnodea.com') {
+    if (confirm.trim().toLowerCase() !== 'demo@nodea.ai') {
       throw demoApiError('Type your email to confirm', 400, 'confirmation_mismatch')
     }
     this.deleted = true
@@ -406,7 +406,7 @@ export class MockApiClient {
       id: mockApiKeyIdCounter++,
       name,
       value: secret,
-      created_by: 'demo@getnodea.com',
+      created_by: 'demo@nodea.ai',
       created_by_former_member: false,
       disabled: false,
       created_at: new Date().toISOString(),
@@ -730,13 +730,13 @@ export class MockApiClient {
 
   async checkPasswordReset(_token: string): Promise<{ email: string }> {
     await delay(200)
-    return { email: 'demo@getnodea.com' }
+    return { email: 'demo@nodea.ai' }
   }
 
   async resetPassword(_token: string, _password: string): Promise<{ message: string; email: string }> {
     await delay(300)
     console.log('Mock: Password reset')
-    return { message: 'Password updated', email: 'demo@getnodea.com' }
+    return { message: 'Password updated', email: 'demo@nodea.ai' }
   }
 
   // Onboarding

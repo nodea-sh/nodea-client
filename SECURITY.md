@@ -6,7 +6,7 @@ Please report security issues privately, not in a public issue:
 
 - **GitHub:** use "Report a vulnerability" under this repository's Security tab
   (private vulnerability reporting).
-- **Email:** hello@getnodea.com, with "Security" in the subject.
+- **Email:** hello@nodea.ai, with "Security" in the subject.
 
 Include what you found, how to reproduce it, and the app version and platform.
 We will acknowledge your report, keep you updated while we fix it, and credit

@@ -33,12 +33,12 @@ fn main() {
     }
 
     // The app only ever talks to the backend through its public names
-    // (api.getnodea.com, grpc.getnodea.com), never the hosting provider's.
+    // (api.nodea.ai, grpc.nodea.ai), never the hosting provider's.
     for var in ["GRPC_SERVER", "VITE_API_BASE_URL"] {
         if let Ok(url) = std::env::var(var) {
             if url.contains("fly.dev") {
                 panic!(
-                    "{} is {}: use the public getnodea.com hostname instead",
+                    "{} is {}: use the public nodea.ai hostname instead",
                     var, url
                 );
             }

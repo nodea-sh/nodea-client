@@ -195,7 +195,7 @@ fn without_a_token_or_a_password_it_says_what_is_needed() {
 #[test]
 fn a_partial_password_sign_in_names_what_is_missing() {
     let (ok, stderr) = run_with_env(&[
-        ("NODEA_EMAIL", "demo+maya@getnodea.com"),
+        ("NODEA_EMAIL", "demo+maya@nodea.ai"),
         ("NODEA_PASSWORD", "x"),
     ]);
     assert!(!ok);
@@ -225,7 +225,7 @@ fn a_refused_password_sign_in_exits_instead_of_retrying() {
         }
     });
     let (ok, stderr) = run_with_env(&[
-        ("NODEA_EMAIL", "demo+maya@getnodea.com"),
+        ("NODEA_EMAIL", "demo+maya@nodea.ai"),
         ("NODEA_PASSWORD", "wrong"),
         ("NODEA_SUPABASE_URL", &url),
         ("NODEA_SUPABASE_ANON_KEY", "anon"),

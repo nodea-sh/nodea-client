@@ -1,12 +1,12 @@
 <p align="center">
-  <a href="https://getnodea.com"><img src="docs/images/nodea-logo.svg" alt="Nodea" height="96"></a>
+  <a href="https://nodea.ai"><img src="docs/images/nodea-logo.svg" alt="Nodea" height="96"></a>
 </p>
 <h1 align="center">Nodea Desktop</h1>
 <p align="center"><b>Your next inference cluster is already on your desks.</b></p>
 
 <p align="center">
-  <a href="https://getnodea.com">Website</a> •
-  <a href="https://getnodea.com/docs/">Docs</a> •
+  <a href="https://nodea.ai">Website</a> •
+  <a href="https://nodea.ai/docs/">Docs</a> •
   <a href="https://github.com/nodea-sh/nodea-client/releases/latest">Download</a> •
   <a href="#privacy-and-security">Privacy &amp; security</a> •
   <a href="docs/DEVELOPMENT.md">Build from source</a>
@@ -34,7 +34,7 @@ models to your organization, and it stays yours to switch off.
 | Windows | [Nodea-windows.msi](https://github.com/nodea-sh/nodea-client/releases/latest/download/Nodea-windows.msi) | Preview · Vulkan (NVIDIA, AMD, Intel) or CPU |
 | Linux | [Nodea-linux.AppImage](https://github.com/nodea-sh/nodea-client/releases/latest/download/Nodea-linux.AppImage) | Preview · Vulkan (NVIDIA, AMD, Intel) or CPU |
 
-A Nodea account is needed to serve requests: [sign up at getnodea.com](https://app.getnodea.com/signup).
+A Nodea account is needed to serve requests: [sign up at nodea.ai](https://app.nodea.ai/signup).
 Every release ships a `SHA256SUMS` file and build-provenance attestations
 ([verify a download](docs/DEVELOPMENT.md#verifying-a-download)).
 
@@ -51,7 +51,7 @@ chmod +x Nodea-linux.AppImage && ./Nodea-linux.AppImage
 GPU inference goes through Vulkan, so `vulkaninfo --summary` should list your
 GPU; otherwise the app runs on the CPU. Fedora and Arch packages, headless VMs,
 Google sign-in without a default browser and uninstalling are covered in
-[Install on Linux](https://www.getnodea.com/docs/getting-started/install-on-linux/).
+[Install on Linux](https://www.nodea.ai/docs/getting-started/install-on-linux/).
 
 ### Windows
 
@@ -59,7 +59,7 @@ The MSI installs for all users and needs admin rights. It isn't code-signed
 yet, so SmartScreen will likely warn about it; check the download against
 `SHA256SUMS` or with `gh attestation verify` first. GPU inference uses Vulkan,
 and datacenter NVIDIA cards need the driver in WDDM mode (TCC has no Vulkan).
-More in [Install on Windows](https://www.getnodea.com/docs/getting-started/install-on-windows/).
+More in [Install on Windows](https://www.nodea.ai/docs/getting-started/install-on-windows/).
 
 ## Features
 
@@ -119,4 +119,4 @@ Nodea Desktop is licensed under the [Apache License 2.0](LICENSE) (see also
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 Models are not part of this software and carry their own licences.
 
-<p align="center"><sub><a href="https://getnodea.com">getnodea.com</a> · <a href="mailto:hello@getnodea.com">hello@getnodea.com</a></sub></p>
+<p align="center"><sub><a href="https://nodea.ai">nodea.ai</a> · <a href="mailto:hello@nodea.ai">hello@nodea.ai</a></sub></p>

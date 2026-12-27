@@ -30,7 +30,7 @@ test.describe('Account menu (demo mode)', () => {
     await accountButton(page).click()
     await expect(accountButton(page)).toHaveAttribute('aria-expanded', 'true')
 
-    await expect(page.getByText('demo@getnodea.com')).toBeVisible()
+    await expect(page.getByText('demo@nodea.ai')).toBeVisible()
     for (const item of ['Open web console', 'Docs', 'Check for updates', 'Sign out']) {
       await expect(page.getByRole('button', { name: item })).toBeVisible()
     }
@@ -46,8 +46,8 @@ test.describe('Account menu (demo mode)', () => {
   })
 
   for (const [item, url] of [
-    ['Open web console', 'https://app.getnodea.com/console/'],
-    ['Docs', 'https://getnodea.com/docs/'],
+    ['Open web console', 'https://app.nodea.ai/console/'],
+    ['Docs', 'https://nodea.ai/docs/'],
   ]) {
     test(`${item} opens the browser, not the app`, async ({ page }) => {
       const opened = await captureOpenedUrls(page)

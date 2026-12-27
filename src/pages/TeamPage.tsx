@@ -159,7 +159,7 @@ export function TeamPage() {
           <span style={{ color: atLimit ? 'var(--n-accent-300)' : 'var(--n-text-4)' }}>
             {connected} of {plan.max_devices} devices connected
           </span>
-          {atLimit && <a href="mailto:hello@getnodea.com">Contact us to increase your limit</a>}
+          {atLimit && <a href="mailto:hello@nodea.ai">Contact us to increase your limit</a>}
         </div>
       )}
 

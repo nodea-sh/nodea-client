@@ -155,12 +155,12 @@ test.describe('Settings › Account', () => {
     await page.goto('/settings?demo=true')
 
     const account = group(page, 'Account')
-    await expect(account.getByText('demo@getnodea.com')).toBeVisible()
+    await expect(account.getByText('demo@nodea.ai')).toBeVisible()
     await expect(account.getByText('Team, models and keys live on the web.')).toBeVisible()
 
     await account.getByRole('button', { name: 'Web console' }).click()
     await expect(page).toHaveURL(/\/settings/)
-    expect(await opened()).toEqual(['https://app.getnodea.com/console/'])
+    expect(await opened()).toEqual(['https://app.nodea.ai/console/'])
   })
 
   test('Sign out ends the session', async ({ page }) => {
