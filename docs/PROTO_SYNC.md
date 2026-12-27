@@ -25,10 +25,12 @@ copy is a decision someone makes rather than something that happens.
 
 ## Drift detection
 
-There is none in this repository. The backend repo is private, so a check here
-would need a credential with read access to it, and a check that fork PRs
-cannot run is noise. A contract change is caught when the two sides are next
-tested together.
+Both repos pin the SHA-256 of `protos/service.proto`: here in
+`src-tauri/crates/nodea-proto/tests/proto_sync.rs`, in the backend repo in its
+proto stub test. Each repo's own test suite fails as soon as its copy no longer
+matches the pin, so an edit on one side alone cannot pass CI. A contract change
+therefore updates the file and the pin in both repos together. The check needs
+no access to the private backend repo, so fork PRs run it too.
 
 ## Why the package is still `ai4all.v1`
 

@@ -1,20 +1,24 @@
-// Switching the node to a different model: download, drain, unload, load.
+// Switching one of the node's models: download, drain, unload, load.
 //
 // The order is the backend's capacity model (scheduler spec §6.3), so each
 // step has to hold for the backend's arithmetic to be true:
 //
 // - The download runs with NO model_manager lock held. Generations need that
-//   lock, so a node that downloads under it serves nothing for minutes while
-//   the backend still counts it as capacity for the old model.
-// - Drain before taking the lock: stop accepting, let in-flight generations
-//   finish (cancelling stragglers after a timeout).
-// - Unload, THEN load. Building the new model while the old one is resident
-//   peaks both at once, which is what "This model does not fit on the
-//   devices" was.
-// - On failure, reload the previous model so the node is not left empty.
+//   lock to reach their model, so a node that downloads under it serves
+//   nothing for minutes while the backend still counts it as capacity.
+// - Drain before taking the lock, when a resident is about to go: stop
+//   accepting, let in-flight generations finish (cancelling stragglers after
+//   a timeout). Loading next to the residents unloads nothing and drains
+//   nothing.
+// - Unload, THEN load. Building the new model while the one it replaces is
+//   resident peaks both at once, which is what "This model does not fit on
+//   the devices" was.
+// - The build takes no lock: the other residents keep serving (ADR-001).
+// - On failure, reload what was unloaded for it, and only that: a failed
+//   load of model B never touches model A (R2.4).
 
 use crate::generations::Generations;
-use crate::model_manager::ModelManager;
+use crate::model_manager::{Built, LoadPlan, ModelManager};
 use futures::future::BoxFuture;
 use nodea_inference::slice::LayerRange;
 use std::future::Future;
@@ -22,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-/// What to load into the slot: a whole model, or a pool part — layers `range`
-/// of a (partial or whole) GGUF.
+/// What to load: a whole model, or a pool part — layers `range` of a
+/// (partial or whole) GGUF.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoadTarget {
     Whole(PathBuf),
@@ -38,33 +42,77 @@ impl LoadTarget {
     }
 }
 
-/// The one-model slot reload() swaps. ModelManager in the app; a fake in tests,
-/// since a real model cannot be built without a GPU.
+/// The set of models reload() changes, keyed by `model_key`. ModelManager in
+/// the app; a fake in tests, since a real model cannot be built without a
+/// GPU. A load is split in three so the build runs without the lock.
 pub trait ModelSlot: Send {
-    fn loaded(&self) -> Option<LoadTarget>;
-    fn unload(&mut self);
-    fn load(&mut self, target: LoadTarget) -> BoxFuture<'_, Result<(), String>>;
+    type Plan: Send;
+    type Built: Send;
+    /// Every resident, oldest first.
+    fn residents(&self) -> Vec<(String, LoadTarget)>;
+    fn unload(&mut self, key: &str);
+    /// Check the load against the residents and free what it replaces.
+    fn prepare(&mut self, key: &str, target: LoadTarget) -> Result<Self::Plan, String>;
+    /// Build the model, holding no lock.
+    fn build(plan: Self::Plan) -> BoxFuture<'static, Result<Self::Built, String>>;
+    fn insert(&mut self, built: Self::Built);
+    /// After models leave, give the others back context they gave up.
+    fn regrow(_manager: &Mutex<Self>, _wait: Duration) -> BoxFuture<'_, ()>
+    where
+        Self: Sized,
+    {
+        Box::pin(async {})
+    }
 }
 
 impl ModelSlot for ModelManager {
-    fn loaded(&self) -> Option<LoadTarget> {
-        let path = self.loaded_model_path()?.to_path_buf();
-        Some(match self.loaded_range() {
-            Some(range) => LoadTarget::Part { path, range },
-            None => LoadTarget::Whole(path),
-        })
+    type Plan = LoadPlan;
+    type Built = Built;
+
+    fn residents(&self) -> Vec<(String, LoadTarget)> {
+        ModelManager::residents(self)
+            .into_iter()
+            .map(|r| {
+                let path = r.path().to_path_buf();
+                let target = match r.range() {
+                    Some(range) => LoadTarget::Part { path, range },
+                    None => LoadTarget::Whole(path),
+                };
+                (r.key().to_string(), target)
+            })
+            .collect()
     }
 
-    fn unload(&mut self) {
-        ModelManager::unload(self);
+    fn unload(&mut self, key: &str) {
+        self.unload_model(key);
     }
 
-    fn load(&mut self, target: LoadTarget) -> BoxFuture<'_, Result<(), String>> {
-        match target {
-            LoadTarget::Whole(path) => Box::pin(self.load_model(path)),
-            LoadTarget::Part { path, range } => Box::pin(self.load_part(path, range)),
-        }
+    fn prepare(&mut self, key: &str, target: LoadTarget) -> Result<LoadPlan, String> {
+        self.prepare_load(key, target)
     }
+
+    fn build(plan: LoadPlan) -> BoxFuture<'static, Result<Built, String>> {
+        Box::pin(plan.build())
+    }
+
+    fn insert(&mut self, built: Built) {
+        ModelManager::insert(self, built);
+    }
+
+    fn regrow(manager: &Mutex<Self>, wait: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(crate::model_manager::regrow(manager, wait))
+    }
+}
+
+/// What a switch does to the residents other than the key it loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Others {
+    /// Leave them serving: the model is added next to them.
+    Keep,
+    /// Unload them first, and restore them if the load fails: the one-slot
+    /// switch, for a backend that sends LoadModel to swap models. A pool
+    /// part always replaces everything (R2.1).
+    Replace,
 }
 
 /// A step of the switch, for the caller to report as a ModelLoadStatus.
@@ -73,7 +121,7 @@ impl ModelSlot for ModelManager {
 pub enum ReloadEvent {
     /// Download done; no longer accepting generations.
     Draining,
-    /// Old model unloaded, new one building; `load_ms` elapsed so far.
+    /// What it replaces unloaded, new model building; `load_ms` elapsed so far.
     Loading {
         load_ms: u32,
     },
@@ -83,7 +131,7 @@ pub enum ReloadEvent {
     Failed {
         error: String,
     },
-    /// The new model failed and the previous one is back in service.
+    /// The new model failed and a model unloaded for it is back in service.
     Restored {
         path: PathBuf,
         load_ms: u32,
@@ -114,11 +162,41 @@ fn elapsed_ms(started: Instant) -> u32 {
     started.elapsed().as_millis().min(u32::MAX as u128) as u32
 }
 
-/// Run the whole switch. Returns the load error if the new model is not the
-/// one resident at the end.
+/// The generations a switch waits for: every one, or only those on one model.
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Node,
+    Model(&'a str),
+}
+
+async fn drain(generations: &Generations, scope: Scope<'_>, timeout: Duration) {
+    let drained = match scope {
+        Scope::Node => generations.drain(timeout).await,
+        Scope::Model(key) => generations.drain_model(key, timeout).await,
+    };
+    if drained.cancelled > 0 {
+        println!(
+            "Drain timed out: cancelled {} generation(s)",
+            drained.cancelled
+        );
+    }
+}
+
+async fn resume(generations: &Generations, scope: Scope<'_>) {
+    match scope {
+        Scope::Node => generations.resume().await,
+        Scope::Model(key) => generations.resume_model(key).await,
+    }
+}
+
+/// Run the whole switch of `key`. Returns the load error if the new model is
+/// not resident under `key` at the end.
+#[allow(clippy::too_many_arguments)]
 pub async fn reload<M, D, R>(
     manager: &Mutex<M>,
     generations: &Generations,
+    key: &str,
+    others: Others,
     download: D,
     timeouts: ReloadTimeouts,
     mut report: R,
@@ -138,76 +216,106 @@ where
         }
     };
 
+    // What this load unloads, to restore if it fails.
+    let replace_all = others == Others::Replace || matches!(target, LoadTarget::Part { .. });
+    let evicted: Vec<(String, LoadTarget)> = manager
+        .lock()
+        .await
+        .residents()
+        .into_iter()
+        .filter(|(k, _)| replace_all || k == key)
+        .collect();
+
     report(ReloadEvent::Draining);
-    let drained = generations.drain(timeouts.drain).await;
-    if drained.cancelled > 0 {
-        println!(
-            "Drain timed out: cancelled {} generation(s)",
-            drained.cancelled
-        );
+    // Replacing everything drains the node, as the one-slot switch did;
+    // reloading one key drains only that model's generations.
+    let drained = (!evicted.is_empty()).then_some(if replace_all {
+        Scope::Node
+    } else {
+        Scope::Model(key)
+    });
+    if let Some(scope) = drained {
+        drain(generations, scope, timeouts.drain).await;
     }
 
-    let result = {
+    let prepared = {
         let mut model = manager.lock().await;
-        let previous = model.loaded();
-        model.unload();
-
-        match timed_load(&mut *model, target, &timeouts, &mut report).await {
-            Ok(load_ms) => {
-                report(ReloadEvent::Ready { load_ms });
-                Ok(())
+        for (k, _) in &evicted {
+            model.unload(k);
+        }
+        model.prepare(key, target)
+    };
+    let loaded = match prepared {
+        Ok(plan) => timed_load::<M, R>(plan, &timeouts, &mut report).await,
+        Err(error) => Err(error),
+    };
+    let result = match loaded {
+        Ok((built, load_ms)) => {
+            manager.lock().await.insert(built);
+            report(ReloadEvent::Ready { load_ms });
+            Ok(())
+        }
+        Err(error) => {
+            report(ReloadEvent::Failed {
+                error: error.clone(),
+            });
+            for (k, previous) in evicted {
+                restore(manager, &k, previous, timeouts.load, &mut report).await;
             }
-            Err(error) => {
-                report(ReloadEvent::Failed {
-                    error: error.clone(),
-                });
-                if let Some(previous) = previous {
-                    restore(&mut *model, previous, timeouts.load, &mut report).await;
-                }
-                Err(error)
-            }
+            Err(error)
         }
     };
 
-    generations.resume().await;
+    if let Some(scope) = drained {
+        resume(generations, scope).await;
+    }
     result
 }
 
-/// Free the resident model: the backend's UnloadModel, sent when no model the
-/// organization permits fits this node. Drains first, as a switch does, so a
-/// straggling generation cannot hold the model for its whole run. Returns
-/// whether a model was resident.
+/// Free the model under `key`, or every resident when `key` is None: the
+/// backend's UnloadModel. Drains first, as a switch does, so a straggling
+/// generation cannot hold the model for its whole run. The models left grow
+/// back into what it freed. Returns whether a model was resident.
 pub async fn unload<M: ModelSlot>(
     manager: &Mutex<M>,
     generations: &Generations,
-    drain: Duration,
+    key: Option<&str>,
+    timeout: Duration,
 ) -> bool {
-    let drained = generations.drain(drain).await;
-    if drained.cancelled > 0 {
-        println!(
-            "Drain timed out: cancelled {} generation(s)",
-            drained.cancelled
-        );
+    let going: Vec<String> = manager
+        .lock()
+        .await
+        .residents()
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| key.is_none_or(|key| key == k))
+        .collect();
+    if going.is_empty() {
+        return false;
     }
-    let was_loaded = {
+    let scope = key.map_or(Scope::Node, Scope::Model);
+    drain(generations, scope, timeout).await;
+    {
         let mut model = manager.lock().await;
-        let was_loaded = model.loaded().is_some();
-        model.unload();
-        was_loaded
-    };
-    generations.resume().await;
-    was_loaded
+        for k in &going {
+            model.unload(k);
+        }
+    }
+    resume(generations, scope).await;
+    if key.is_some() {
+        M::regrow(manager, timeout).await;
+    }
+    true
 }
 
-/// Load `path`, re-reporting Loading with the elapsed time until it is done.
+/// Build `plan`, re-reporting Loading with the elapsed time until it is done.
 async fn timed_load<M: ModelSlot, R: FnMut(ReloadEvent)>(
-    model: &mut M,
-    target: LoadTarget,
+    plan: M::Plan,
     timeouts: &ReloadTimeouts,
     report: &mut R,
-) -> Result<u32, String> {
+) -> Result<(M::Built, u32), String> {
     let started = Instant::now();
-    let load = tokio::time::timeout(timeouts.load, model.load(target));
+    let load = tokio::time::timeout(timeouts.load, M::build(plan));
     tokio::pin!(load);
 
     report(ReloadEvent::Loading { load_ms: 0 });
@@ -217,7 +325,7 @@ async fn timed_load<M: ModelSlot, R: FnMut(ReloadEvent)>(
         tokio::select! {
             outcome = &mut load => {
                 return match outcome {
-                    Ok(Ok(())) => Ok(elapsed_ms(started)),
+                    Ok(Ok(built)) => Ok((built, elapsed_ms(started))),
                     Ok(Err(error)) => Err(error),
                     Err(_) => Err(format!(
                         "Model load timed out after {}s", timeouts.load.as_secs()
@@ -230,17 +338,28 @@ async fn timed_load<M: ModelSlot, R: FnMut(ReloadEvent)>(
 }
 
 async fn restore<M: ModelSlot, R: FnMut(ReloadEvent)>(
-    model: &mut M,
+    manager: &Mutex<M>,
+    key: &str,
     previous: LoadTarget,
     load_timeout: Duration,
     report: &mut R,
 ) {
     let started = Instant::now();
-    match tokio::time::timeout(load_timeout, model.load(previous.clone())).await {
-        Ok(Ok(())) => report(ReloadEvent::Restored {
-            path: previous.path().to_path_buf(),
-            load_ms: elapsed_ms(started),
-        }),
+    let plan = match manager.lock().await.prepare(key, previous.clone()) {
+        Ok(plan) => plan,
+        Err(error) => {
+            eprintln!("Could not restore {:?} either: {}", previous, error);
+            return;
+        }
+    };
+    match tokio::time::timeout(load_timeout, M::build(plan)).await {
+        Ok(Ok(built)) => {
+            manager.lock().await.insert(built);
+            report(ReloadEvent::Restored {
+                path: previous.path().to_path_buf(),
+                load_ms: elapsed_ms(started),
+            })
+        }
         Ok(Err(error)) => eprintln!("Could not restore {:?} either: {}", previous, error),
         Err(_) => eprintln!("Restoring {:?} timed out", previous),
     }
@@ -257,55 +376,96 @@ mod tests {
 
     #[derive(Default)]
     struct FakeModel {
-        resident: Option<PathBuf>,
-        /// The layer range of a resident pool part; None for a whole model.
-        resident_range: Option<LayerRange>,
+        resident: Vec<(String, LoadTarget)>,
         /// Loads that started while another model was still resident.
         double_resident_loads: usize,
         load_delay: Duration,
         fails: Vec<PathBuf>,
     }
 
+    const KEY: &str = "new";
+
     impl FakeModel {
         fn serving(path: &str) -> Self {
+            Self::with(&[("old", path)])
+        }
+
+        fn with(models: &[(&str, &str)]) -> Self {
             Self {
-                resident: Some(PathBuf::from(path)),
+                resident: models
+                    .iter()
+                    .map(|(k, p)| (k.to_string(), LoadTarget::Whole(PathBuf::from(p))))
+                    .collect(),
                 ..Default::default()
             }
         }
+
+        /// The path of the only resident; None when there are none.
+        fn only(&self) -> Option<PathBuf> {
+            assert!(
+                self.resident.len() <= 1,
+                "several resident: {:?}",
+                self.resident
+            );
+            self.resident.first().map(|(_, t)| t.path().to_path_buf())
+        }
+
+        fn loaded(&self) -> Option<LoadTarget> {
+            self.resident.first().map(|(_, t)| t.clone())
+        }
+
+        fn paths(&self) -> Vec<PathBuf> {
+            self.resident
+                .iter()
+                .map(|(_, t)| t.path().to_path_buf())
+                .collect()
+        }
+    }
+
+    struct FakePlan {
+        key: String,
+        target: LoadTarget,
+        delay: Duration,
+        fails: bool,
     }
 
     impl ModelSlot for FakeModel {
-        fn loaded(&self) -> Option<LoadTarget> {
-            let path = self.resident.clone()?;
-            Some(match self.resident_range {
-                Some(range) => LoadTarget::Part { path, range },
-                None => LoadTarget::Whole(path),
+        type Plan = FakePlan;
+        type Built = (String, LoadTarget);
+
+        fn residents(&self) -> Vec<(String, LoadTarget)> {
+            self.resident.clone()
+        }
+
+        fn unload(&mut self, key: &str) {
+            self.resident.retain(|(k, _)| k != key);
+        }
+
+        fn prepare(&mut self, key: &str, target: LoadTarget) -> Result<FakePlan, String> {
+            self.unload(key);
+            if !self.resident.is_empty() {
+                self.double_resident_loads += 1;
+            }
+            Ok(FakePlan {
+                key: key.to_string(),
+                fails: self.fails.contains(&target.path().to_path_buf()),
+                target,
+                delay: self.load_delay,
             })
         }
 
-        fn unload(&mut self) {
-            self.resident = None;
-            self.resident_range = None;
-        }
-
-        fn load(&mut self, target: LoadTarget) -> BoxFuture<'_, Result<(), String>> {
+        fn build(plan: FakePlan) -> BoxFuture<'static, Result<(String, LoadTarget), String>> {
             Box::pin(async move {
-                if self.resident.is_some() {
-                    self.double_resident_loads += 1;
+                tokio::time::sleep(plan.delay).await;
+                if plan.fails {
+                    return Err(format!("cannot load {:?}", plan.target.path()));
                 }
-                tokio::time::sleep(self.load_delay).await;
-                let (path, range) = match target {
-                    LoadTarget::Whole(path) => (path, None),
-                    LoadTarget::Part { path, range } => (path, Some(range)),
-                };
-                if self.fails.contains(&path) {
-                    return Err(format!("cannot load {:?}", path));
-                }
-                self.resident = Some(path);
-                self.resident_range = range;
-                Ok(())
+                Ok((plan.key, plan.target))
             })
+        }
+
+        fn insert(&mut self, built: (String, LoadTarget)) {
+            self.resident.push(built);
         }
     }
 
@@ -357,6 +517,8 @@ mod tests {
                 reload(
                     &*manager,
                     &generations,
+                    KEY,
+                    Others::Replace,
                     async { download.await.unwrap() },
                     fast(),
                     report,
@@ -376,7 +538,7 @@ mod tests {
                 .await
                 .expect("the download must not hold the model_manager lock");
             assert_eq!(
-                model.resident,
+                model.only(),
                 Some(PathBuf::from(OLD)),
                 "still serving the old model"
             );
@@ -394,7 +556,7 @@ mod tests {
             .unwrap();
         switch.await.unwrap().unwrap();
 
-        assert_eq!(manager.lock().await.resident, Some(PathBuf::from(NEW)));
+        assert_eq!(manager.lock().await.only(), Some(PathBuf::from(NEW)));
         assert_eq!(kinds(&events), ["draining", "loading", "ready"]);
     }
 
@@ -407,12 +569,23 @@ mod tests {
 
         let switch = tokio::spawn({
             let (manager, generations) = (manager.clone(), generations.clone());
-            async move { reload(&*manager, &generations, ready(NEW), fast(), report).await }
+            async move {
+                reload(
+                    &*manager,
+                    &generations,
+                    KEY,
+                    Others::Replace,
+                    ready(NEW),
+                    fast(),
+                    report,
+                )
+                .await
+            }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         assert_eq!(kinds(&events), ["draining"]);
-        assert_eq!(manager.lock().await.resident, Some(PathBuf::from(OLD)));
+        assert_eq!(manager.lock().await.only(), Some(PathBuf::from(OLD)));
         assert!(
             generations.begin("r2").await.is_none(),
             "draining stops accepting"
@@ -436,11 +609,11 @@ mod tests {
 
         let unloading = tokio::spawn({
             let (manager, generations) = (manager.clone(), generations.clone());
-            async move { unload(&*manager, &generations, Duration::from_secs(5)).await }
+            async move { unload(&*manager, &generations, None, Duration::from_secs(5)).await }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        assert_eq!(manager.lock().await.resident, Some(PathBuf::from(OLD)));
+        assert_eq!(manager.lock().await.only(), Some(PathBuf::from(OLD)));
         assert!(
             generations.begin("r2").await.is_none(),
             "draining stops accepting"
@@ -449,7 +622,7 @@ mod tests {
         generations.finish("r1").await;
 
         assert!(unloading.await.unwrap(), "a model was resident");
-        assert_eq!(manager.lock().await.resident, None);
+        assert_eq!(manager.lock().await.only(), None);
         assert!(
             generations.begin("r3").await.is_some(),
             "accepting again once unloaded"
@@ -461,8 +634,8 @@ mod tests {
         let manager = Mutex::new(FakeModel::default());
         let generations = Generations::new();
 
-        assert!(!unload(&manager, &generations, Duration::from_secs(5)).await);
-        assert_eq!(manager.lock().await.resident, None);
+        assert!(!unload(&manager, &generations, None, Duration::from_secs(5)).await);
+        assert_eq!(manager.lock().await.only(), None);
         assert!(!generations.is_draining().await);
     }
 
@@ -471,16 +644,24 @@ mod tests {
         let manager = Mutex::new(FakeModel::serving(OLD));
         let (_, report) = recorder();
 
-        reload(&manager, &Generations::new(), ready(NEW), fast(), report)
-            .await
-            .unwrap();
+        reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Replace,
+            ready(NEW),
+            fast(),
+            report,
+        )
+        .await
+        .unwrap();
 
         let model = manager.lock().await;
         assert_eq!(
             model.double_resident_loads, 0,
             "both models were resident at once"
         );
-        assert_eq!(model.resident, Some(PathBuf::from(NEW)));
+        assert_eq!(model.only(), Some(PathBuf::from(NEW)));
     }
 
     #[tokio::test]
@@ -495,9 +676,17 @@ mod tests {
             ..fast()
         };
 
-        reload(&manager, &Generations::new(), ready(NEW), timeouts, report)
-            .await
-            .unwrap();
+        reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Replace,
+            ready(NEW),
+            timeouts,
+            report,
+        )
+        .await
+        .unwrap();
 
         let events = events.lock().unwrap();
         let loading: Vec<u32> = events
@@ -524,7 +713,16 @@ mod tests {
         let generations = Generations::new();
         let (events, report) = recorder();
 
-        let result = reload(&manager, &generations, ready(NEW), fast(), report).await;
+        let result = reload(
+            &manager,
+            &generations,
+            KEY,
+            Others::Replace,
+            ready(NEW),
+            fast(),
+            report,
+        )
+        .await;
 
         assert!(result.is_err());
         assert_eq!(
@@ -535,7 +733,7 @@ mod tests {
             events.lock().unwrap().last(),
             Some(ReloadEvent::Restored { path, .. }) if path == Path::new(OLD)
         ));
-        assert_eq!(manager.lock().await.resident, Some(PathBuf::from(OLD)));
+        assert_eq!(manager.lock().await.only(), Some(PathBuf::from(OLD)));
         assert!(
             !generations.is_draining().await,
             "back in service on the old model"
@@ -551,6 +749,8 @@ mod tests {
         let result = reload(
             &manager,
             &generations,
+            KEY,
+            Others::Replace,
             async { Err("HTTP error: 404 Not Found".to_string()) },
             fast(),
             report,
@@ -559,7 +759,7 @@ mod tests {
 
         assert_eq!(result, Err("HTTP error: 404 Not Found".to_string()));
         assert_eq!(kinds(&events), ["failed"]);
-        assert_eq!(manager.lock().await.resident, Some(PathBuf::from(OLD)));
+        assert_eq!(manager.lock().await.only(), Some(PathBuf::from(OLD)));
         assert!(!generations.is_draining().await);
     }
 
@@ -577,9 +777,17 @@ mod tests {
             Ok(LoadTarget::Whole(PathBuf::from(NEW)))
         };
 
-        reload(&manager, &Generations::new(), download, timeouts, report)
-            .await
-            .unwrap();
+        reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Replace,
+            download,
+            timeouts,
+            report,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -594,7 +802,16 @@ mod tests {
             ..fast()
         };
 
-        let result = reload(&manager, &Generations::new(), ready(NEW), timeouts, report).await;
+        let result = reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Replace,
+            ready(NEW),
+            timeouts,
+            report,
+        )
+        .await;
 
         assert!(result.unwrap_err().contains("timed out"));
         // The restore is bounded by the same timeout, so it times out too and
@@ -617,9 +834,17 @@ mod tests {
         let manager = Mutex::new(FakeModel::serving(OLD));
         let (events, report) = recorder();
 
-        reload(&manager, &Generations::new(), ready_part(), fast(), report)
-            .await
-            .unwrap();
+        reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Replace,
+            ready_part(),
+            fast(),
+            report,
+        )
+        .await
+        .unwrap();
 
         let model = manager.lock().await;
         assert_eq!(model.double_resident_loads, 0, "one model at a time (D11)");
@@ -640,14 +865,22 @@ mod tests {
             range: HEAD,
         };
         let manager = Mutex::new(FakeModel {
-            resident: Some(PathBuf::from(PART)),
-            resident_range: Some(HEAD),
+            resident: vec![("part".to_string(), previous.clone())],
             fails: vec![PathBuf::from(NEW)],
             ..Default::default()
         });
         let (events, report) = recorder();
 
-        let result = reload(&manager, &Generations::new(), ready(NEW), fast(), report).await;
+        let result = reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Replace,
+            ready(NEW),
+            fast(),
+            report,
+        )
+        .await;
 
         assert!(result.is_err());
         assert_eq!(
@@ -655,5 +888,171 @@ mod tests {
             ["draining", "loading", "failed", "restored"]
         );
         assert_eq!(manager.lock().await.loaded(), Some(previous));
+        assert_eq!(manager.lock().await.resident.len(), 1);
+    }
+
+    const OTHER: &str = "/models/other.gguf";
+
+    #[tokio::test]
+    async fn a_multi_model_load_next_to_a_resident_keeps_it_and_does_not_drain() {
+        let manager = Mutex::new(FakeModel::serving(OLD));
+        let generations = Generations::new();
+        generations.begin("r1").await.unwrap();
+        let (events, report) = recorder();
+
+        reload(
+            &manager,
+            &generations,
+            KEY,
+            Others::Keep,
+            ready(NEW),
+            fast(),
+            report,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            manager.lock().await.paths(),
+            [PathBuf::from(OLD), PathBuf::from(NEW)]
+        );
+        assert_eq!(kinds(&events), ["draining", "loading", "ready"]);
+        assert!(
+            generations.begin("r2").await.is_some(),
+            "nothing was unloaded, so nothing stopped accepting"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multi_model_failed_load_of_b_never_touches_a() {
+        let manager = Mutex::new(FakeModel {
+            fails: vec![PathBuf::from(NEW)],
+            ..FakeModel::serving(OLD)
+        });
+        let (events, report) = recorder();
+
+        let result = reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Keep,
+            ready(NEW),
+            fast(),
+            report,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(kinds(&events), ["draining", "loading", "failed"]);
+        assert_eq!(manager.lock().await.only(), Some(PathBuf::from(OLD)));
+    }
+
+    #[tokio::test]
+    async fn a_multi_model_reload_of_a_key_replaces_only_that_key() {
+        let manager = Mutex::new(FakeModel::with(&[(KEY, OLD), ("other", OTHER)]));
+        let generations = Generations::new();
+        // A generation on the other model, still running throughout.
+        let on_other = generations.begin("r1").await.unwrap();
+        assert!(generations.attach("r1", "other").await);
+        let (_, report) = recorder();
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            reload(
+                &manager,
+                &generations,
+                KEY,
+                Others::Keep,
+                ready(NEW),
+                fast(),
+                report,
+            ),
+        )
+        .await
+        .expect("reloading one key must not wait for another model's generations")
+        .unwrap();
+
+        assert!(!on_other.is_cancelled());
+        assert_eq!(
+            manager.lock().await.paths(),
+            [PathBuf::from(OTHER), PathBuf::from(NEW)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multi_model_failed_reload_of_a_key_restores_only_that_key() {
+        let manager = Mutex::new(FakeModel {
+            fails: vec![PathBuf::from(NEW)],
+            ..FakeModel::with(&[(KEY, OLD), ("other", OTHER)])
+        });
+        let (events, report) = recorder();
+
+        let result = reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Keep,
+            ready(NEW),
+            fast(),
+            report,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            kinds(&events),
+            ["draining", "loading", "failed", "restored"]
+        );
+        assert_eq!(
+            manager.lock().await.paths(),
+            [PathBuf::from(OTHER), PathBuf::from(OLD)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multi_model_part_replaces_every_resident_and_restores_them_on_failure() {
+        let manager = Mutex::new(FakeModel {
+            fails: vec![PathBuf::from(PART)],
+            ..FakeModel::with(&[("a", OLD), ("b", OTHER)])
+        });
+        let (events, report) = recorder();
+
+        let result = reload(
+            &manager,
+            &Generations::new(),
+            KEY,
+            Others::Keep,
+            ready_part(),
+            fast(),
+            report,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            manager.lock().await.double_resident_loads,
+            1,
+            "the part loads alone; only the second restore loads next to the first"
+        );
+        assert_eq!(
+            kinds(&events),
+            ["draining", "loading", "failed", "restored", "restored"]
+        );
+        assert_eq!(
+            manager.lock().await.paths(),
+            [PathBuf::from(OLD), PathBuf::from(OTHER)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multi_model_unload_by_key_leaves_the_others() {
+        let manager = Mutex::new(FakeModel::with(&[("a", OLD), ("b", OTHER)]));
+        let generations = Generations::new();
+
+        assert!(unload(&manager, &generations, Some("a"), Duration::from_secs(5)).await);
+        assert!(!unload(&manager, &generations, Some("a"), Duration::from_secs(5)).await);
+
+        assert_eq!(manager.lock().await.only(), Some(PathBuf::from(OTHER)));
+        assert!(!generations.is_draining().await);
     }
 }

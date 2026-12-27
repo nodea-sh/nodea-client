@@ -58,7 +58,14 @@ impl Plan {
         let prompt = applied
             .tokenize_prompt(&inner.model, add_bos)
             .map_err(|e| format!("Could not tokenize the prompt: {e}"))?;
-        Self::with_prompt(&inner.model, inner.n_ctx, inputs, applied, options, prompt)
+        Self::with_prompt(
+            &inner.model,
+            inner.n_ctx(),
+            inputs,
+            applied,
+            options,
+            prompt,
+        )
     }
 
     /// Build a plan over `model`'s vocabulary with the prompt already

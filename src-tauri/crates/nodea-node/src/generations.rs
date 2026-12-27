@@ -2,14 +2,18 @@
 //
 // One cancellation token per generation, keyed by request id, so a
 // CancelGeneration from the backend can stop a specific one. Held outside
-// ModelManager because a generation holds the model_manager lock for its whole
-// run - a cancel that needed that lock could never arrive in time to matter.
+// ModelManager because a generation holds its model's lock for its whole run -
+// a cancel that needed that lock could never arrive in time to matter.
 //
 // The accepting flag lives under the same lock as the map, so "is this node
 // draining?" and "register this generation" are one step: a generation can
 // never slip in after drain() has looked at the map and decided it was empty.
+//
+// A generation is attached to the resident model it runs on once it has one
+// (`attach`), so switching one model drains only that model's generations
+// (`drain_model`) and the other residents keep serving (D3, R2.4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -24,7 +28,15 @@ const CANCEL_GRACE: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct State {
     draining: bool,
-    cancels: HashMap<String, CancellationToken>,
+    /// Models being switched or unloaded: no generation attaches to them.
+    draining_models: HashSet<String>,
+    cancels: HashMap<String, Running>,
+}
+
+struct Running {
+    cancel: CancellationToken,
+    /// The resident it runs on; None until attached (or a pool stage).
+    model: Option<String>,
 }
 
 #[derive(Default)]
@@ -52,8 +64,28 @@ impl Generations {
             return None;
         }
         let token = CancellationToken::new();
-        state.cancels.insert(request_id.to_string(), token.clone());
+        state.cancels.insert(
+            request_id.to_string(),
+            Running {
+                cancel: token.clone(),
+                model: None,
+            },
+        );
         Some(token)
+    }
+
+    /// Mark a registered generation as running on the model under
+    /// `model_key`. False while that model is draining: it is about to be
+    /// unloaded, so the generation must not start on it.
+    pub async fn attach(&self, request_id: &str, model_key: &str) -> bool {
+        let mut state = self.state.lock().await;
+        if state.draining_models.contains(model_key) {
+            return false;
+        }
+        if let Some(running) = state.cancels.get_mut(request_id) {
+            running.model = Some(model_key.to_string());
+        }
+        true
     }
 
     pub async fn finish(&self, request_id: &str) {
@@ -64,8 +96,8 @@ impl Generations {
     /// it already finished and the cancel lost the race.
     pub async fn cancel(&self, request_id: &str) -> bool {
         match self.state.lock().await.cancels.get(request_id) {
-            Some(token) => {
-                token.cancel();
+            Some(running) => {
+                running.cancel.cancel();
                 true
             }
             None => false,
@@ -85,20 +117,7 @@ impl Generations {
     /// period to unwind. The gate stays closed until resume().
     pub async fn drain(&self, timeout: Duration) -> DrainOutcome {
         self.state.lock().await.draining = true;
-
-        if self.wait_until_empty(timeout).await {
-            return DrainOutcome { cancelled: 0 };
-        }
-
-        let cancelled = {
-            let state = self.state.lock().await;
-            for token in state.cancels.values() {
-                token.cancel();
-            }
-            state.cancels.len()
-        };
-        self.wait_until_empty(CANCEL_GRACE).await;
-        DrainOutcome { cancelled }
+        self.wait_or_cancel(None, timeout).await
     }
 
     /// Accept generations again.
@@ -106,10 +125,54 @@ impl Generations {
         self.state.lock().await.draining = false;
     }
 
-    async fn wait_until_empty(&self, timeout: Duration) -> bool {
+    /// drain() for one resident model: stop attaching generations to
+    /// `model_key`, then wait for (and past `timeout` cancel) the ones that
+    /// run on it. Generations on other models are not touched. Closed until
+    /// resume_model().
+    pub async fn drain_model(&self, model_key: &str, timeout: Duration) -> DrainOutcome {
+        self.state
+            .lock()
+            .await
+            .draining_models
+            .insert(model_key.to_string());
+        self.wait_or_cancel(Some(model_key), timeout).await
+    }
+
+    /// Attach generations to `model_key` again.
+    pub async fn resume_model(&self, model_key: &str) {
+        self.state.lock().await.draining_models.remove(model_key);
+    }
+
+    /// Wait for the generations on `model` (every one when None) to finish,
+    /// cancelling those still running at `timeout`.
+    async fn wait_or_cancel(&self, model: Option<&str>, timeout: Duration) -> DrainOutcome {
+        if self.wait_until_empty(model, timeout).await {
+            return DrainOutcome { cancelled: 0 };
+        }
+
+        let cancelled = {
+            let state = self.state.lock().await;
+            let running: Vec<_> = state.cancels.values().filter(|r| on(r, model)).collect();
+            for r in &running {
+                r.cancel.cancel();
+            }
+            running.len()
+        };
+        self.wait_until_empty(model, CANCEL_GRACE).await;
+        DrainOutcome { cancelled }
+    }
+
+    async fn wait_until_empty(&self, model: Option<&str>, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if self.state.lock().await.cancels.is_empty() {
+            if !self
+                .state
+                .lock()
+                .await
+                .cancels
+                .values()
+                .any(|r| on(r, model))
+            {
                 return true;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -118,6 +181,11 @@ impl Generations {
             tokio::time::sleep(DRAIN_POLL).await;
         }
     }
+}
+
+/// Whether `running` is on `model` (every generation is on None).
+fn on(running: &Running, model: Option<&str>) -> bool {
+    model.is_none_or(|m| running.model.as_deref() == Some(m))
 }
 
 #[cfg(test)]
@@ -202,5 +270,39 @@ mod tests {
         assert_eq!(outcome, DrainOutcome { cancelled: 1 });
         assert!(token.is_cancelled());
         assert_eq!(generations.in_flight().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_multi_model_drain_of_one_model_leaves_the_others_running() {
+        let generations = Arc::new(Generations::new());
+        let on_a = generations.begin("a1").await.unwrap();
+        assert!(generations.attach("a1", "a").await);
+        let on_b = generations.begin("b1").await.unwrap();
+        assert!(generations.attach("b1", "b").await);
+        // a1 stops as soon as it is cancelled, as a real generation does.
+        tokio::spawn({
+            let (generations, on_a) = (generations.clone(), on_a.clone());
+            async move {
+                on_a.cancelled().await;
+                generations.finish("a1").await;
+            }
+        });
+
+        let outcome = generations
+            .drain_model("a", Duration::from_millis(50))
+            .await;
+
+        // a1 never finished, so it was cancelled; b1 was not touched.
+        assert_eq!(outcome, DrainOutcome { cancelled: 1 });
+        assert!(on_a.is_cancelled());
+        assert!(!on_b.is_cancelled());
+        // Model a takes no new generations; b and the node still do.
+        assert!(generations.begin("a2").await.is_some());
+        assert!(!generations.attach("a2", "a").await);
+        assert!(generations.begin("b2").await.is_some());
+        assert!(generations.attach("b2", "b").await);
+
+        generations.resume_model("a").await;
+        assert!(generations.attach("a2", "a").await);
     }
 }

@@ -48,7 +48,7 @@ const SCENARIOS: &[&str] = &[
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                    [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,concurrent]
                    [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N]
-                   [--label name] [--out file.json]
+                   [--label name] [--out file.json] [--idle-model <name|path.gguf>]
 
   --model      a test model name from tests/models.toml (smoke, tools, lfm2, gemma3)
                or a path to a GGUF
@@ -65,7 +65,9 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
   --warmup     unmeasured runs per scenario first (default 1)
   --n-ctx      context size (default 8192, what a node loads today)
   --label      free text stored in the JSON, e.g. main@abc1234
-  --out        write the JSON here (default stdout)";
+  --out        write the JSON here (default stdout)
+  --idle-model load this model too, first, and keep it resident and idle while
+               the benchmark runs: a node holding two models";
 
 struct Args {
     model: String,
@@ -75,6 +77,7 @@ struct Args {
     load: LoadOptions,
     label: String,
     out: Option<PathBuf>,
+    idle_model: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -89,6 +92,7 @@ fn parse_args() -> Result<Args, String> {
         },
         label: String::new(),
         out: None,
+        idle_model: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -105,6 +109,7 @@ fn parse_args() -> Result<Args, String> {
             "--gpu-layers" => args.load.n_gpu_layers = number(value()?)? as u32,
             "--label" => args.label = value()?,
             "--out" => args.out = Some(PathBuf::from(value()?)),
+            "--idle-model" => args.idle_model = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -553,6 +558,12 @@ async fn run(args: Args) -> Result<(), String> {
     let memory = MemorySampler::start();
     let (n_ctx, n_gpu_layers) = (args.load.n_ctx.floor(), args.load.n_gpu_layers);
 
+    // Loaded first, as a node's resident model would be, and never used.
+    let _idle = match &args.idle_model {
+        Some(idle) => Some(Model::load(&model_path(idle)?, args.load).await?),
+        None => None,
+    };
+
     let load_start = Instant::now();
     let model = Model::load(&path, args.load).await?;
     let load_s = load_start.elapsed().as_secs_f64();
@@ -585,6 +596,7 @@ async fn run(args: Args) -> Result<(), String> {
             "info": info,
         },
         "load": {"n_ctx": n_ctx, "n_gpu_layers": n_gpu_layers, "load_s": load_s},
+        "idle_model": args.idle_model,
         "machine": machine(),
         "repeats": args.repeats,
         "warmup": args.warmup,

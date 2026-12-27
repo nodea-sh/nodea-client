@@ -8,8 +8,8 @@ use crate::catalogue;
 use crate::generations::{DrainOutcome, Generations};
 use crate::model_manager::{self, SharedModelManager};
 use crate::proto::{
-    stream_events_request, LoadShard, ModelLoadStatus, PoolPlacement, StreamEventsRequest,
-    StreamEventsResponse,
+    stream_events_request, DeviceIdentity, LoadShard, ModelLoadStatus, PoolPlacement,
+    StreamEventsRequest, StreamEventsResponse,
 };
 use crate::protocol::{self, ServerAction};
 use crate::reload::{self, LoadTarget, ReloadEvent, ReloadTimeouts};
@@ -82,7 +82,41 @@ pub trait NodeEvents: Clone + Send + Sync + 'static {
     fn log(&self, message_type: &str, content: &str) -> impl Future<Output = ()> + Send;
     /// Every progress callback of a whole-model download.
     fn download_progress(&self, progress: &model_manager::DownloadProgress);
+    /// The set of resident models changed (a load, a failed load, an
+    /// unload). Returns the DeviceIdentity to send the backend again, so it
+    /// sees every resident (R2.7); None sends nothing.
+    fn residents_changed(
+        &self,
+        _core: &NodeCore,
+    ) -> impl Future<Output = Option<DeviceIdentity>> + Send {
+        async { None }
+    }
 }
+
+/// After a change to the resident set: tell `events`, and send the backend
+/// the DeviceIdentity it returns.
+async fn residents_changed<E: NodeEvents>(
+    core: &NodeCore,
+    events: &E,
+    tx: &Outbox,
+    device_id: &str,
+) {
+    let Some(identity) = events.residents_changed(core).await else {
+        return;
+    };
+    let message = StreamEventsRequest {
+        msg: Some(stream_events_request::Msg::DeviceIdentity(identity)),
+        user_id: String::new(),
+        device_id: device_id.to_string(),
+    };
+    if let Err(e) = tx.send(message).await {
+        eprintln!("Could not send the DeviceIdentity again: {}", e);
+    }
+}
+
+/// The error_code a request gets when the model it names is not resident,
+/// or when it names none and the node has no single chat model (R1.4).
+pub const MODEL_NOT_LOADED: &str = "model_not_loaded";
 
 /// Handle one message from the backend. Stage messages (a pooled request,
 /// StageForward, EndStage) go to `stage::StageRouter`; it hands back
@@ -137,6 +171,7 @@ pub async fn handle_message<E: NodeEvents>(
             request_id,
             turns,
             options,
+            model_key,
         } => {
             let content = format!("ChatCompletionRequest with {} messages", turns.len());
             events.log("ChatCompletionRequest", &content).await;
@@ -162,10 +197,12 @@ pub async fn handle_message<E: NodeEvents>(
             tokio::spawn(async move {
                 let result = handle_chat_completion(
                     &core.model_manager,
+                    &core.generations,
                     &events,
                     &tx,
                     &device_id,
                     &request_id,
+                    model_key.as_deref(),
                     turns,
                     *options,
                     &cancel,
@@ -190,9 +227,9 @@ pub async fn handle_message<E: NodeEvents>(
         }
         ServerAction::Cancel { request_id } => {
             // The backend's client went away. Cancelling matters because
-            // handle_chat_completion holds the model_manager lock for the whole
-            // generation, so an abandoned request otherwise pins the node until
-            // it finishes on its own.
+            // handle_chat_completion holds its model's lock for the whole
+            // generation, so an abandoned request otherwise pins that model
+            // until it finishes on its own.
             if core.generations.cancel(&request_id).await {
                 events
                     .log(
@@ -208,10 +245,11 @@ pub async fn handle_message<E: NodeEvents>(
             model_name,
             model_ref,
             model_key,
+            keep_others,
         } => {
             let content = format!(
-                "LoadModel: {} (ref: {}, key: {})",
-                model_name, model_ref, model_key
+                "LoadModel: {} (ref: {}, key: {}, keep_others: {})",
+                model_name, model_ref, model_key, keep_others
             );
             events.log("LoadModel", &content).await;
 
@@ -229,6 +267,7 @@ pub async fn handle_message<E: NodeEvents>(
                     &model_name,
                     &model_ref,
                     &model_key,
+                    keep_others,
                 )
                 .await
                 {
@@ -239,19 +278,25 @@ pub async fn handle_message<E: NodeEvents>(
                 }
             });
         }
-        ServerAction::Unload => {
-            // No model the organization permits fits this node (e.g. it
-            // disabled the one this node served). The backend has already
-            // stopped routing here; free the model so the node matches it.
-            // Previously only logged, which left the model resident and the
-            // app showing Ready while the backend counted the node as empty.
-            events
-                .log("UnloadModel", "UnloadModel received; freeing the model")
-                .await;
+        ServerAction::Unload { model_key } => {
+            // With no key, no model the organization permits fits this node
+            // (e.g. it disabled the one this node served); with one, the
+            // backend moves that model elsewhere (R1.3). It has already
+            // stopped routing it here; free it so the node matches.
+            let content = match &model_key {
+                Some(key) => format!("UnloadModel received; freeing {key}"),
+                None => "UnloadModel received; freeing every model".to_string(),
+            };
+            events.log("UnloadModel", &content).await;
 
-            let (core, events) = (core.clone(), events.clone());
+            let (core, events, tx, device_id) = (
+                core.clone(),
+                events.clone(),
+                tx.clone(),
+                device_id.to_string(),
+            );
             tokio::spawn(async move {
-                handle_unload_model(&core, &events).await;
+                handle_unload_model(&core, &events, &tx, &device_id, model_key.as_deref()).await;
             });
         }
         ServerAction::LoadShard(shard) => {
@@ -327,10 +372,12 @@ async fn send_generation_error(
 #[allow(clippy::too_many_arguments)]
 async fn handle_chat_completion<E: NodeEvents>(
     model_manager: &SharedModelManager,
+    generations: &Generations,
     events: &E,
     tx: &Outbox,
     device_id: &str,
     request_id: &str,
+    model_key: Option<&str>,
     turns: Vec<model_manager::ChatTurn>,
     options: model_manager::GenerationOptions,
     cancel: &CancellationToken,
@@ -345,12 +392,22 @@ async fn handle_chat_completion<E: NodeEvents>(
         .log("ChatGenerate", &describe_chat_request(&turns))
         .await;
 
-    // Get a lock on the model manager
-    let model_mgr = model_manager.lock().await;
-
-    // Check if model is loaded
-    if !model_mgr.is_loaded() {
-        return Err("Model not loaded".into());
+    // The node lock only to find the model; the generation holds that
+    // model's own lock, so other residents keep serving (ADR-001).
+    let resident = model_manager.lock().await.resident(model_key);
+    let Some(resident) = resident else {
+        let message = match model_key {
+            Some(key) => format!("Model {key} is not loaded on this node"),
+            None => "Model not loaded".to_string(),
+        };
+        return Err(model_manager::GenerationError {
+            code: Some(MODEL_NOT_LOADED),
+            message,
+            prompt_tokens: None,
+        });
+    };
+    if !generations.attach(request_id, resident.key()).await {
+        return Err("Node is switching models; retry on another node".into());
     }
 
     // Prepare variables for the callback
@@ -359,7 +416,7 @@ async fn handle_chat_completion<E: NodeEvents>(
     let request_id_clone = request_id.to_string();
 
     // Generate response with streaming - NOTE: This is now async
-    let outcome = model_mgr
+    let outcome = resident
         .generate_streaming(&turns, &options, cancel, move |update| {
             let generated_text = wire::generated_text(&request_id_clone, &update);
 
@@ -554,17 +611,40 @@ fn file_name(path: &Path) -> String {
         .to_string()
 }
 
-async fn handle_unload_model<E: NodeEvents>(core: &NodeCore, events: &E) {
+async fn handle_unload_model<E: NodeEvents>(
+    core: &NodeCore,
+    events: &E,
+    tx: &Outbox,
+    device_id: &str,
+    model_key: Option<&str>,
+) {
     // Serialised with LoadModel, so an unload cannot land mid-switch.
     let _switch = core.model_switch.lock().await;
     let was_loaded = reload::unload(
         &*core.model_manager,
         &core.generations,
+        model_key,
         ReloadTimeouts::default().drain,
     )
     .await;
-    events.model_status(status::ModelStatus::NoModel).await;
-    events.pool_part(None).await;
+    let (latest, part) = {
+        let manager = core.model_manager.lock().await;
+        (
+            manager.loaded_model_path().map(file_name),
+            manager.loaded_part(),
+        )
+    };
+    let status = match latest {
+        Some(model_name) => status::ModelStatus::Ready {
+            model_name,
+            load_ms: None,
+        },
+        None => status::ModelStatus::NoModel,
+    };
+    events.model_status(status).await;
+    if part.is_none() {
+        events.pool_part(None).await;
+    }
     events
         .log(
             "UnloadModel",
@@ -575,6 +655,9 @@ async fn handle_unload_model<E: NodeEvents>(core: &NodeCore, events: &E) {
             },
         )
         .await;
+    if was_loaded {
+        residents_changed(core, events, tx, device_id).await;
+    }
 }
 
 async fn handle_load_model<E: NodeEvents>(
@@ -584,10 +667,14 @@ async fn handle_load_model<E: NodeEvents>(
     model_name: &str,
     model_ref: &str,
     model_key: &str,
+    keep_others: bool,
 ) -> Result<(), String> {
     let _switch = core.model_switch.lock().await;
-    // A whole model: whatever pool part this device held is going away.
-    events.pool_part(None).await;
+    // Replacing unloads any pool part; adding never loads next to one
+    // (R2.1), so the part view goes only when no part will be resident.
+    if !keep_others || core.model_manager.lock().await.loaded_part().is_none() {
+        events.pool_part(None).await;
+    }
 
     // What every ModelLoadStatus names: the registry key, never the filename.
     // Stated by the backend, never derived - and remembered, so this file can
@@ -623,26 +710,59 @@ async fn handle_load_model<E: NodeEvents>(
         catalogue::remember(&core.model_cache_dir, model_name, model_key);
     }
 
+    // Residents are keyed by registry key; without one, by file name.
+    let resident_key = registry_key.as_deref().unwrap_or(model_name);
+
     // The server sends LoadModel on every fresh connection, including a
     // reconnect after the user just paused and resumed sharing - it has no
     // way to know this device already has the model warm in memory.
-    if core
+    let warm = core
         .model_manager
         .lock()
         .await
-        .is_model_loaded_and_matches(model_name)
-    {
+        .resident(Some(resident_key))
+        .filter(|r| r.path().file_name() == Some(std::ffi::OsStr::new(model_name)));
+    if let Some(warm) = warm {
         println!("Model {} already loaded - skipping reload", model_name);
+        // Replacing with a model already resident leaves only that one.
+        if !keep_others {
+            let others: Vec<String> = core
+                .model_manager
+                .lock()
+                .await
+                .residents()
+                .iter()
+                .map(|r| r.key().to_string())
+                .filter(|k| k != resident_key)
+                .collect();
+            for key in &others {
+                reload::unload(
+                    &*core.model_manager,
+                    &core.generations,
+                    Some(key),
+                    ReloadTimeouts::default().drain,
+                )
+                .await;
+            }
+            if !others.is_empty() {
+                residents_changed(core, events, &reporter.tx, &reporter.device_id).await;
+            }
+        }
         events
             .model_status(status::ModelStatus::Ready {
                 model_name: model_name.to_string(),
                 load_ms: None,
             })
             .await;
-        let n_ctx = core.model_manager.lock().await.loaded_n_ctx();
-        reporter.ready(registry_key.as_deref(), None, n_ctx).await;
+        reporter
+            .ready(registry_key.as_deref(), None, warm.n_ctx())
+            .await;
         return Ok(());
     }
+    core.model_manager
+        .lock()
+        .await
+        .set_model_ref(resident_key, model_ref);
 
     events
         .log(
@@ -659,7 +779,6 @@ async fn handle_load_model<E: NodeEvents>(
         "https://huggingface.co/{}/resolve/main/{}",
         model_ref, model_name
     );
-
     // No model_manager lock anywhere in here: the current model keeps serving
     // for the whole download (see reload.rs).
     let cache_dir = core.model_cache_dir.clone();
@@ -745,6 +864,15 @@ async fn handle_load_model<E: NodeEvents>(
     let switch = reload::reload(
         &*core.model_manager,
         &core.generations,
+        resident_key,
+        // keep_others adds the model next to the residents (R1.2); without
+        // it the node replaces what it holds, as a one-model node did, and
+        // restores it if the load fails.
+        if keep_others {
+            reload::Others::Keep
+        } else {
+            reload::Others::Replace
+        },
         download,
         ReloadTimeouts::default(),
         move |event| {
@@ -758,6 +886,7 @@ async fn handle_load_model<E: NodeEvents>(
                 events,
                 reporter,
                 model_name,
+                resident_key,
                 registry_key.as_deref(),
                 event,
             )
@@ -765,6 +894,7 @@ async fn handle_load_model<E: NodeEvents>(
         }
     };
     let (result, ()) = tokio::join!(switch, report_events);
+    residents_changed(core, events, &reporter.tx, &reporter.device_id).await;
     result
 }
 
@@ -833,6 +963,7 @@ async fn handle_load_shard<E: NodeEvents>(
         return Ok(());
     }
 
+    let resident_key = registry_key.as_deref().unwrap_or(&plan.file_name);
     let cache_dir = core.model_cache_dir.clone();
     let dest = cache_dir.join(&plan.file_name);
     let range = plan.range;
@@ -928,6 +1059,9 @@ async fn handle_load_shard<E: NodeEvents>(
     let switch = reload::reload(
         &*core.model_manager,
         &core.generations,
+        resident_key,
+        // A pool part always replaces everything (R2.1).
+        reload::Others::Replace,
         download,
         ReloadTimeouts::default(),
         move |event| {
@@ -941,6 +1075,7 @@ async fn handle_load_shard<E: NodeEvents>(
                 events,
                 reporter,
                 &plan.file_name,
+                resident_key,
                 registry_key.as_deref(),
                 event,
             )
@@ -948,6 +1083,7 @@ async fn handle_load_shard<E: NodeEvents>(
         }
     };
     let (result, ()) = tokio::join!(switch, report_events);
+    residents_changed(core, events, &reporter.tx, &reporter.device_id).await;
     result
 }
 
@@ -980,6 +1116,7 @@ async fn report_reload_event<E: NodeEvents>(
     events: &E,
     reporter: &LoadStatusReporter,
     model_name: &str,
+    resident_key: &str,
     registry_key: Option<&str>,
     event: ReloadEvent,
 ) {
@@ -1027,7 +1164,12 @@ async fn report_reload_event<E: NodeEvents>(
                     load_ms: Some(load_ms),
                 })
                 .await;
-            let n_ctx = core.model_manager.lock().await.loaded_n_ctx();
+            let n_ctx = core
+                .model_manager
+                .lock()
+                .await
+                .resident(Some(resident_key))
+                .and_then(|r| r.n_ctx());
             reporter.ready(registry_key, Some(load_ms), n_ctx).await;
         }
         ReloadEvent::Failed { error } => {
@@ -1070,7 +1212,14 @@ async fn report_reload_event<E: NodeEvents>(
                 placement: None,
                 ..reporter.clone()
             };
-            let n_ctx = core.model_manager.lock().await.loaded_n_ctx();
+            let n_ctx = core
+                .model_manager
+                .lock()
+                .await
+                .residents()
+                .into_iter()
+                .find(|r| r.path() == path)
+                .and_then(|r| r.n_ctx());
             reporter
                 .ready(previous_key.as_deref(), Some(load_ms), n_ctx)
                 .await;

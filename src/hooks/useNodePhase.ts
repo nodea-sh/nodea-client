@@ -39,10 +39,19 @@ export interface PoolPlacement {
   last_layer: number
   n_layer: number
 }
+/** A whole model resident on this device (src-tauri status.rs LoadedModelView). */
+export interface LoadedModel {
+  model_key: string
+  model_name: string
+  n_ctx?: number | null
+  memory_mb?: number | null
+}
 interface StatusSnapshot {
   connection: ConnectionStatus
   model: ModelStatus
   pool_placement?: PoolPlacement | null
+  /** Every whole model resident, oldest first; absent from an older app */
+  loaded_models?: LoadedModel[]
 }
 
 /* This device's pool as the Node page shows it (spec §17.1): the placement is
@@ -144,6 +153,8 @@ export interface NodeState {
   orgModelRef: string | null
   /** Set while this device holds a part of a pooled model */
   pool?: PoolInfo
+  /** Every whole model this device holds, oldest first */
+  loadedModels: LoadedModel[]
   /** Paused by Settings › Only while plugged in; plugging in resumes. */
   pausedForBattery: boolean
 }
@@ -242,6 +253,9 @@ export function useNodePhase({ passive = false }: { passive?: boolean } = {}): N
       ),
       lis<PoolPlacement | null>('pool-placement-changed', (e) =>
         setSnapshot((p) => (p ? { ...p, pool_placement: e.payload } : p))
+      ),
+      lis<LoadedModel[]>('loaded-models-changed', (e) =>
+        setSnapshot((p) => (p ? { ...p, loaded_models: e.payload } : p))
       ),
       // The tray's "Pause/Resume sharing" item (src-tauri/src/main.rs) calls
       // connect_grpc/disconnect_grpc directly and emits this so the app's own
@@ -366,6 +380,7 @@ export function useNodePhase({ passive = false }: { passive?: boolean } = {}): N
     orgHasModels,
     orgModelRef: enabledModel?.ref ?? null,
     pool,
+    loadedModels: snapshot?.loaded_models ?? [],
     pausedForBattery: phase === 'paused' && Boolean(power.view?.paused_for_battery),
   }
 }

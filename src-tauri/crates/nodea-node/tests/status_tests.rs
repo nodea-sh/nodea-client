@@ -167,6 +167,7 @@ mod tests {
                 load_ms: None,
             },
             pool_placement: None,
+            loaded_models: Vec::new(),
         };
 
         let json = serde_json::to_string(&snapshot).unwrap();

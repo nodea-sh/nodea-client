@@ -97,12 +97,47 @@ pub struct PoolPlacementView {
     pub n_layer: u32,
 }
 
+/// One whole model resident on this device, for the Status page (R2.8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadedModelView {
+    /// The key it was loaded under: the registry key, or its file name.
+    pub model_key: String,
+    /// The GGUF file.
+    pub model_name: String,
+    /// The context it runs with, in tokens.
+    pub n_ctx: Option<u32>,
+    /// What it takes in memory, in MB.
+    pub memory_mb: Option<u32>,
+}
+
+/// Every whole model resident in `manager`, oldest first.
+pub fn loaded_models(manager: &crate::model_manager::ModelManager) -> Vec<LoadedModelView> {
+    manager
+        .residents()
+        .iter()
+        .filter(|r| !r.is_part())
+        .map(|r| LoadedModelView {
+            model_key: r.key().to_string(),
+            model_name: r
+                .path()
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            n_ctx: r.n_ctx(),
+            memory_mb: r.memory_mb(),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub connection: ConnectionStatus,
     pub model: ModelStatus,
     #[serde(default)]
     pub pool_placement: Option<PoolPlacementView>,
+    /// Every whole model resident, oldest first; empty for a pool part.
+    #[serde(default)]
+    pub loaded_models: Vec<LoadedModelView>,
 }
 
 #[cfg(test)]
@@ -180,6 +215,7 @@ mod tests {
                 last_layer: 39,
                 n_layer: 80,
             }),
+            loaded_models: Vec::new(),
         })
         .unwrap();
         assert_eq!(
@@ -187,6 +223,24 @@ mod tests {
             serde_json::json!({
                 "pool_id": "pool-1", "model_ref": "owner/repo:Q4_K_M", "part": 1, "of": 2,
                 "first_layer": 0, "last_layer": 39, "n_layer": 80
+            })
+        );
+    }
+
+    #[test]
+    fn every_loaded_model_reaches_the_ui() {
+        // useNodePhase.ts reads these names.
+        let json = serde_json::to_value(LoadedModelView {
+            model_key: "smoke".to_string(),
+            model_name: "m.gguf".to_string(),
+            n_ctx: Some(8192),
+            memory_mb: Some(300),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "model_key": "smoke", "model_name": "m.gguf", "n_ctx": 8192, "memory_mb": 300
             })
         );
     }

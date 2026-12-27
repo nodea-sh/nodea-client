@@ -20,6 +20,7 @@ function node(phase: NodePhase, overrides: Partial<NodeState> = {}): NodeState {
     orgHasModels: true,
     orgModelRef: null,
     pausedForBattery: false,
+    loadedModels: [],
     ...overrides,
   }
 }

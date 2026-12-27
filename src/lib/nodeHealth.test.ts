@@ -18,6 +18,7 @@ const node = (overrides: Partial<NodeState>): NodeState => ({
   orgHasModels: true,
   orgModelRef: null,
   pausedForBattery: false,
+  loadedModels: [],
   ...overrides,
 })
 

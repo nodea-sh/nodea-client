@@ -107,6 +107,51 @@ fn a_fixed_context_never_exceeds_the_trained_one() {
     assert_eq!(model.info().n_ctx, Some(trained));
 }
 
+/// A resize rebuilds only the context: it shrinks to what a budget holds,
+/// never below the floor, keeps serving, refuses what no longer fits, and
+/// grows back to no more than the context the model loaded with.
+#[test]
+fn a_resized_context_shrinks_serves_and_grows_back() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let model = load(
+        &path,
+        ContextSize::Fit {
+            min: 512,
+            budget_mb: None,
+        },
+    );
+    let loaded = model.n_ctx();
+    let loaded_mb = model.memory_mb().unwrap();
+    let short =
+        req(r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":8,"temperature":0}"#);
+    let long = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"{}"}}],"max_tokens":4}}"#,
+        "word ".repeat(1000)
+    ));
+    assert!(run(&model, &long).error().is_none());
+
+    let started = std::time::Instant::now();
+    let shrunk = rt().block_on(model.resize_context(1)).unwrap();
+    eprintln!("shrink {loaded} -> {shrunk} took {:?}", started.elapsed());
+    assert_eq!(shrunk, 512);
+    assert_eq!(model.info().n_ctx, Some(512));
+    assert!(model.memory_mb().unwrap() < loaded_mb);
+    let answer = run(&model, &short);
+    assert_invariants(&short, &answer);
+    assert!(answer.error().is_none(), "{:?}", answer.error());
+    assert_eq!(
+        run(&model, &long).error_code(),
+        Some("context_length_exceeded")
+    );
+
+    let grown = rt().block_on(model.resize_context(u32::MAX)).unwrap();
+    assert_eq!(grown, loaded);
+    assert_eq!(model.memory_mb(), Some(loaded_mb));
+    assert!(run(&model, &long).error().is_none());
+}
+
 /// Requests share one context, one after another: none sees what the one
 /// before it left in the cache.
 #[test]

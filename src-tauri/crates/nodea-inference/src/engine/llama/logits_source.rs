@@ -50,8 +50,9 @@ pub(super) fn context_params(n_ctx: Option<u32>, settings: &ContextSettings) -> 
     )
 }
 
-/// One llama context over the whole model. The decoder allocates it once, at
-/// load, and every request runs on it in turn.
+/// One llama context over the whole model. The decoder allocates it at load,
+/// and again only when the context is resized; every request runs on it in
+/// turn.
 pub(super) struct WholeModel<'m> {
     ctx: LlamaContext<'m>,
     pos: i32,
@@ -61,10 +62,10 @@ pub(super) struct WholeModel<'m> {
 }
 
 impl<'m> WholeModel<'m> {
-    pub(super) fn new(inner: &'m Inner) -> Result<Self, String> {
+    pub(super) fn new(inner: &'m Inner, n_ctx: u32) -> Result<Self, String> {
         let ctx = inner
             .model
-            .new_context(backend(), context_params(Some(inner.n_ctx), &inner.context))
+            .new_context(backend(), context_params(Some(n_ctx), &inner.context))
             .map_err(|e| format!("Could not create a llama.cpp context: {e}"))?;
         Ok(Self {
             ctx,
