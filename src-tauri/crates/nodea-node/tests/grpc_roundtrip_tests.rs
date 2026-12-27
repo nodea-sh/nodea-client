@@ -518,6 +518,8 @@ async fn route_leases_and_withdrawals_are_recognised_over_the_wire() {
                 grant: vec![1, 2, 3],
             }],
         }],
+        model_kind: "embedding".to_string(),
+        matryoshka_dims: vec![256, 768],
     };
     let withdraw = LeaseWithdraw {
         lease_id: "lease-1".to_string(),
@@ -548,6 +550,61 @@ async fn route_leases_and_withdrawals_are_recognised_over_the_wire() {
     assert_eq!(
         classify(inbound.next().await.unwrap().unwrap()),
         ServerAction::P2p(P2pMessage::LeaseWithdraw(withdraw))
+    );
+}
+
+#[tokio::test]
+async fn embedding_requests_and_local_embedding_events_are_recognised_over_the_wire() {
+    use nodea_node::proto::{
+        local_embedding_event, Embedding, EmbeddingRequest, EmbeddingResult, LocalEmbeddingEvent,
+    };
+    use nodea_node::protocol::P2pMessage;
+    let request = EmbeddingRequest {
+        model_key: "embed-mean".to_string(),
+        inputs: vec!["one".to_string(), "two".to_string()],
+        dimensions: Some(128),
+    };
+    let event = LocalEmbeddingEvent {
+        request_id: "local-1".to_string(),
+        event: Some(local_embedding_event::Event::Result(EmbeddingResult {
+            request_id: "local-1".to_string(),
+            data: vec![Embedding {
+                index: 0,
+                values: vec![1.0, 0.0],
+            }],
+            ..Default::default()
+        })),
+    };
+    let backend = MockBackend::default();
+    backend.to_send.lock().await.push(StreamEventsResponse {
+        request_id: "emb-1".to_string(),
+        msg: Some(stream_events_response::Msg::EmbeddingRequest(
+            request.clone(),
+        )),
+    });
+    backend.to_send.lock().await.push(StreamEventsResponse {
+        request_id: String::new(),
+        msg: Some(stream_events_response::Msg::LocalEmbeddingEvent(
+            event.clone(),
+        )),
+    });
+    let (mut client, _server) = connect(backend).await;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<StreamEventsRequest>(1);
+    let mut inbound = client
+        .stream_events(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::Embed {
+            request_id: "emb-1".to_string(),
+            request,
+        }
+    );
+    assert_eq!(
+        classify(inbound.next().await.unwrap().unwrap()),
+        ServerAction::P2p(P2pMessage::LocalEmbeddingEvent(event))
     );
 }
 

@@ -655,6 +655,7 @@ mod runtime {
                     ..Default::default()
                 }],
                 expires_at_ms: (unix_now() as i64 + 60) * 1000,
+                ..Default::default()
             })
         };
         let keep = |id: &str| {
@@ -758,6 +759,7 @@ mod runtime {
             model_ref: MODEL.into(),
             units,
             expires_at_ms: (now + 60) * 1000,
+            ..Default::default()
         })
     }
 
@@ -909,6 +911,62 @@ mod runtime {
         let (routed, _) = routing.await.unwrap();
         assert!(matches!(routed, nodea_node::p2p::Routed::Fallback(ref why) if why == "off"));
         assert!(at.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_embedding_lease_refuses_chat_and_disallowed_dimensions_without_a_provider() {
+        use nodea_node::p2p::{Routed, RoutedEmbedding};
+        let (ca, grants) = (TestCa::new(), GrantKey::new());
+        let p = certified(P, &ca, &grants, Some(tokens(&["no"]))).await;
+        let mut r = certified(R, &ca, &grants, None).await;
+        let routing = spawn_route(&r.rt);
+        next_msg(&mut r.rx, lease_request).await;
+        let P2pMessage::RouteLease(mut lease) = route_lease(&grants, &[&p], &[P]).await else {
+            unreachable!()
+        };
+        lease.model_kind = "embedding".into();
+        lease.matryoshka_dims = vec![256, 768];
+        r.rt.handle(P2pMessage::RouteLease(lease)).await;
+
+        let (routed, text) = routing.await.unwrap();
+        assert!(text.is_empty());
+        let Routed::Refused(refusal) = routed else {
+            panic!("expected Refused, got {routed:?}");
+        };
+        assert_eq!(
+            (refusal.message.as_str(), refusal.param, refusal.code),
+            (
+                &*format!(
+                    "The model '{MODEL}' is an embedding model; it is served by /v1/embeddings."
+                ),
+                "model",
+                "model_kind_mismatch"
+            )
+        );
+
+        let embed = |dimensions| nodea_node::proto::EmbeddingRequest {
+            model_key: MODEL.into(),
+            inputs: vec!["hello".into()],
+            dimensions,
+        };
+        let RoutedEmbedding::Refused(refusal) =
+            r.rt.route_embedding(MODEL, &embed(Some(100))).await
+        else {
+            panic!("dimensions 100 should be refused from the lease");
+        };
+        assert_eq!(
+            (refusal.message.as_str(), refusal.param, refusal.code),
+            (
+                &*format!("'dimensions' must be one of 256, 768 for the model '{MODEL}'"),
+                "dimensions",
+                "invalid_value"
+            )
+        );
+        // An allowed size goes on to the provider.
+        assert!(!matches!(
+            r.rt.route_embedding(MODEL, &embed(Some(256))).await,
+            RoutedEmbedding::Refused(_)
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]

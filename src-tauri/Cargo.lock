@@ -2887,6 +2887,7 @@ dependencies = [
 name = "nodea-inference"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures",
  "libc",
  "llama-cpp-4",
@@ -2909,6 +2910,7 @@ name = "nodea-node"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures",
  "nodea-inference",
  "nodea-p2p",

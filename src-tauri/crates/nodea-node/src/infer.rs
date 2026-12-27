@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 pub const PURPOSE: &str = "infer/1";
 /// Largest frame either side accepts: a long conversation in one request.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
-const MAX_REQUEST_ID: usize = 64;
+pub(crate) const MAX_REQUEST_ID: usize = 64;
 /// Receipts kept for the next `UsageReceipts` report; beyond this the oldest
 /// go (the backend then counts "one missing").
 const MAX_PENDING_RECEIPTS: usize = 4096;
@@ -87,7 +87,7 @@ pub struct ModelGenerator {
 impl ModelGenerator {
     /// The resident `model_ref` names: loaded under that key, or (loaded
     /// without one) from a file the manifest knows by it.
-    fn find(
+    pub(crate) fn find(
         &self,
         mm: &crate::model_manager::ModelManager,
         model_ref: &str,
@@ -99,7 +99,7 @@ impl ModelGenerator {
         })
     }
 
-    fn registry_key(&self, r: &crate::model_manager::Resident) -> Option<String> {
+    pub(crate) fn registry_key(&self, r: &crate::model_manager::Resident) -> Option<String> {
         let name = r.path().file_name()?.to_str()?;
         if r.key() != name {
             return Some(r.key().to_string());
@@ -120,8 +120,10 @@ impl Generator for ModelGenerator {
         let Ok(mm) = self.model_manager.try_lock() else {
             return Vec::new();
         };
+        // Chat models and pool parts: embedding models are served on embed/1.
         mm.residents()
             .iter()
+            .filter(|r| r.kind() == nodea_inference::ModelKind::Chat)
             .filter_map(|r| self.registry_key(r))
             .collect()
     }
@@ -537,10 +539,10 @@ impl InferHandler {
 
 /// Open `infer/1` streams by model.
 #[derive(Default)]
-struct InFlight(Mutex<HashMap<String, usize>>);
+pub(crate) struct InFlight(Mutex<HashMap<String, usize>>);
 
 impl InFlight {
-    fn any_for(&self, model_ref: &str) -> bool {
+    pub(crate) fn any_for(&self, model_ref: &str) -> bool {
         self.0
             .lock()
             .unwrap()
@@ -549,10 +551,10 @@ impl InFlight {
     }
 }
 
-struct Slot(Arc<InFlight>, String);
+pub(crate) struct Slot(Arc<InFlight>, String);
 
 impl Slot {
-    fn take(counter: &Arc<InFlight>, model_ref: &str) -> Self {
+    pub(crate) fn take(counter: &Arc<InFlight>, model_ref: &str) -> Self {
         *counter
             .0
             .lock()
@@ -575,7 +577,7 @@ impl Drop for Slot {
     }
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -585,7 +587,7 @@ fn unix_now() -> i64 {
 /// The receipt's path: through a blind relay session (its synthetic
 /// address, §7); a peer on a private, link-local or loopback address is on
 /// the LAN; anything else is direct over WAN.
-fn path_to(remote: SocketAddr) -> Path {
+pub(crate) fn path_to(remote: SocketAddr) -> Path {
     if nodea_p2p::traversal::is_synthetic(&remote) {
         return Path::BlindRelay;
     }
@@ -683,7 +685,7 @@ impl InferError {
     }
 }
 
-fn link_error(e: LinkError) -> InferError {
+pub(crate) fn link_error(e: LinkError) -> InferError {
     match e {
         LinkError::Refused { code, .. } if code == codes::OVERLOADED => InferError::Busy,
         LinkError::Refused { code, .. } => InferError::Refused(code),
@@ -758,7 +760,7 @@ async fn run_request(
 }
 
 /// The provider's receipt, countersigned, if it is the one for `ctx`.
-fn countersigned(
+pub(crate) fn countersigned(
     receipt: Option<UsageReceipt>,
     key: &DeviceKey,
     provider: &str,

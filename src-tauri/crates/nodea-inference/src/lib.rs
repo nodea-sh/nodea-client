@@ -7,6 +7,7 @@ pub mod capabilities;
 pub mod download;
 pub mod engine;
 pub mod memory;
+pub mod openai_embeddings;
 pub mod openai_request;
 pub mod openai_response;
 pub mod partial;
@@ -17,6 +18,8 @@ pub mod wire;
 
 pub use capabilities::node_capabilities;
 pub use engine::slice;
-pub use engine::{estimate_memory_mb, Model};
+pub use engine::{
+    estimate_embedding_memory_mb, estimate_memory_mb, model_kind, EmbeddingModel, Model,
+};
 pub use nodea_proto as proto;
 pub use types::*;

@@ -632,3 +632,113 @@ mod multi_model {
         );
     }
 }
+
+/// An embedding model next to a chat model (R9.1, R11.4, D3).
+mod embed {
+    use nodea_inference::test_models;
+    use nodea_inference::ModelKind;
+    use nodea_node::model_manager::{ChatTurn, GenerationOptions, ModelManager};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+
+    fn model(name: &str, test: &str) -> Option<PathBuf> {
+        let path = test_models::get(name).unwrap().path();
+        if path.exists() {
+            return Some(path);
+        }
+        if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+            panic!("{name} model missing at {}", path.display());
+        }
+        eprintln!("SKIP {test}: {name} model not fetched");
+        None
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn embed_finishes_while_a_long_chat_generation_runs() {
+        const TEST: &str = "embed_finishes_while_a_long_chat_generation_runs";
+        let (Some(smoke), Some(embed)) = (model("smoke", TEST), model("embed_mean", TEST)) else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.load_model_as("smoke", &smoke).await.unwrap();
+        manager.load_model_as("embed", &embed).await.unwrap();
+        let chat = manager.resident(Some("smoke")).unwrap();
+        let embedder = manager.resident(Some("embed")).unwrap();
+        assert_eq!(chat.kind(), ModelKind::Chat);
+        assert_eq!(embedder.kind(), ModelKind::Embedding);
+        // A request that names no model means the one chat model.
+        assert_eq!(manager.resident(None).unwrap().key(), "smoke");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let generation = tokio::spawn({
+            let done = done.clone();
+            async move {
+                let mut started = Some(started_tx);
+                chat.generate_streaming(
+                    &[ChatTurn::user("Write a very long story about the sea.")],
+                    &GenerationOptions::greedy(400),
+                    &CancellationToken::new(),
+                    |_| {
+                        if let Some(started) = started.take() {
+                            let _ = started.send(());
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                done.store(true, Ordering::SeqCst);
+            }
+        });
+        started_rx.await.unwrap();
+        let embeddings = embedder
+            .embed(vec!["while the chat model writes".to_string()], None)
+            .await
+            .unwrap();
+        assert_eq!(embeddings.vectors.len(), 1);
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the embedding waited for the chat generation to finish"
+        );
+        generation.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_and_chat_are_refused_on_the_other_kind() {
+        const TEST: &str = "embed_and_chat_are_refused_on_the_other_kind";
+        let (Some(smoke), Some(embed)) = (model("smoke", TEST), model("embed_mean", TEST)) else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+        manager.load_model_as("smoke", &smoke).await.unwrap();
+        manager.load_model_as("embed", &embed).await.unwrap();
+
+        let error = manager
+            .resident(Some("smoke"))
+            .unwrap()
+            .embed(vec!["x".into()], None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "wrong_model_kind");
+        let error = manager
+            .resident(Some("embed"))
+            .unwrap()
+            .generate_streaming(
+                &[ChatTurn::user("hi")],
+                &GenerationOptions::greedy(4),
+                &CancellationToken::new(),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("embedding model"), "{error:?}");
+        // An embedding model holds no conversation cache: nothing to shrink.
+        assert!(!manager.resident(Some("embed")).unwrap().shrunk());
+    }
+}

@@ -27,7 +27,7 @@ use std::sync::Mutex;
 /// one that points at its own stack frame and restores what it found
 /// afterwards: two at once can restore a pointer to a frame already gone, and
 /// the next log line crashes the process.
-static ESTIMATE: Mutex<()> = Mutex::new(());
+pub(super) static ESTIMATE: Mutex<()> = Mutex::new(());
 
 /// Contexts are chosen in whole multiples of this, so a few bytes of free
 /// memory more or less do not change what a node reports.
