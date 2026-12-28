@@ -748,16 +748,17 @@ async fn run(args: Args) -> Result<(), String> {
     let model = Model::load(&path, args.load).await?;
     let load_s = load_start.elapsed().as_secs_f64();
     let info = serde_json::to_value(model.info()).unwrap_or(Value::Null);
-    let pool = match args.scenarios.iter().any(|s| s.starts_with("pooled_")) {
-        true => Some(Pool::load(&path, args.load).await?),
-        false => None,
-    };
 
     let mut scenarios = Vec::new();
     for name in &args.scenarios {
+        // Loaded for its own scenario only, so it weighs on no other's memory.
+        let pool = match name.starts_with("pooled_") {
+            true => Some(Pool::load(&path, args.load).await?),
+            false => None,
+        };
         let engine = match &pool {
-            Some(pool) if name.starts_with("pooled_") => Engine::Pool(pool),
-            _ => Engine::Whole(&model),
+            Some(pool) => Engine::Pool(pool),
+            None => Engine::Whole(&model),
         };
         // Warmups use their own sessions, so they cannot prime a measured run.
         for i in 0..args.warmup {
