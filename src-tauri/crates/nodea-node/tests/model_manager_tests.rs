@@ -220,13 +220,14 @@ mod tests {
     }
 }
 
-/// Context sizing on the model manager, with the pinned smoke model: a whole
-/// model's context depends on the memory budget, a pool part keeps the fixed
-/// pool context and reports none. Skips when the model is not fetched, unless
-/// NODEA_REQUIRE_TEST_MODELS=1.
+/// Context sizing on the model manager, with the pinned smoke and tools
+/// models: a whole model's context depends on the memory budget, a pool part
+/// loads with the context its placement asks for (8,192 when it asks for
+/// none), at most its trained context. Skips when a model is not fetched,
+/// unless NODEA_REQUIRE_TEST_MODELS=1.
 mod context {
     use nodea_inference::slice::LayerRange;
-    use nodea_inference::{test_models, MIN_CONTEXT};
+    use nodea_inference::{test_models, MIN_CONTEXT, POOL_CONTEXT};
     use nodea_node::model_manager::ModelManager;
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
@@ -288,22 +289,82 @@ mod context {
         );
     }
 
+    /// The pinned tools model (Qwen3-0.6B, 28 layers, trained 40,960): the one
+    /// to ask a pool context above 8,192 of.
+    fn tools(test: &str) -> Option<PathBuf> {
+        let path = test_models::get("tools").unwrap().path();
+        if path.exists() {
+            return Some(path);
+        }
+        if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+            panic!("tools model missing at {}", path.display());
+        }
+        eprintln!("SKIP {test}: tools model not fetched");
+        None
+    }
+
+    /// The context the loaded pool part reports, and the one it runs with.
+    fn part_n_ctx(manager: &ModelManager) -> (Option<u32>, u32) {
+        let part = manager
+            .residents()
+            .into_iter()
+            .find(|r| r.is_part())
+            .expect("a pool part is resident");
+        (part.n_ctx(), manager.loaded_part().unwrap().n_ctx())
+    }
+
     #[tokio::test]
-    async fn a_pool_part_reports_no_context_of_its_own() {
-        let Some(path) = smoke("a_pool_part_reports_no_context_of_its_own") else {
+    async fn a_pool_part_loads_with_the_context_its_placement_asks_for() {
+        let Some(path) = tools("a_pool_part_loads_with_the_context_its_placement_asks_for") else {
             return;
         };
         let cache = TempDir::new().unwrap();
         let mut manager = ModelManager::new(cache.path().to_path_buf());
 
         manager
-            .load_part(&path, LayerRange { start: 0, end: 15 })
+            .load_part(&path, LayerRange { start: 0, end: 14 }, Some(16_384))
             .await
             .unwrap();
 
-        assert!(manager.loaded_part().is_some());
-        // The backend counts a pool at its fixed pool context.
+        assert_eq!(part_n_ctx(&manager), (Some(16_384), 16_384));
+        // loaded_model_n_ctx stays a whole model's: a part is reported by its
+        // placement.
         assert_eq!(manager.loaded_n_ctx(), None);
+    }
+
+    #[tokio::test]
+    async fn a_pool_part_without_a_requested_context_loads_with_8192() {
+        let Some(path) = tools("a_pool_part_without_a_requested_context_loads_with_8192") else {
+            return;
+        };
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+
+        manager
+            .load_part(&path, LayerRange { start: 0, end: 14 }, None)
+            .await
+            .unwrap();
+
+        assert!(n_ctx_train(&path) > POOL_CONTEXT);
+        assert_eq!(part_n_ctx(&manager), (Some(POOL_CONTEXT), POOL_CONTEXT));
+    }
+
+    #[tokio::test]
+    async fn a_requested_pool_context_above_trained_is_clamped() {
+        let Some(path) = smoke("a_requested_pool_context_above_trained_is_clamped") else {
+            return;
+        };
+        let trained = n_ctx_train(&path);
+        assert_eq!(trained, 8_192);
+        let cache = TempDir::new().unwrap();
+        let mut manager = ModelManager::new(cache.path().to_path_buf());
+
+        manager
+            .load_part(&path, LayerRange { start: 0, end: 15 }, Some(16_384))
+            .await
+            .unwrap();
+
+        assert_eq!(part_n_ctx(&manager), (Some(trained), trained));
     }
 }
 
@@ -551,7 +612,7 @@ mod multi_model {
         let cache = TempDir::new().unwrap();
         let mut manager = ModelManager::new(cache.path().to_path_buf());
         manager
-            .load_part_as("part", &smoke, LayerRange { start: 0, end: 15 })
+            .load_part_as("part", &smoke, LayerRange { start: 0, end: 15 }, None)
             .await
             .unwrap();
 
@@ -572,7 +633,7 @@ mod multi_model {
         manager.load_model_as("tools", &tools).await.unwrap();
 
         manager
-            .load_part_as("part", &smoke, LayerRange { start: 0, end: 15 })
+            .load_part_as("part", &smoke, LayerRange { start: 0, end: 15 }, None)
             .await
             .unwrap();
 

@@ -40,6 +40,12 @@ pub fn node_capabilities() -> Vec<String> {
         // StageForward/EndStage, and reports holdings (spec §11.3). The
         // backend never sends a LoadShard to a node without it.
         "layer_split_v1".to_string(),
+        // Loads a pool part with the context its PoolPlacement.n_ctx asks for
+        // (at most the model's trained context), allocates that context's KV
+        // cache once at load and clears it between requests, and reports the
+        // context in ModelLoadStatus.n_ctx. The backend pools only nodes that
+        // report this: one without it loads every part at 8,192 tokens.
+        "pool_context_v1".to_string(),
         // Has the P2P link of the shared base (the shared base):
         // reports a device key after DeviceIdentity, and once the backend
         // sends a DiscoveryKey, advertises a QUIC endpoint, announces itself
@@ -107,6 +113,7 @@ mod tests {
             "scheduler_v1",
             "llama_cpp_engine",
             "layer_split_v1",
+            "pool_context_v1",
             "p2p_link_v1",
             "p2p_cert_v1",
             "pool_direct_v1",

@@ -27,11 +27,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 /// What to load: a whole model, or a pool part — layers `range` of a
-/// (partial or whole) GGUF.
+/// (partial or whole) GGUF, with the context its placement asks for (None:
+/// the fixed context of backends that plan none).
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoadTarget {
     Whole(PathBuf),
-    Part { path: PathBuf, range: LayerRange },
+    Part {
+        path: PathBuf,
+        range: LayerRange,
+        n_ctx: Option<u32>,
+    },
 }
 
 impl LoadTarget {
@@ -75,7 +80,11 @@ impl ModelSlot for ModelManager {
             .map(|r| {
                 let path = r.path().to_path_buf();
                 let target = match r.range() {
-                    Some(range) => LoadTarget::Part { path, range },
+                    Some(range) => LoadTarget::Part {
+                        path,
+                        range,
+                        n_ctx: r.requested_n_ctx(),
+                    },
                     None => LoadTarget::Whole(path),
                 };
                 (r.key().to_string(), target)
@@ -826,6 +835,7 @@ mod tests {
         Ok(LoadTarget::Part {
             path: PathBuf::from(PART),
             range: HEAD,
+            n_ctx: None,
         })
     }
 
@@ -852,7 +862,8 @@ mod tests {
             model.loaded(),
             Some(LoadTarget::Part {
                 path: PathBuf::from(PART),
-                range: HEAD
+                range: HEAD,
+                n_ctx: None,
             })
         );
         assert_eq!(kinds(&events), ["draining", "loading", "ready"]);
@@ -863,6 +874,7 @@ mod tests {
         let previous = LoadTarget::Part {
             path: PathBuf::from(PART),
             range: HEAD,
+            n_ctx: None,
         };
         let manager = Mutex::new(FakeModel {
             resident: vec![("part".to_string(), previous.clone())],

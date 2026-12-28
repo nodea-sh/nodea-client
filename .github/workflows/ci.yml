@@ -198,6 +198,16 @@ jobs:
           NODEA_REQUIRE_TEST_MODELS: '1'
         run: cargo test -p nodea-inference --test contract_slice -- --skip the_head_chunks_by_its_links_message_limit
 
+      # Pool parts at a planned context through the node's own stage path
+      # (tools model, prompts over 8,192 tokens), beside the engine's slice
+      # tests.
+      - name: cargo test -p nodea-node --test pool_context_tests
+        if: matrix.shard == 'slice'
+        working-directory: src-tauri
+        env:
+          NODEA_REQUIRE_TEST_MODELS: '1'
+        run: cargo test -p nodea-node --test pool_context_tests
+
       # Unit tests, binaries, examples and every tests/*.rs but contract_slice.
       - name: cargo test -p nodea-inference (all but contract_slice)
         if: matrix.shard == 'rest'
@@ -212,8 +222,9 @@ jobs:
           cargo test -p nodea-inference --lib --bins --examples $tests
 
       # The node's tests that load a real model (LoadModel, the context it
-      # reports, refusing a prompt longer than it) skip in the rust job, which
-      # fetches no models. They need only the smoke model, fetched above.
+      # reports, refusing a prompt longer than it, a pool part's context) skip
+      # in the rust job, which fetches no models. They need the smoke and
+      # tools models, fetched above.
       - name: cargo test -p nodea-node (real models)
         if: matrix.shard == 'rest'
         working-directory: src-tauri
