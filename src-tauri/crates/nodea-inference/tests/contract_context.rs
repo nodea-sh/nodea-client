@@ -431,6 +431,44 @@ fn auto_takes_q8_0_when_f16_cannot_hold_the_trained_context() {
 }
 
 #[test]
+fn auto_takes_q8_0_when_only_q8_0_holds_the_floor() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let floor = n_ctx_train(&path) / 2;
+    let at_floor = |kv_cache| {
+        estimate_memory_mb(
+            &path,
+            LoadOptions {
+                n_ctx: ContextSize::Fixed(floor),
+                kv_cache,
+                ..FIXTURE_LOAD
+            },
+        )
+        .unwrap()
+    };
+    let (f16_mb, q8_0_mb) = (at_floor(KvCacheType::F16), at_floor(KvCacheType::Q8_0));
+    assert!(q8_0_mb < f16_mb);
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: ContextSize::Fit {
+                    min: floor,
+                    // Q8_0 holds the floor and not a token more.
+                    budget_mb: Some(q8_0_mb + 1),
+                },
+                kv_cache: KvCacheType::Auto,
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap();
+
+    assert_eq!(model.info().kv_cache, Some("q8_0"));
+    assert_eq!(model.n_ctx(), floor);
+}
+
+#[test]
 fn auto_with_a_fixed_context_is_f16() {
     let Some(path) = model_path("smoke") else {
         return;
