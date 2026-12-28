@@ -37,6 +37,8 @@ interface AuthContextType {
   signup: (email: string, password: string) => Promise<void>
   signupWithInvitation: (token: string, email: string, password: string) => Promise<void>
   loginWithGoogle: () => Promise<void>
+  /** Sign in with the organization's identity provider (desktop app only). */
+  loginWithSso: (email: string) => Promise<void>
   logout: () => Promise<void>
   refreshOrganization: () => Promise<void>
   /** An admin deactivated this account: it may not share, but may leave. */
@@ -502,6 +504,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  const loginWithSso = async (email: string) => {
+    if (demoMode) {
+      setUser({
+        uuid: 'demo-user-uuid',
+        email,
+        name: 'Demo User',
+        role: 'standard',
+        organization_id: 1,
+      })
+      return
+    }
+
+    if (!isTauriApp()) {
+      // The web build of this app still signs in through supabase-js, which
+      // has no SSO; the web console has its own SSO sign-in.
+      throw new Error('SSO sign-in is available in the desktop app.')
+    }
+
+    try {
+      // The app opens the identity provider in the browser and waits for the
+      // backend's callback page to hand the code back (SSO spec §13).
+      const token = await invoke<string>('login_sso', { email })
+      apiClient.setToken(token)
+      await loadUserFromBackend(token)
+    } catch (error) {
+      throw new Error(error as string)
+    }
+  }
+
   const logout = async () => {
     if (demoMode) {
       // In demo mode, just clear the user state
@@ -545,6 +576,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         signup,
         signupWithInvitation,
         loginWithGoogle,
+        loginWithSso,
         logout,
         refreshOrganization,
         accountInactive,

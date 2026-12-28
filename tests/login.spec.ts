@@ -88,4 +88,31 @@ test.describe('Login Page', () => {
 
     await expect(page.locator('text=/continue with Google/i')).toBeVisible()
   })
+
+  test('SSO asks for the work email, then signs in', async ({ page }) => {
+    // Demo mode stands in for the app's login_sso command, which opens the
+    // identity provider in the browser and so cannot run in this suite.
+    await page.goto('/login?demo=true')
+
+    await page.getByRole('button', { name: 'Continue with SSO' }).click()
+    await expect(page.getByRole('heading', { name: 'Sign in with SSO' })).toBeVisible()
+    await page.getByLabel('Work email').fill('bob@acme.test')
+    await page.getByRole('button', { name: 'Continue' }).click()
+
+    await page.waitForURL((url) => !url.pathname.includes('/login'), { timeout: 10000 })
+    await expect(page.getByRole('navigation').getByRole('link', { name: 'Status' })).toBeVisible()
+  })
+
+  test('SSO can go back to the other sign-in options', async ({ page }) => {
+    await page.goto('/login?demo=true')
+    await page.getByRole('button', { name: 'Continue with SSO' }).click()
+    await page.getByRole('button', { name: 'Back to other sign-in options' }).click()
+    await expect(page.getByRole('heading', { name: 'Sign in to Nodea' })).toBeVisible()
+  })
+
+  test('the web build offers no SSO it cannot finish', async ({ page }) => {
+    await page.goto('/login?demo=false')
+    await expect(page.getByRole('button', { name: 'Continue with Google' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Continue with SSO' })).toHaveCount(0)
+  })
 })
