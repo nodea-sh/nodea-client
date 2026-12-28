@@ -441,21 +441,21 @@ fn policy(field: &str) -> Option<Spec> {
         ),
         "prompt_cache_key" => return other(
             Platform,
-            "'prompt_cache_key' is accepted and inert: the prefix cache is deliberately disabled \
-             on nodes, so there is nothing to key.",
+            "'prompt_cache_key' is accepted and inert: a node caches one conversation per model, \
+             the last it served, so there is nothing to key.",
         ),
         "prompt_cache_retention" => {
             return other(
                 Platform,
-                "'prompt_cache_retention' is accepted and inert: the prefix cache is deliberately \
-             disabled on nodes.",
+                "'prompt_cache_retention' is accepted and inert: a node keeps the last \
+             conversation per model in its prefix cache until the next one replaces it.",
             )
         }
         "prompt_cache_options" => {
             return other(
                 Platform,
-                "'prompt_cache_options' is accepted and inert: the prefix cache is deliberately \
-             disabled on nodes.",
+                "'prompt_cache_options' is accepted and inert: a node's prefix cache has no \
+             options.",
             )
         }
         _ => return None,

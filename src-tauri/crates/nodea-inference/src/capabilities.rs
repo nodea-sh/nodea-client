@@ -86,6 +86,11 @@ pub fn node_capabilities() -> Vec<String> {
         // embed/1 and the local endpoint's /v1/embeddings. The backend sends
         // no embedding model to a node that does not report this.
         "embeddings_v1".to_string(),
+        // Keeps a whole model's KV cache between requests and reads only the
+        // part of a prompt past the start it shares with the last one, and
+        // reports the reused part as Usage.cached_tokens. The backend shows
+        // cached tokens only for a node that reports this.
+        "prefix_cache_v1".to_string(),
     ]
 }
 
@@ -121,6 +126,7 @@ mod tests {
             "p2p_traversal_v1",
             "multi_model_v1",
             "embeddings_v1",
+            "prefix_cache_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

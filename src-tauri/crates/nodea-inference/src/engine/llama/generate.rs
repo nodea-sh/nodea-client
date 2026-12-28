@@ -1,9 +1,11 @@
 //! The decode loop.
 //!
 //! Choices run one after another. A whole model runs every request on the one
-//! context its decoder allocated at load; each prefill starts that context's
-//! cache afresh. Every step checks for cancellation first, so a cancel stops
-//! within one token.
+//! context its decoder allocated at load; each prefill keeps the whole batches
+//! of the prompt's start that the cache already holds and runs the rest, so
+//! later choices of the same request read only the prompt's last batch again.
+//! Every step checks for
+//! cancellation first, so a cancel stops within one token.
 
 use super::chat::{self, ChatInputs};
 use super::logits_source::{LogitsSource, WholeModel};
@@ -149,17 +151,14 @@ pub(super) fn run(
     cancel: &CancellationToken,
     tx: &Sender<TokenUpdate>,
 ) -> Result<GenerationOutcome, String> {
-    run_choices(plan, |choice, completion_tokens| {
-        run_with_source(
-            &inner.model,
-            whole,
-            plan,
-            choice,
-            cancel,
-            tx,
-            completion_tokens,
-        )
-    })
+    let outcome = run_choices(plan, |choice, tally| {
+        run_with_source(&inner.model, whole, plan, choice, cancel, tx, tally)
+    });
+    // What a failed or cancelled request leaves in the cache is not reused.
+    if !matches!(outcome, Ok(GenerationOutcome::Completed)) {
+        whole.forget();
+    }
+    outcome
 }
 
 /// Generate through a chain of slices run in process: the same plan, sampler
@@ -173,18 +172,10 @@ pub(super) fn run_split(
     cancel: &CancellationToken,
     tx: &Sender<TokenUpdate>,
 ) -> Result<GenerationOutcome, String> {
-    run_choices(plan, |choice, completion_tokens| {
+    run_choices(plan, |choice, tally| {
         // Each choice needs its own KV cache.
         let mut source = super::logits_source::SplitModel::new(slices, n_ctx)?;
-        run_with_source(
-            model,
-            &mut source,
-            plan,
-            choice,
-            cancel,
-            tx,
-            completion_tokens,
-        )
+        run_with_source(model, &mut source, plan, choice, cancel, tx, tally)
     })
 }
 
@@ -225,17 +216,9 @@ pub(super) fn run_pooled(
     cancel: &CancellationToken,
     tx: &Sender<TokenUpdate>,
 ) -> Result<GenerationOutcome, String> {
-    let mut completion_tokens = 0usize;
+    let mut tally = Tally::default();
     let start = Instant::now();
-    match run_with_source(
-        tail_model,
-        source,
-        plan,
-        0,
-        cancel,
-        tx,
-        &mut completion_tokens,
-    ) {
+    match run_with_source(tail_model, source, plan, 0, cancel, tx, &mut tally) {
         Ok(Some(())) => {}
         Ok(None) => return Ok(GenerationOutcome::Cancelled),
         Err(error) => {
@@ -246,23 +229,32 @@ pub(super) fn run_pooled(
     eprintln!(
         "Pooled generation complete: {} prompt + {} completion tokens in {:.2}s",
         plan.prompt.len(),
-        completion_tokens,
+        tally.completion_tokens,
         start.elapsed().as_secs_f64()
     );
     Ok(GenerationOutcome::Completed)
 }
 
-/// The shared choice loop: `run_choice(choice, &mut completion_tokens)` runs
-/// the decode loop for one choice, each starting from an empty KV cache.
+/// What a request's choices add up to, for its usage.
+#[derive(Default)]
+pub(super) struct Tally {
+    completion_tokens: usize,
+    /// Prompt tokens the first choice took from the cache: the request's
+    /// prompt is read once, whatever later choices reuse.
+    cached_tokens: usize,
+}
+
+/// The shared choice loop: `run_choice(choice, &mut tally)` runs the decode
+/// loop for one choice.
 fn run_choices<F>(plan: &Plan, mut run_choice: F) -> Result<GenerationOutcome, String>
 where
-    F: FnMut(usize, &mut usize) -> Result<Option<()>, String>,
+    F: FnMut(usize, &mut Tally) -> Result<Option<()>, String>,
 {
     let start = Instant::now();
-    let mut completion_tokens = 0usize;
+    let mut tally = Tally::default();
 
     for choice in 0..plan.n {
-        let outcome = run_choice(choice, &mut completion_tokens);
+        let outcome = run_choice(choice, &mut tally);
         match outcome {
             Ok(Some(())) => {}
             Ok(None) => return Ok(GenerationOutcome::Cancelled),
@@ -275,11 +267,12 @@ where
 
     let elapsed = start.elapsed().as_secs_f64();
     eprintln!(
-        "Generation complete: {} prompt + {} completion tokens in {:.2}s ({:.1} tokens/s)",
+        "Generation complete: {} prompt ({} cached) + {} completion tokens in {:.2}s ({:.1} tokens/s)",
         plan.prompt.len(),
-        completion_tokens,
+        tally.cached_tokens,
+        tally.completion_tokens,
         elapsed,
-        completion_tokens as f64 / elapsed
+        tally.completion_tokens as f64 / elapsed
     );
     Ok(GenerationOutcome::Completed)
 }
@@ -299,7 +292,7 @@ pub(super) fn run_with_source(
     choice: usize,
     cancel: &CancellationToken,
     tx: &Sender<TokenUpdate>,
-    completion_tokens: &mut usize,
+    tally: &mut Tally,
 ) -> Result<Option<()>, String> {
     let n_vocab = model.n_vocab();
 
@@ -310,6 +303,9 @@ pub(super) fn run_with_source(
         return Ok(None);
     }
     source.prefill(&plan.prompt)?;
+    if choice == 0 {
+        tally.cached_tokens = source.reused();
+    }
 
     let mut utf8 = Utf8Assembler::default();
     let mut stop = StopMatcher::new(&plan.stops);
@@ -430,7 +426,7 @@ pub(super) fn run_with_source(
         // Feed the token back for the next step.
         source.advance(token)?;
     }
-    *completion_tokens += generated;
+    tally.completion_tokens += generated;
     let stopped_by_user = finish == "stop" && stop_hit(&fed, &plan.stops);
     raw.push_str(&utf8.finish());
 
@@ -483,7 +479,8 @@ pub(super) fn run_with_source(
         finish_reason: Some(finish.to_string()),
         usage: is_final.then_some(GenerationUsage {
             prompt_tokens: plan.prompt.len() as u32,
-            completion_tokens: *completion_tokens as u32,
+            completion_tokens: tally.completion_tokens as u32,
+            cached_tokens: Some(tally.cached_tokens as u32),
         }),
         tool_calls,
     };

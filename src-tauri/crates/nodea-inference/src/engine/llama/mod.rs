@@ -26,7 +26,7 @@ use llama_cpp_4::model::params::LlamaModelParams;
 use llama_cpp_4::model::{AddBos, LlamaModel};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
 
@@ -116,6 +116,9 @@ pub(super) struct Inner {
     memory_mb: AtomicU32,
     path: PathBuf,
     n_gpu_layers: u32,
+    /// Prompt tokens run through the model since it loaded; tokens a prompt
+    /// reused from the cache are not counted.
+    prefilled: AtomicU64,
 }
 
 impl Model {
@@ -140,6 +143,12 @@ impl Model {
     /// The context window the model runs with now.
     pub fn n_ctx(&self) -> u32 {
         self.inner.n_ctx()
+    }
+
+    /// Prompt tokens this model has run since it loaded. A prompt's start
+    /// that the cache already held is not run, so it does not count.
+    pub fn prefilled_tokens(&self) -> u64 {
+        self.inner.prefilled.load(Ordering::Relaxed)
     }
 
     /// The memory this load takes - weights, KV cache and compute buffers at
@@ -394,6 +403,7 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         memory_mb: AtomicU32::new(memory_mb.unwrap_or(0)),
         path: path.to_path_buf(),
         n_gpu_layers: options.n_gpu_layers,
+        prefilled: AtomicU64::new(0),
     };
     inner.info = describe(&inner);
     let inner = Arc::new(inner);

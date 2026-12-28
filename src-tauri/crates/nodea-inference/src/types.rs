@@ -169,6 +169,9 @@ pub enum GenerationOutcome {
 pub struct GenerationUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// Of `prompt_tokens`, how many came from the prefix cache instead of
+    /// being read again. None when the engine does not say.
+    pub cached_tokens: Option<u32>,
 }
 
 /// One callback invocation: a piece of text, and on the terminal one, the

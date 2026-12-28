@@ -677,9 +677,18 @@ pub fn assert_invariants(req: &ChatCompletionRequest, run: &Run) {
         );
         assert!(message.error.is_none(), "{}", dump());
 
-        // 3. usage only on the last message.
-        if message.usage.is_some() {
+        // 3. usage only on the last message. Cached tokens are part of the
+        // prompt, and never all of it: its last token is always read again.
+        if let Some(usage) = &message.usage {
             assert!(message.last, "usage only on last = true: {}", dump());
+            if let Some(cached) = usage.cached_tokens {
+                assert!(
+                    cached < usage.prompt_tokens.max(1),
+                    "cached_tokens {cached} of a {}-token prompt: {}",
+                    usage.prompt_tokens,
+                    dump()
+                );
+            }
         }
 
         // 4. finish_reason vocabulary, and tool_calls iff "tool_calls".
@@ -864,6 +873,21 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
     (
         "cancel",
         &["contract_lifecycle::cancel_stops_within_one_step"],
+    ),
+    (
+        "prefix_cache_v1",
+        &[
+            "contract_prefix_cache::a_longer_prompt_reuses_the_shared_start",
+            "contract_prefix_cache::a_shorter_prompt_reuses_what_it_shares",
+            "contract_prefix_cache::a_prompt_diverging_midway_reuses_up_to_there",
+            "contract_prefix_cache::the_same_prompt_rereads_only_its_last_batch",
+            "contract_prefix_cache::a_tool_conversation_reuses_its_history",
+            "contract_prefix_cache::nothing_is_reused_after_a_cancel",
+            "contract_prefix_cache::nothing_is_reused_after_a_failed_request",
+            "contract_prefix_cache::nothing_is_reused_after_a_resize",
+            "contract_prefix_cache::n_choices_read_the_prompt_once",
+            "contract_prefix_cache::a_hybrid_model_starts_every_prompt_afresh",
+        ],
     ),
     // App-level: the reload path is driven with a fake model slot.
     ("scheduler_v1", &["src-tauri/src/reload.rs tests"]),

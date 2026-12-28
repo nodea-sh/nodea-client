@@ -157,6 +157,7 @@ fn served(text: &[&str]) -> Vec<Event> {
         usage: Some(Usage {
             prompt_tokens: 5,
             completion_tokens: text.len() as u32,
+            cached_tokens: None,
         }),
     }));
     events
@@ -634,6 +635,7 @@ fn embedded(vectors: &[&[f32]]) -> nodea_node::proto::local_embedding_event::Eve
         usage: Some(Usage {
             prompt_tokens: 6,
             completion_tokens: 0,
+            cached_tokens: None,
         }),
         ..Default::default()
     })

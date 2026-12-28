@@ -3,7 +3,8 @@
 //! A context is allocated at load and kept for as long as the model is, unless
 //! it is resized: its KV cache is reserved up front, so the context the node
 //! reports is one it really holds. A resize frees the context and allocates
-//! one of the new size, between two requests; the weights stay loaded.
+//! one of the new size, between two requests; the weights stay loaded, and
+//! the new context starts with an empty cache.
 //! llama.cpp contexts are not `Send` and borrow their model, so the context
 //! lives on its own thread, which runs requests one after another.
 
@@ -55,9 +56,11 @@ impl Decoder {
                             if let Some(whole) = whole.as_mut() {
                                 // A panicking request must not take the model
                                 // down with it: its caller sees the dropped
-                                // reply, the next request starts from a
-                                // cleared cache as every request does.
-                                let _ = catch_unwind(AssertUnwindSafe(|| job(whole)));
+                                // reply, and the next request starts from an
+                                // empty cache, since this one's is not trusted.
+                                if catch_unwind(AssertUnwindSafe(|| job(&mut *whole))).is_err() {
+                                    whole.forget();
+                                }
                             }
                         }
                         Message::Resize(n_ctx, reply) => {

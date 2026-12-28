@@ -14,6 +14,11 @@ service AI4AllService {
 message Usage {
   uint32 prompt_tokens = 1;
   uint32 completion_tokens = 2;
+  // Of prompt_tokens, how many the node took from its prefix cache instead of
+  // reading them again (OpenAI's prompt_tokens_details.cached_tokens). Set by
+  // a node that advertises prefix_cache_v1, 0 on a miss; an older node never
+  // sets it, and the backend then reports no cached tokens. Billing ignores it.
+  optional uint32 cached_tokens = 3;
 }
 
 message GeneratedText {

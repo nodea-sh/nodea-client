@@ -531,6 +531,7 @@ mod tests {
             usage: Some(nodea_proto::Usage {
                 prompt_tokens: usage.0,
                 completion_tokens: usage.1,
+                cached_tokens: None,
             }),
             ..Default::default()
         }

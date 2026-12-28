@@ -75,6 +75,7 @@ impl Generator for FakeGen {
                 usage: Some(GenerationUsage {
                     prompt_tokens: 3 * turns.len() as u32,
                     completion_tokens: self.tokens.len() as u32,
+                    cached_tokens: None,
                 }),
                 ..Default::default()
             })?;

@@ -716,6 +716,7 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
             usage: Some(Usage {
                 prompt_tokens: 11,
                 completion_tokens: 7,
+                cached_tokens: None,
             }),
             finish_reason: Some("length".to_string()),
             error: None,
@@ -743,7 +744,8 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
         generated.usage,
         Some(Usage {
             prompt_tokens: 11,
-            completion_tokens: 7
+            completion_tokens: 7,
+            cached_tokens: None,
         })
     );
     assert_eq!(generated.finish_reason.as_deref(), Some("length"));

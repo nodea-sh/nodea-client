@@ -26,6 +26,7 @@ pub fn embedding_result(
             usage: Some(Usage {
                 prompt_tokens: embeddings.prompt_tokens,
                 completion_tokens: 0,
+                cached_tokens: None,
             }),
             ..Default::default()
         },
@@ -53,6 +54,7 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
         usage: update.usage.map(|usage| Usage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
+            cached_tokens: usage.cached_tokens,
         }),
         finish_reason: update.finish_reason.clone(),
         error: None,
@@ -78,6 +80,7 @@ pub fn generation_error(request_id: &str, error: &GenerationError) -> GeneratedT
         usage: error.prompt_tokens.map(|prompt_tokens| Usage {
             prompt_tokens,
             completion_tokens: 0,
+            cached_tokens: None,
         }),
         finish_reason: None,
         error: Some(error.message.clone()),
@@ -122,6 +125,7 @@ mod tests {
             usage: Some(GenerationUsage {
                 prompt_tokens: 11,
                 completion_tokens: 7,
+                cached_tokens: Some(5),
             }),
             tool_calls: Some("[]".to_string()),
             logprobs: Some("{}".to_string()),
@@ -133,7 +137,8 @@ mod tests {
         assert_eq!(message.text, "hi");
         assert!(message.last);
         assert_eq!(message.choice_index, Some(2));
-        assert_eq!(message.usage.unwrap().prompt_tokens, 11);
+        assert_eq!(message.usage.as_ref().unwrap().prompt_tokens, 11);
+        assert_eq!(message.usage.unwrap().cached_tokens, Some(5));
         assert_eq!(message.tool_calls.as_deref(), Some("[]"));
         assert_eq!(message.logprobs.as_deref(), Some("{}"));
         assert_eq!(message.error, None);
@@ -168,7 +173,8 @@ mod tests {
             message.usage,
             Some(Usage {
                 prompt_tokens: 9000,
-                completion_tokens: 0
+                completion_tokens: 0,
+                cached_tokens: None,
             })
         );
 
