@@ -5,6 +5,7 @@ pub mod credential;
 pub mod device_id;
 pub mod devlog;
 pub mod local_api;
+pub mod login_launch;
 pub mod power;
 pub mod private_file;
 pub mod token_store;

@@ -1366,6 +1366,23 @@ fn get_or_create_device_id(app_handle: &tauri::AppHandle) -> String {
 
 /// Passed by a launch at login; see the autostart plugin in main().
 const AUTOSTART_ARG: &str = "--autostart";
+
+/// Turns the per-user login entry on or off as login_launch::decide says.
+fn apply_login_launch(app_handle: &tauri::AppHandle, managed: bool) {
+    use ai4all_tauri::login_launch::{self, Action};
+    use tauri_plugin_autostart::ManagerExt;
+    let autolaunch = app_handle.autolaunch();
+    let result = match login_launch::decide(managed, login_launch::machine_wide_entry()) {
+        Action::Leave => return,
+        Action::Enable if autolaunch.is_enabled().unwrap_or(false) => return,
+        Action::Disable if !autolaunch.is_enabled().unwrap_or(true) => return,
+        Action::Enable => autolaunch.enable(),
+        Action::Disable => autolaunch.disable(),
+    };
+    if let Err(e) = result {
+        eprintln!("Could not update the login entry: {}", e);
+    }
+}
 /// How often the battery is read.
 const POWER_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1658,6 +1675,10 @@ fn main() {
             tauri::async_runtime::spawn(watch_power(app.handle().clone()));
 
             build_tray(app, self_update)?;
+
+            // A managed device starts at login once: by the installer's
+            // machine-wide entry when there is one, by its own otherwise.
+            apply_login_launch(app.handle(), managed);
 
             // Every state change goes to the frontend and the tray item.
             let handle = app.handle().clone();

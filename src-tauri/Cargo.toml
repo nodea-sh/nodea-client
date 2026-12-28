@@ -71,6 +71,11 @@ tokio-util = { version = "0.7", features = ["codec"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 nodea-inference = { path = "crates/nodea-inference", features = ["metal"] }
 
+# The MSI's machine-wide Run value (login_launch.rs). Already in the tree
+# through nodea-node, at the same version.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
 [dev-dependencies]
 tempfile = "3.8"
 tokio = { version = "1", features = ["test-util"] }
