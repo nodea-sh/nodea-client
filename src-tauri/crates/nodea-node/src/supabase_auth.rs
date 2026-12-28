@@ -1,6 +1,8 @@
-//! Unattended sign-in for the headless node: Supabase's email+password grant,
-//! then the refresh grant, so `nodea-node` can run for days with no one at a
-//! browser. The desktop app has its own sign-in (src-tauri/src/auth.rs, with
+//! Unattended sign-in for the headless node: an email+password sign-in, then
+//! the refresh grant, so `nodea-node` can run for days with no one at a
+//! browser. It signs in through Nodea's own endpoints (`/v1/auth/password`
+//! and `/v1/auth/token`, SSO spec §13) when given the API URL, or straight
+//! through Supabase's token endpoint as before. The desktop app has its own sign-in (src-tauri/src/auth.rs, with
 //! compile-time Supabase settings); this one is configured at run time.
 //!
 //! The session (access token, refresh token, expiry) is kept in an owner-only
@@ -13,22 +15,50 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
-/// The file the session is kept in, inside the data dir.
+/// The file a Supabase session is kept in, inside the data dir.
 pub const SESSION_FILE: &str = "supabase_session";
+/// The file a Nodea session is kept in. Separate, so switching a node from
+/// one sign-in to the other never presents a token to the wrong issuer.
+pub const NODEA_SESSION_FILE: &str = "nodea_session";
 
 /// A token this close to its expiry is refreshed before use: a connection
 /// attempt with it could otherwise be refused.
 const EXPIRY_MARGIN_SECS: u64 = 120;
 
+/// Where the password is checked and the session refreshed.
+#[derive(Clone)]
+pub enum LoginEndpoint {
+    /// Nodea's own sign-in (SSO spec §6.1, §6.4): Nodea access tokens.
+    Nodea {
+        /// The `/site` API base, e.g. https://api.nodea.ai/site - the same
+        /// base the desktop app's REST client uses.
+        api_url: String,
+    },
+    /// Supabase's token endpoint directly: Supabase access tokens.
+    Supabase {
+        /// The project URL, e.g. https://xyz.supabase.co (no trailing /auth/v1).
+        url: String,
+        /// The project's anon (publishable) key, sent as `apikey`.
+        anon_key: String,
+    },
+}
+
 /// What signing in needs.
 #[derive(Clone)]
 pub struct PasswordLogin {
-    /// The project URL, e.g. https://xyz.supabase.co (no trailing /auth/v1).
-    pub supabase_url: String,
-    /// The project's anon (publishable) key, sent as `apikey`.
-    pub anon_key: String,
+    pub endpoint: LoginEndpoint,
     pub email: String,
     pub password: String,
+}
+
+impl PasswordLogin {
+    /// The data-dir file this sign-in keeps its session in.
+    pub fn session_file(&self) -> &'static str {
+        match self.endpoint {
+            LoginEndpoint::Nodea { .. } => NODEA_SESSION_FILE,
+            LoginEndpoint::Supabase { .. } => SESSION_FILE,
+        }
+    }
 }
 
 /// Why no token could be had.
@@ -173,15 +203,32 @@ impl SupabaseSession {
     }
 
     async fn grant<B: Serialize>(&self, grant_type: &str, body: &B) -> Result<Session, AuthError> {
-        let url = format!(
-            "{}/auth/v1/token?grant_type={grant_type}",
-            self.login.supabase_url.trim_end_matches('/')
-        );
-        let response = self
-            .client
-            .post(&url)
-            .header("apikey", &self.login.anon_key)
-            .json(body)
+        let request = match &self.login.endpoint {
+            LoginEndpoint::Supabase { url, anon_key } => self
+                .client
+                .post(format!(
+                    "{}/auth/v1/token?grant_type={grant_type}",
+                    url.trim_end_matches('/')
+                ))
+                .header("apikey", anon_key)
+                .json(body),
+            LoginEndpoint::Nodea { api_url } => {
+                let base = api_url.trim_end_matches('/');
+                if grant_type == "password" {
+                    self.client
+                        .post(format!("{base}/v1/auth/password"))
+                        .json(body)
+                } else {
+                    // The token endpoint names the grant in the body.
+                    let mut body = serde_json::to_value(body).unwrap_or_default();
+                    body["grant_type"] = grant_type.into();
+                    self.client
+                        .post(format!("{base}/v1/auth/token"))
+                        .json(&body)
+                }
+            }
+        };
+        let response = request
             .send()
             .await
             .map_err(|e| AuthError::Unavailable(format!("{grant_type} grant: {e}")))?;

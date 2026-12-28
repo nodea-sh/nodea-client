@@ -1,12 +1,15 @@
-//! The headless node's unattended Supabase sign-in, against a mock
-//! `/auth/v1/token` endpoint.
+//! The headless node's unattended sign-in, against a mock Supabase
+//! `/auth/v1/token` endpoint and mock Nodea `/v1/auth/password` and
+//! `/v1/auth/token` endpoints.
 
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::Router;
-use nodea_node::supabase_auth::{AuthError, PasswordLogin, SupabaseSession, SESSION_FILE};
+use nodea_node::supabase_auth::{
+    AuthError, LoginEndpoint, PasswordLogin, SupabaseSession, NODEA_SESSION_FILE, SESSION_FILE,
+};
 use nodea_p2p::secret::SecretStore;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -43,12 +46,43 @@ async fn token(
     headers: HeaderMap,
     body: String,
 ) -> axum::response::Response {
-    let mut m = mock.lock().unwrap();
     let grant = uri
         .query()
         .and_then(|q| q.strip_prefix("grant_type="))
         .unwrap_or("")
         .to_string();
+    answer(mock, grant, headers, body)
+}
+
+/// Nodea's `/v1/auth/password`: a password grant with no query string.
+async fn nodea_password(
+    State(mock): State<Shared>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    answer(mock, "password".into(), headers, body)
+}
+
+/// Nodea's `/v1/auth/token`: the grant is named in the body.
+async fn nodea_token(
+    State(mock): State<Shared>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    let grant = serde_json::from_str::<Value>(&body).unwrap()["grant_type"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    answer(mock, grant, headers, body)
+}
+
+fn answer(
+    mock: Shared,
+    grant: String,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    let mut m = mock.lock().unwrap();
     m.grants.push(grant.clone());
     m.bodies.push(serde_json::from_str(&body).unwrap());
     m.apikeys.push(
@@ -82,6 +116,8 @@ async fn serve() -> (String, Shared) {
     let mock: Shared = Arc::default();
     let app = Router::new()
         .route("/auth/v1/token", post(token))
+        .route("/site/v1/auth/password", post(nodea_password))
+        .route("/site/v1/auth/token", post(nodea_token))
         .with_state(mock.clone());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -95,8 +131,20 @@ async fn serve() -> (String, Shared) {
 
 fn login(url: &str) -> PasswordLogin {
     PasswordLogin {
-        supabase_url: format!("{url}/"),
-        anon_key: "anon-key".into(),
+        endpoint: LoginEndpoint::Supabase {
+            url: format!("{url}/"),
+            anon_key: "anon-key".into(),
+        },
+        email: "demo+maya@nodea.ai".into(),
+        password: "s3cret".into(),
+    }
+}
+
+fn nodea_login(url: &str) -> PasswordLogin {
+    PasswordLogin {
+        endpoint: LoginEndpoint::Nodea {
+            api_url: format!("{url}/site/"),
+        },
         email: "demo+maya@nodea.ai".into(),
         password: "s3cret".into(),
     }
@@ -255,4 +303,70 @@ async fn after_invalidate_it_signs_in_again() {
     assert!(store(&dir).load().unwrap().is_none());
     assert_eq!(session.access_token().await.unwrap(), "access-1");
     assert_eq!(mock.lock().unwrap().grants, ["password"]);
+}
+
+// Nodea's own endpoints (SSO spec §13).
+
+#[tokio::test]
+async fn nodea_sign_in_posts_the_password_to_the_backend_with_no_supabase_key() {
+    let (url, mock) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let login = nodea_login(&url);
+    assert_eq!(login.session_file(), NODEA_SESSION_FILE);
+    let session = SupabaseSession::new(
+        login,
+        SecretStore::File(dir.path().join(NODEA_SESSION_FILE)),
+    );
+
+    assert_eq!(session.access_token().await.unwrap(), "access-1");
+    let m = mock.lock().unwrap();
+    assert_eq!(m.grants, ["password"]);
+    assert_eq!(
+        m.bodies[0],
+        json!({"email": "demo+maya@nodea.ai", "password": "s3cret"})
+    );
+    assert_eq!(m.apikeys[0], "");
+}
+
+#[tokio::test]
+async fn nodea_refresh_names_the_grant_in_the_body_and_rotates_the_token() {
+    let (url, mock) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(NODEA_SESSION_FILE);
+    let session =
+        json!({"access_token": "old", "refresh_token": "kept-refresh", "expires_at": now() + 30});
+    SecretStore::File(file.clone())
+        .save(session.to_string().as_bytes())
+        .unwrap();
+
+    let session = SupabaseSession::new(nodea_login(&url), SecretStore::File(file.clone()));
+    assert_eq!(session.access_token().await.unwrap(), "access-1");
+    let m = mock.lock().unwrap();
+    assert_eq!(m.grants, ["refresh_token"]);
+    assert_eq!(
+        m.bodies[0],
+        json!({"grant_type": "refresh_token", "refresh_token": "kept-refresh"})
+    );
+    let kept: Value =
+        serde_json::from_slice(&SecretStore::File(file).load().unwrap().unwrap()).unwrap();
+    assert_eq!(kept["refresh_token"], "refresh-1");
+}
+
+#[tokio::test]
+async fn a_refused_nodea_refresh_falls_back_to_the_password() {
+    let (url, mock) = serve().await;
+    mock.lock()
+        .unwrap()
+        .status
+        .insert("refresh_token".into(), 400);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(NODEA_SESSION_FILE);
+    let session = json!({"access_token": "old", "refresh_token": "reused", "expires_at": 0});
+    SecretStore::File(file.clone())
+        .save(session.to_string().as_bytes())
+        .unwrap();
+
+    let session = SupabaseSession::new(nodea_login(&url), SecretStore::File(file));
+    assert_eq!(session.access_token().await.unwrap(), "access-1");
+    assert_eq!(mock.lock().unwrap().grants, ["refresh_token", "password"]);
 }
