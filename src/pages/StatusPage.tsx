@@ -8,6 +8,7 @@ import { useServedTokens } from '@/hooks/useServedTokens'
 import { connectionPath, nodeHealth, TONE_COLOR, TONE_SOFT } from '@/lib/nodeHealth'
 import { thisDeviceNoun } from '@/lib/platform'
 import { downloadSummary, joinNames } from '@/lib/utils'
+import { showPauseControl } from '@/lib/managed'
 import { WEB_CONSOLE_URL, openInBrowser } from '@/lib/webConsole'
 import { Button, Card, Kicker, MiniBars, PathStrip, Sparkline, StatusPill, Toggle } from '@/components/node/parts'
 import { LoadedModels } from '@/components/node/LoadedModels'
@@ -16,7 +17,7 @@ const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFra
 
 export function StatusPage() {
   const { node, p2p, localApi, usage, usageHistory, memory } = useShell()
-  const { accountInactive } = useAuth()
+  const { accountInactive, managedStatus } = useAuth()
   const { servingSince } = useNodeEvents()
   const navigate = useGo()
   const hops = connectionPath(node, p2p, localApi.view, thisDeviceNoun())
@@ -97,6 +98,8 @@ export function StatusPage() {
 
   function heroAction() {
     if (ready) {
+      // A managed policy may keep the device sharing.
+      if (!showPauseControl(managedStatus, node.sharing)) return null
       return (
         <label className="flex flex-none cursor-pointer items-center gap-2.5">
           <span className="text-[13px] font-medium text-[var(--n-text-3)]">Share compute</span>

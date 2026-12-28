@@ -13,6 +13,7 @@ import { nodeHealth } from '@/lib/nodeHealth'
 import { WEB_CONSOLE_URL, DOCS_URL, openInBrowser } from '@/lib/webConsole'
 import { initialsOf, resolveDisplayName } from '@/lib/displayName'
 import { isDemoMode } from '@/lib/mockTauri'
+import { canSelfUpdate } from '@/lib/managed'
 
 const TABS = [
   { to: '/status', label: 'Status' },
@@ -25,8 +26,10 @@ const TABS = [
 export function AppLayout() {
   const shell = useShellState()
   const { node } = shell
-  const { accountInactive } = useAuth()
+  const { accountInactive, isManaged, managedStatus } = useAuth()
   const health = nodeHealth(node, accountInactive)
+  // A managed policy may leave updates to the organization.
+  const selfUpdate = canSelfUpdate(managedStatus)
   const { search } = useLocation()
   const updater = useUpdater()
   const navigate = useNavigate()
@@ -38,7 +41,8 @@ export function AppLayout() {
     return () => { unlisten.then((stop) => stop()) }
   }, [navigate])
 
-  if (node.phase === 'stalled' && node.message && /device limit/i.test(node.message)) {
+  // A managed device waits for capacity on its own screen instead (see ProtectedRoute).
+  if (!isManaged && node.phase === 'stalled' && node.message && /device limit/i.test(node.message)) {
     return <DeviceLimitBlockedScreen message={node.message} />
   }
 
@@ -64,8 +68,8 @@ export function AppLayout() {
         </nav>
 
         <div className="ml-auto flex items-center gap-2">
-          <UpdateChip updater={updater} />
-          <AccountMenu updater={updater} />
+          {selfUpdate && <UpdateChip updater={updater} />}
+          <AccountMenu updater={updater} selfUpdate={selfUpdate} />
         </div>
       </header>
 
@@ -102,11 +106,15 @@ function UpdateChip({ updater }: { updater: Updater }) {
   )
 }
 
-function AccountMenu({ updater }: { updater: Updater }) {
-  const { user, logout } = useAuth()
+function AccountMenu({ updater, selfUpdate }: { updater: Updater; selfUpdate: boolean }) {
+  const { user, logout, isManaged, managedStatus } = useAuth()
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
-  const name = resolveDisplayName(user?.name, undefined, user?.email)
+  // A managed device has no signed-in user: it shows its organization.
+  const name = isManaged
+    ? managedStatus?.org_name ?? 'Managed device'
+    : resolveDisplayName(user?.name, undefined, user?.email)
+  const detail = isManaged ? managedStatus?.member ?? 'Managed by your organization' : user?.email
 
   useEffect(() => {
     if (!open) return
@@ -126,14 +134,20 @@ function AccountMenu({ updater }: { updater: Updater }) {
         <div className="absolute right-0 top-[calc(100%+8px)] z-20 w-[248px] rounded-[12px] bg-[var(--n-raised)] p-1.5 shadow-[var(--n-shadow-md)]">
           <div className="px-2.5 pb-2.5 pt-2">
             <div className="truncate text-[14px] font-semibold text-[var(--n-text)]">{name}</div>
-            <div className="truncate text-[12.5px] text-[var(--n-text-4)]">{user?.email}</div>
+            <div className="truncate text-[12.5px] text-[var(--n-text-4)]">{detail}</div>
           </div>
           <div className="mx-1 mb-1 h-px bg-[var(--n-border)]" />
           <button className={item} onClick={() => { setOpen(false); openInBrowser(WEB_CONSOLE_URL) }}><ArrowSquareOut size={15} />Open web console</button>
           <button className={item} onClick={() => { setOpen(false); openInBrowser(DOCS_URL) }}><BookOpen size={15} />Docs</button>
-          <button className={item} onClick={() => { setOpen(false); updater.check() }}><ArrowClockwise size={15} />Check for updates</button>
-          <div className="mx-1 my-1 h-px bg-[var(--n-border)]" />
-          <button className={item} onClick={logout}><SignOut size={15} />Sign out</button>
+          {selfUpdate && (
+            <button className={item} onClick={() => { setOpen(false); updater.check() }}><ArrowClockwise size={15} />Check for updates</button>
+          )}
+          {!isManaged && (
+            <>
+              <div className="mx-1 my-1 h-px bg-[var(--n-border)]" />
+              <button className={item} onClick={logout}><SignOut size={15} />Sign out</button>
+            </>
+          )}
         </div>
       )}
     </div>
