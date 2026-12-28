@@ -650,6 +650,17 @@ jobs:
             echo "Staged $NODEA_PKG as Nodea-mac.pkg"
           fi
 
+          # The Linux desktop packages, which also install the XDG autostart
+          # entry (/etc/xdg/autostart/nodea.desktop, --autostart).
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            for kind in deb rpm; do
+              FILE=$(scripts/select_bundle.sh "$kind/*.$kind" src-tauri/target/release/bundle)
+              cp "$FILE" "bundles/Nodea-linux.$kind"
+              echo "Staged $FILE as Nodea-linux.$kind"
+            done
+            dpkg -c bundles/Nodea-linux.deb | grep ' ./etc/xdg/autostart/nodea.desktop$'
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.platform }}

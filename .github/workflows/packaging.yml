@@ -142,3 +142,66 @@ jobs:
           path: out/Nodea-windows.msi
           if-no-files-found: error
           retention-days: 7
+
+  linux-desktop:
+    runs-on: ubuntu-latest
+    # The release's base, so the packages link the same system libraries.
+    container: ubuntu:22.04
+    steps:
+      - name: Install base tooling and Tauri's dependencies
+        run: |
+          apt-get update
+          apt-get install -y curl wget file git ca-certificates build-essential pkg-config \
+            cmake clang libclang-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev libxdo-dev librsvg2-dev patchelf libssl-dev \
+            desktop-file-utils rpm
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-packaging-linux-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-packaging-linux-
+
+      - name: Provide compile-time env
+        run: cp .env.test .env.production
+
+      - run: npm ci
+
+      - name: Build the .deb and .rpm
+        run: npm run tauri build -- --bundles deb,rpm --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Check the packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEB=$(scripts/select_bundle.sh 'deb/*.deb' src-tauri/target/release/bundle)
+          RPM=$(scripts/select_bundle.sh 'rpm/*.rpm' src-tauri/target/release/bundle)
+          dpkg -c "$DEB"
+          dpkg -c "$DEB" | grep -E ' \./etc/xdg/autostart/nodea\.desktop$'
+          dpkg -c "$DEB" | grep -E ' \./usr/bin/Nodea$'
+          rpm -qlp "$RPM"
+          rpm -qlp "$RPM" | grep -x /etc/xdg/autostart/nodea.desktop
+          rpm -qlp "$RPM" | grep -x /usr/bin/Nodea
+          desktop-file-validate packaging/linux/nodea-autostart.desktop
+          dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./etc/xdg/autostart/nodea.desktop | grep -x 'Exec=/usr/bin/Nodea --autostart'
+          mkdir -p out
+          cp "$DEB" out/Nodea-linux.deb
+          cp "$RPM" out/Nodea-linux.rpm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging-linux-desktop
+          path: out/
+          if-no-files-found: error
+          retention-days: 7

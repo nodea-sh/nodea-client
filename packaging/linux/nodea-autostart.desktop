@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Nodea
+Comment=Share spare compute with your organization
+Exec=/usr/bin/Nodea --autostart
+Icon=Nodea
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
