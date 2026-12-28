@@ -786,6 +786,13 @@ pub fn assert_invariants(req: &ChatCompletionRequest, run: &Run) {
                     dump()
                 );
             }
+            // Timings come together, or not at all.
+            assert_eq!(
+                usage.prompt_ms.is_some(),
+                usage.decode_ms.is_some(),
+                "prompt_ms and decode_ms are set together: {}",
+                dump()
+            );
         }
 
         // 4. finish_reason vocabulary, and tool_calls iff "tool_calls".
@@ -1041,6 +1048,14 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
         &[
             "contract_tools::tool_calls_stream_in_pieces_that_join_up",
             "contract_tools::tool_call_deltas_leave_the_answer_alone",
+        ],
+    ),
+    (
+        "timings_v1",
+        &[
+            "contract_timings::the_last_message_reports_prompt_and_decode_times",
+            "contract_timings::a_cached_prompt_reports_less_prompt_time",
+            "contract_timings::requests_on_several_lanes_report_their_times",
         ],
     ),
     (

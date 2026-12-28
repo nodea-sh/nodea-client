@@ -107,6 +107,10 @@ pub fn node_capabilities() -> Vec<String> {
         // A request that finds every lane busy waits up to 10 s, then is
         // answered with error_code "overloaded" and retry_after_ms.
         "lanes_v1".to_string(),
+        // Reports Usage.prompt_ms and decode_ms on the last message: how long
+        // the request took to read its prompt and to generate its reply. The
+        // backend learns each node's speed from them.
+        "timings_v1".to_string(),
     ]
 }
 

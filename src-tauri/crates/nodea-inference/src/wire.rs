@@ -27,6 +27,8 @@ pub fn embedding_result(
                 prompt_tokens: embeddings.prompt_tokens,
                 completion_tokens: 0,
                 cached_tokens: None,
+                prompt_ms: None,
+                decode_ms: None,
             }),
             ..Default::default()
         },
@@ -55,6 +57,8 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             cached_tokens: usage.cached_tokens,
+            prompt_ms: usage.prompt_ms,
+            decode_ms: usage.decode_ms,
         }),
         finish_reason: update.finish_reason.clone(),
         error: None,
@@ -84,6 +88,8 @@ pub fn generation_error(request_id: &str, error: &GenerationError) -> GeneratedT
             prompt_tokens,
             completion_tokens: 0,
             cached_tokens: None,
+            prompt_ms: None,
+            decode_ms: None,
         }),
         finish_reason: None,
         error: Some(error.message.clone()),
@@ -132,6 +138,8 @@ mod tests {
                 prompt_tokens: 11,
                 completion_tokens: 7,
                 cached_tokens: Some(5),
+                prompt_ms: None,
+                decode_ms: None,
             }),
             tool_calls: Some("[]".to_string()),
             logprobs: Some("{}".to_string()),
@@ -185,6 +193,8 @@ mod tests {
                 prompt_tokens: 9000,
                 completion_tokens: 0,
                 cached_tokens: None,
+                prompt_ms: None,
+                decode_ms: None,
             })
         );
 

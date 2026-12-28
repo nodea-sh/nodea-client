@@ -76,6 +76,8 @@ impl Generator for FakeGen {
                     prompt_tokens: 3 * turns.len() as u32,
                     completion_tokens: self.tokens.len() as u32,
                     cached_tokens: None,
+                    prompt_ms: None,
+                    decode_ms: None,
                 }),
                 ..Default::default()
             })?;

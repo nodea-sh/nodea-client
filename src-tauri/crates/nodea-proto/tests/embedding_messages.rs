@@ -34,6 +34,8 @@ fn an_embedding_result_round_trips_its_vectors() {
             prompt_tokens: 4,
             completion_tokens: 0,
             cached_tokens: None,
+            prompt_ms: None,
+            decode_ms: None,
         }),
         ..Default::default()
     };

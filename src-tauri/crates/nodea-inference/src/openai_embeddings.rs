@@ -333,6 +333,8 @@ mod tests {
                 prompt_tokens: 3,
                 completion_tokens: 0,
                 cached_tokens: None,
+                prompt_ms: None,
+                decode_ms: None,
             }),
             ..Default::default()
         };

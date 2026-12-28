@@ -201,6 +201,10 @@ pub struct GenerationUsage {
     /// Of `prompt_tokens`, how many came from the prefix cache instead of
     /// being read again. None when the engine does not say.
     pub cached_tokens: Option<u32>,
+    /// Milliseconds from when the request started running to its first
+    /// token, and from there to its end. None when the engine does not say.
+    pub prompt_ms: Option<u32>,
+    pub decode_ms: Option<u32>,
 }
 
 /// One callback invocation: a piece of text, and on the terminal one, the

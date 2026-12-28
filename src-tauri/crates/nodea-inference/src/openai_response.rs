@@ -593,6 +593,8 @@ mod tests {
                 prompt_tokens: usage.0,
                 completion_tokens: usage.1,
                 cached_tokens: None,
+                prompt_ms: None,
+                decode_ms: None,
             }),
             ..Default::default()
         }
@@ -812,6 +814,8 @@ mod tests {
                     prompt_tokens: 3,
                     completion_tokens: 4,
                     cached_tokens: None,
+                    prompt_ms: None,
+                    decode_ms: None,
                 }),
                 ..Default::default()
             },

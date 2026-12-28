@@ -722,6 +722,8 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
                 prompt_tokens: 11,
                 completion_tokens: 7,
                 cached_tokens: None,
+                prompt_ms: None,
+                decode_ms: None,
             }),
             finish_reason: Some("length".to_string()),
             error: None,
@@ -754,6 +756,8 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
             prompt_tokens: 11,
             completion_tokens: 7,
             cached_tokens: None,
+            prompt_ms: None,
+            decode_ms: None,
         })
     );
     assert_eq!(generated.finish_reason.as_deref(), Some("length"));

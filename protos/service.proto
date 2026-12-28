@@ -19,6 +19,13 @@ message Usage {
   // a node that advertises prefix_cache_v1, 0 on a miss; an older node never
   // sets it, and the backend then reports no cached tokens. Billing ignores it.
   optional uint32 cached_tokens = 3;
+  // How long this request took on the node, in milliseconds: reading its
+  // prompt (from when it started running to its first token, so a cached
+  // prompt takes less), and generating the rest of its reply. Time spent
+  // waiting for a lane is in neither. Set together by a node that advertises
+  // timings_v1; the backend learns each node's speed from them.
+  optional uint32 prompt_ms = 4;
+  optional uint32 decode_ms = 5;
 }
 
 message GeneratedText {

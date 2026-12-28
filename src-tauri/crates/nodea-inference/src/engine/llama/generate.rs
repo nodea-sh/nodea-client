@@ -264,6 +264,10 @@ pub(super) struct Tally {
     /// Prompt tokens the first choice took from the cache: the request's
     /// prompt is read once, whatever later choices reuse.
     cached_tokens: usize,
+    /// The first choice's time to its first token.
+    prompt: Option<Duration>,
+    /// Every choice's time from its first token to its end.
+    decode: Duration,
 }
 
 impl Tally {
@@ -380,6 +384,10 @@ pub(super) struct ChoiceRun {
     generated: usize,
     last_parse: Option<Instant>,
     finish: &'static str,
+    /// When the choice started, before its prompt is read.
+    created: Instant,
+    /// When its first logits were read: its prompt was read by then.
+    first_step: Option<Instant>,
 }
 
 impl ChoiceRun {
@@ -402,6 +410,8 @@ impl ChoiceRun {
             generated: 0,
             last_parse: None,
             finish: "length",
+            created: Instant::now(),
+            first_step: None,
         })
     }
 
@@ -441,6 +451,7 @@ impl ChoiceRun {
         logits: &mut dyn Logits,
         cancel: &CancellationToken,
     ) -> Result<Step, String> {
+        self.first_step.get_or_insert_with(Instant::now);
         if cancel.is_cancelled() {
             eprintln!("Generation cancelled by the backend");
             return Ok(Step::Cancelled);
@@ -574,6 +585,9 @@ impl ChoiceRun {
         let choice = self.choice;
         let mut finish = self.finish;
         tally.completion_tokens += self.generated;
+        let first = self.first_step.unwrap_or_else(Instant::now);
+        tally.prompt.get_or_insert(first - self.created);
+        tally.decode += first.elapsed();
         let stopped_by_user = finish == "stop" && stop_hit(&self.fed, &plan.stops);
         self.raw.push_str(&self.utf8.finish());
         let raw = &self.raw;
@@ -656,6 +670,8 @@ impl ChoiceRun {
                 prompt_tokens: plan.prompt.len() as u32,
                 completion_tokens: tally.completion_tokens as u32,
                 cached_tokens: Some(tally.cached_tokens as u32),
+                prompt_ms: Some(millis(tally.prompt.unwrap_or_default())),
+                decode_ms: Some(millis(tally.decode)),
             }),
             tool_calls,
             reasoning: reasoning_tail,
@@ -667,6 +683,10 @@ impl ChoiceRun {
         }
         Ok(Some(()))
     }
+}
+
+fn millis(duration: Duration) -> u32 {
+    duration.as_millis().try_into().unwrap_or(u32::MAX)
 }
 
 /// The longest the decode loop waits between parses of the reply when
