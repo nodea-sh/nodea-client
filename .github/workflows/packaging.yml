@@ -1,0 +1,86 @@
+name: Packaging
+
+# Builds the installers and packages for managed deployment unsigned, from
+# the same scripts and configuration as the release, and checks what is in
+# them. Nothing is published: the packages are this run's artifacts. The
+# release workflow builds them again from the release tag and signs them
+# when its secrets are set.
+on:
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'src-tauri/tauri.conf.json'
+      - 'src-tauri/windows/**'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - 'src-tauri/src/login_launch.rs'
+      - 'src-tauri/crates/nodea-node/**'
+      - 'src-tauri/crates/nodea-inference/Cargo.toml'
+      - '.github/workflows/packaging.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-pkg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-packaging-mac-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-packaging-mac-
+
+      # A release build reads .env.production at compile time; the local-stack
+      # values are enough for a package nobody installs.
+      - name: Provide compile-time env
+        run: cp .env.test .env.production
+
+      - run: npm ci
+
+      # Unsigned, and without the updater artifacts, which need the release's
+      # signing key.
+      - name: Build the app
+        run: npm run tauri build -- --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Build the package
+        run: |
+          set -euo pipefail
+          APP=$(scripts/select_bundle.sh 'macos/*.app' src-tauri/target/release/bundle)
+          packaging/macos/build_pkg.sh "$APP" 0.1.0 out/Nodea-mac.pkg
+
+      - name: Check the package and the sample profile
+        run: |
+          set -euo pipefail
+          pkgutil --payload-files out/Nodea-mac.pkg > payload.txt
+          grep -v '/Contents/' payload.txt
+          grep -qx './Applications/Nodea.app/Contents/MacOS/Nodea' payload.txt
+          grep -qx './Library/LaunchAgents/com.getnodea.app.plist' payload.txt
+          pkgutil --expand out/Nodea-mac.pkg expanded
+          test -x expanded/*/Scripts/postinstall
+          pkgutil --check-signature out/Nodea-mac.pkg || true
+          plutil -lint packaging/macos/com.getnodea.app.plist packaging/macos/nodea-managed.sample.mobileconfig
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging-macos
+          path: |
+            out/Nodea-mac.pkg
+            packaging/macos/nodea-managed.sample.mobileconfig
+          if-no-files-found: error
+          retention-days: 7

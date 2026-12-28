@@ -504,6 +504,71 @@ jobs:
           fi
           echo "Signed, notarised and stapled: $(basename "$TARBALL")"
 
+      # The installer package for managed deployment (an MDM pushes it with a
+      # configuration profile, see packaging/macos/): the notarised app plus
+      # the machine-wide LaunchAgent. Signed with the Developer ID Installer
+      # certificate, which is not the one that signs the app, and notarised,
+      # when those secrets are set; unsigned otherwise.
+      - name: Prepare the installer signing keychain
+        if: matrix.platform == 'mac' && env.APPLE_INSTALLER_CERTIFICATE_IN != ''
+        shell: bash
+        env:
+          APPLE_INSTALLER_CERTIFICATE_IN: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD_IN: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/nodea-installer.keychain-db"
+          KC_PASS="$(uuidgen)"
+          echo "NODEA_INSTALLER_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -u "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          CERT="$RUNNER_TEMP/installer.p12"
+          printf '%s' "$APPLE_INSTALLER_CERTIFICATE_IN" | base64 --decode > "$CERT"
+          security import "$CERT" -k "$KEYCHAIN" -P "$APPLE_INSTALLER_CERTIFICATE_PASSWORD_IN" \
+            -T /usr/bin/productbuild -T /usr/bin/productsign
+          rm -f "$CERT"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+          security find-identity -v "$KEYCHAIN"
+
+      - name: Build the installer package
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
+          APPLE_INSTALLER_SIGNING_IDENTITY_IN: ${{ secrets.APPLE_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_API_KEY_IN: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER_IN: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          APP=$(scripts/select_bundle.sh 'macos/*.app' src-tauri/target/release/bundle)
+          PKG="$RUNNER_TEMP/Nodea-mac.pkg"
+          IDENTITY=""
+          if [ -n "${NODEA_INSTALLER_KEYCHAIN:-}" ] && [ -n "${APPLE_INSTALLER_SIGNING_IDENTITY_IN:-}" ]; then
+            IDENTITY="$APPLE_INSTALLER_SIGNING_IDENTITY_IN"
+          else
+            echo "::warning::No Developer ID Installer secrets configured - producing an unsigned installer package."
+          fi
+          packaging/macos/build_pkg.sh "$APP" "${{ needs.version.outputs.version }}" "$PKG" "$IDENTITY"
+          pkgutil --payload-files "$PKG" | grep -v '/Contents/'
+
+          if [ -n "$IDENTITY" ]; then
+            pkgutil --check-signature "$PKG"
+            if [ -n "${NODEA_NOTARY_KEY:-}" ]; then
+              xcrun notarytool submit "$PKG" --wait \
+                --key-id "$APPLE_API_KEY_IN" \
+                --key "$NODEA_NOTARY_KEY" \
+                --issuer "$APPLE_API_ISSUER_IN"
+              xcrun stapler staple -v "$PKG"
+              xcrun stapler validate "$PKG"
+            else
+              echo "::warning::APPLE_API_KEY_P8 is unset - the installer package is signed but NOT notarised."
+            fi
+          fi
+          echo "NODEA_PKG=$PKG" >> "$GITHUB_ENV"
+
       - name: Remove the signing keychain
         if: always() && matrix.platform == 'mac'
         shell: bash
@@ -513,8 +578,13 @@ jobs:
               $(security list-keychains -d user | tr -d '"' | grep -v "$NODEA_KEYCHAIN" || true)
             security delete-keychain "$NODEA_KEYCHAIN" 2>/dev/null || true
           fi
+          if [ -n "${NODEA_INSTALLER_KEYCHAIN:-}" ]; then
+            security list-keychains -d user -s \
+              $(security list-keychains -d user | tr -d '"' | grep -v "$NODEA_INSTALLER_KEYCHAIN" || true)
+            security delete-keychain "$NODEA_INSTALLER_KEYCHAIN" 2>/dev/null || true
+          fi
           rm -f "${NODEA_NOTARY_KEY:-}"
-          echo "signing keychain and notary key removed"
+          echo "signing keychains and notary key removed"
 
       # The one way the Linux Vulkan bundle breaks only on a user's machine:
       # a bundled Vulkan loader, which cannot find the user's GPU driver, so
@@ -551,6 +621,12 @@ jobs:
           cp "$UPDATER" "bundles/${{ matrix.updater_filename }}"
           cp "$UPDATER.sig" "bundles/${{ matrix.updater_filename }}.sig"
           echo "Staged $UPDATER and its signature as ${{ matrix.updater_filename }}"
+
+          # The installer package for managed deployment (macOS).
+          if [ -n "${NODEA_PKG:-}" ]; then
+            cp "$NODEA_PKG" bundles/Nodea-mac.pkg
+            echo "Staged $NODEA_PKG as Nodea-mac.pkg"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
