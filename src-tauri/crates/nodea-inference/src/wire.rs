@@ -61,6 +61,8 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
         error_code: None,
         tool_calls: update.tool_calls.clone(),
         logprobs: update.logprobs.clone(),
+        reasoning: (!update.reasoning.is_empty()).then(|| update.reasoning.clone()),
+        tool_call_deltas: update.tool_call_deltas.clone(),
     }
 }
 
@@ -88,6 +90,8 @@ pub fn generation_error(request_id: &str, error: &GenerationError) -> GeneratedT
         tool_calls: None,
         logprobs: None,
         choice_index: None,
+        reasoning: None,
+        tool_call_deltas: None,
     }
 }
 
@@ -129,6 +133,8 @@ mod tests {
             }),
             tool_calls: Some("[]".to_string()),
             logprobs: Some("{}".to_string()),
+            reasoning: "hm".to_string(),
+            tool_call_deltas: Some("[]".to_string()),
         };
 
         let message = generated_text("req-1", &update);
@@ -141,6 +147,8 @@ mod tests {
         assert_eq!(message.usage.unwrap().cached_tokens, Some(5));
         assert_eq!(message.tool_calls.as_deref(), Some("[]"));
         assert_eq!(message.logprobs.as_deref(), Some("{}"));
+        assert_eq!(message.reasoning.as_deref(), Some("hm"));
+        assert_eq!(message.tool_call_deltas.as_deref(), Some("[]"));
         assert_eq!(message.error, None);
     }
 

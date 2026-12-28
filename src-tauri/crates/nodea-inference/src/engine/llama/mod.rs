@@ -12,6 +12,7 @@ mod logprobs;
 mod sampling;
 pub mod slice;
 mod stop;
+mod tool_deltas;
 mod utf8;
 
 use crate::types::{

@@ -12,6 +12,10 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful AI assistant.";
 pub struct GenerationOptions {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    /// Keep only the k most likely tokens; None or 0 means no limit.
+    pub top_k: Option<u32>,
+    /// Drop tokens less likely than `min_p` times the most likely one.
+    pub min_p: Option<f64>,
     pub max_tokens: Option<usize>,
     /// From the proto's int64 seed. Engines that cannot seed per request
     /// ignore it.
@@ -39,6 +43,14 @@ pub struct GenerationOptions {
     /// OpenAI's reasoning_effort, already narrowed by the backend to what the
     /// engine can express (low, medium, high).
     pub reasoning_effort: Option<String>,
+    /// Send the model's reasoning as `TokenUpdate::reasoning` instead of
+    /// dropping it.
+    pub include_reasoning: bool,
+    /// The most tokens a reasoning model may think for; None means
+    /// `DEFAULT_REASONING_BUDGET`.
+    pub reasoning_budget: Option<u32>,
+    /// Stream tool calls as `TokenUpdate::tool_call_deltas`.
+    pub tool_call_deltas: bool,
 }
 
 impl GenerationOptions {
@@ -199,7 +211,16 @@ pub struct TokenUpdate {
     /// This chunk's log probabilities, as one OpenAI ChatCompletionTokenLogprob
     /// object in JSON.
     pub logprobs: Option<String>,
+    /// Reasoning this chunk adds, kept out of `text`. Empty unless the request
+    /// asked for reasoning.
+    pub reasoning: String,
+    /// What this chunk adds to the tool calls, as OpenAI's delta.tool_calls
+    /// array in JSON. None unless the request asked for tool call deltas.
+    pub tool_call_deltas: Option<String>,
 }
+
+/// How long a reasoning model may think when the request sets no budget.
+pub const DEFAULT_REASONING_BUDGET: u32 = 8192;
 
 /// The smallest context a node serves a model with: what
 /// every node had before contexts were fitted, and the floor the backend's

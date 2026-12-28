@@ -12,12 +12,15 @@ use super::logits_source::{LogitsSource, WholeModel};
 use super::logprobs::{self, MAX_TOP_LOGPROBS};
 use super::sampling::{self, SamplerConfig};
 use super::stop::StopMatcher;
+use super::tool_deltas::ToolDeltas;
 use super::utf8::Utf8Assembler;
 use super::Inner;
 use crate::types::{
     GenerationError, GenerationOptions, GenerationOutcome, GenerationUsage, TokenUpdate,
+    DEFAULT_REASONING_BUDGET,
 };
 use llama_cpp_4::chat::{ChatParams, ToolChoice};
+use llama_cpp_4::common_sampler::ReasoningBudget;
 use llama_cpp_4::model::{AddBos, LlamaModel, Special};
 use llama_cpp_4::sampling::LlamaSampler;
 use llama_cpp_4::token::LlamaToken;
@@ -40,6 +43,12 @@ pub(super) struct Plan {
     format_stops: Vec<String>,
     /// Output goes through llama.cpp's parser: tools or reasoning are in play.
     parse: bool,
+    /// Send the parser's reasoning instead of dropping it.
+    reasoning: bool,
+    /// The most tokens the model may think for, when it reasons.
+    reasoning_budget: Option<u32>,
+    /// Stream tool calls as they are parsed.
+    tool_deltas: bool,
     tool_choice_none: bool,
     /// Tokens llama.cpp wants rendered verbatim (tool-call markers).
     preserved: HashSet<LlamaToken>,
@@ -102,7 +111,14 @@ impl Plan {
         Ok(Self {
             format_stops: strings(&applied.additional_stops_json),
             parse: inputs.has_tools() || applied.supports_thinking,
+            reasoning: options.include_reasoning && applied.supports_thinking,
+            reasoning_budget: applied
+                .supports_thinking
+                .then(|| options.reasoning_budget.unwrap_or(DEFAULT_REASONING_BUDGET)),
             tool_choice_none: inputs.tool_choice == ToolChoice::None,
+            tool_deltas: options.tool_call_deltas
+                && inputs.has_tools()
+                && inputs.tool_choice != ToolChoice::None,
             preserved,
             // Unset means no cap of our own, as in the OpenAI API and
             // llama.cpp's server: the reply runs until the model stops or
@@ -297,7 +313,8 @@ pub(super) fn run_with_source(
     let n_vocab = model.n_vocab();
 
     let grammar = grammar_sampler(&plan.applied, model)?;
-    let sampler = sampling::build(&plan.sampler, choice, n_vocab, grammar);
+    let budget = budget_sampler(&plan.applied, model, plan.reasoning_budget)?;
+    let sampler = sampling::build(&plan.sampler, choice, n_vocab, grammar, budget);
 
     if cancel.is_cancelled() {
         return Ok(None);
@@ -313,21 +330,32 @@ pub(super) fn run_with_source(
     // Visible content already handed to the stop matcher.
     let mut fed = String::new();
     let mut diverged = false;
+    // Reasoning already sent. Stop strings apply to the answer only.
+    let mut fed_reasoning = String::new();
+    let mut reasoning_diverged = false;
+    let mut tool_deltas = ToolDeltas::default();
     let mut last_logprob: Option<String> = None;
     let mut generated = 0usize;
     let mut last_parse: Option<Instant> = None;
     let mut finish = "length";
 
-    let emit = |text: String, logprob: &Option<String>| -> Result<(), Hangup> {
-        if text.is_empty() {
+    let emit = |text: String,
+                reasoning: String,
+                deltas: Vec<serde_json::Value>,
+                logprob: &Option<String>|
+     -> Result<(), Hangup> {
+        if text.is_empty() && reasoning.is_empty() && deltas.is_empty() {
             return Ok(());
         }
         send(
             tx,
             TokenUpdate {
                 choice_index: choice,
+                logprobs: (!text.is_empty()).then(|| logprob.clone()).flatten(),
                 text,
-                logprobs: logprob.clone(),
+                reasoning,
+                tool_call_deltas: (!deltas.is_empty())
+                    .then(|| serde_json::Value::from(deltas).to_string()),
                 ..TokenUpdate::default()
             },
         )
@@ -395,32 +423,58 @@ pub(super) fn run_with_source(
         // need each token's text as it comes; the final parse below catches
         // up. A slow machine parses every token, so text never waits for
         // more than one token or `PARSE_INTERVAL`.
-        let new = if !plan.parse {
-            Some(raw[before..].to_string()).filter(|new| !new.is_empty())
+        let mut deltas = Vec::new();
+        let (new, new_reasoning) = if !plan.parse {
+            (
+                Some(raw[before..].to_string()).filter(|new| !new.is_empty()),
+                None,
+            )
         } else if last_parse.is_none_or(|at| at.elapsed() >= PARSE_INTERVAL)
             || !plan.stops.is_empty()
             || plan.logprobs.is_some()
         {
+            let parsed = parse_output(plan, &raw, true);
             let new = extension(
                 &fed,
-                visible_content(plan, &raw, true).as_deref(),
+                parsed.as_ref().map(|p| p.content.as_str()),
                 &mut diverged,
             );
+            let new_reasoning = plan
+                .reasoning
+                .then(|| {
+                    extension(
+                        &fed_reasoning,
+                        parsed.as_ref().map(|p| p.reasoning.as_str()),
+                        &mut reasoning_diverged,
+                    )
+                })
+                .flatten();
+            if plan.tool_deltas {
+                if let Some(parsed) = &parsed {
+                    deltas = tool_deltas.step(&parsed.tool_calls, choice, false);
+                }
+            }
             last_parse = Some(Instant::now());
-            new
+            (new, new_reasoning)
         } else {
-            None
+            (None, None)
         };
-        if let Some(new) = new {
-            fed.push_str(&new);
-            let pushed = stop.push(&new);
-            if emit(pushed.emit, &last_logprob).is_err() {
-                return Ok(None);
+        let reasoning = new_reasoning.unwrap_or_default();
+        fed_reasoning.push_str(&reasoning);
+        let (text, stopped) = match new {
+            Some(new) => {
+                fed.push_str(&new);
+                let pushed = stop.push(&new);
+                (pushed.emit, pushed.stopped)
             }
-            if pushed.stopped {
-                finish = "stop";
-                break;
-            }
+            None => (String::new(), false),
+        };
+        if emit(text, reasoning, deltas, &last_logprob).is_err() {
+            return Ok(None);
+        }
+        if stopped {
+            finish = "stop";
+            break;
         }
 
         // Feed the token back for the next step.
@@ -433,23 +487,43 @@ pub(super) fn run_with_source(
     // Final parse: the tool calls, and any content the partial parses held back.
     let mut tool_calls = None;
     let mut tail = String::new();
+    let mut reasoning_tail = String::new();
+    let mut final_deltas = Vec::new();
     if !stopped_by_user {
-        let (content, calls) = if plan.parse {
+        let (content, reasoning, calls) = if plan.parse {
             match plan
                 .applied
                 .parse(&raw, false)
                 .map_err(|e| e.to_string())
                 .and_then(|json| chat::parsed_message(&json))
             {
-                Ok(parsed) => (Some(parsed.content), parsed.tool_calls),
+                Ok(parsed) => (
+                    Some(parsed.content),
+                    Some(parsed.reasoning),
+                    parsed.tool_calls,
+                ),
                 Err(error) => {
                     eprintln!("Could not parse the final output ({error}); sending it as content");
-                    (visible_content(plan, &raw, true), Vec::new())
+                    let partial = parse_output(plan, &raw, true);
+                    (
+                        partial.as_ref().map(|p| p.content.clone()),
+                        partial.map(|p| p.reasoning),
+                        Vec::new(),
+                    )
                 }
             }
         } else {
-            (Some(raw.clone()), Vec::new())
+            (Some(raw.clone()), None, Vec::new())
         };
+        if plan.reasoning {
+            if let Some(new) = extension(
+                &fed_reasoning,
+                reasoning.as_deref(),
+                &mut reasoning_diverged,
+            ) {
+                reasoning_tail = new;
+            }
+        }
 
         if let Some(new) = extension(&fed, content.as_deref(), &mut diverged) {
             let pushed = stop.push(&new);
@@ -467,6 +541,9 @@ pub(super) fn run_with_source(
             tool_calls = Some(chat::openai_tool_calls(&calls, choice).to_string());
             finish = "tool_calls";
         }
+        if plan.tool_deltas {
+            final_deltas = tool_deltas.step(&calls, choice, true);
+        }
     }
 
     let is_final = choice + 1 == plan.n;
@@ -483,6 +560,9 @@ pub(super) fn run_with_source(
             cached_tokens: Some(tally.cached_tokens as u32),
         }),
         tool_calls,
+        reasoning: reasoning_tail,
+        tool_call_deltas: (!final_deltas.is_empty())
+            .then(|| serde_json::Value::from(final_deltas).to_string()),
     };
     if send(tx, terminal).is_err() {
         return Ok(None);
@@ -496,17 +576,20 @@ pub(super) fn run_with_source(
 const PARSE_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What the client may see of `raw` so far: the raw text itself, or the
-/// `content` llama.cpp's parser extracts from it (no tool-call syntax, no
-/// reasoning). None when a partial parse failed; try again next token.
-fn visible_content(plan: &Plan, raw: &str, partial: bool) -> Option<String> {
+/// `content` the chat parser extracts from it (no tool-call syntax) and
+/// its reasoning apart. None when a partial parse failed; try again next
+/// token.
+fn parse_output(plan: &Plan, raw: &str, partial: bool) -> Option<chat::Parsed> {
     if !plan.parse {
-        return Some(raw.to_string());
+        return Some(chat::Parsed {
+            content: raw.to_string(),
+            ..chat::Parsed::default()
+        });
     }
     plan.applied
         .parse(raw, partial)
         .ok()
         .and_then(|json| chat::parsed_message(&json).ok())
-        .map(|parsed| parsed.content)
 }
 
 /// The part of `visible` beyond what was already fed. Emitted text is never
@@ -532,6 +615,72 @@ fn stop_hit(fed: &str, stops: &[String]) -> bool {
     stops
         .iter()
         .any(|s| !s.is_empty() && fed.contains(s.as_str()))
+}
+
+/// The sampler that closes a reasoning block after `budget` tokens, or None
+/// when the template names no reasoning tags. The tags are the template's
+/// own, as the chat code reports them; the first end tag is what gets
+/// forced. It reads the generation prompt first, so a template that opens the
+/// reasoning block itself starts it counting.
+fn budget_sampler(
+    applied: &ChatParams,
+    model: &LlamaModel,
+    budget: Option<u32>,
+) -> Result<Option<LlamaSampler>, String> {
+    let Some(budget) = budget else {
+        return Ok(None);
+    };
+    let tokens = |text: &str| model.str_to_token(text, AddBos::Never).ok();
+    let ends: Vec<Vec<LlamaToken>> =
+        serde_json::from_str::<Vec<String>>(&applied.thinking_end_tags_json)
+            .unwrap_or_default()
+            .iter()
+            .filter(|tag| !tag.is_empty())
+            .filter_map(|tag| tokens(tag))
+            .filter(|t| !t.is_empty())
+            .collect();
+    let Some(start) = tokens(&applied.thinking_start_tag).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    if ends.is_empty() {
+        return Ok(None);
+    }
+    let mut sampler = ReasoningBudget::new(
+        model,
+        &[start],
+        &ends,
+        &ends[0],
+        i32::try_from(budget).unwrap_or(i32::MAX),
+    )
+    .map_err(|e| format!("Could not set the reasoning budget: {e}"))?
+    .into_sampler();
+    for token in generation_prompt_tokens(applied, model) {
+        sampler.accept(token);
+    }
+    Ok(Some(sampler))
+}
+
+/// The generation prompt tokenized the way the engine prefills its samplers:
+/// a space some tokenizers put before the first token is dropped unless the
+/// prompt itself starts with one.
+fn generation_prompt_tokens(applied: &ChatParams, model: &LlamaModel) -> Vec<LlamaToken> {
+    let prompt = applied.generation_prompt();
+    let Ok(tokens) = model.str_to_token(prompt, AddBos::Never) else {
+        return Vec::new();
+    };
+    let starts_with_space = prompt.starts_with(char::is_whitespace);
+    tokens
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, token)| {
+            i != 0
+                || starts_with_space
+                || !model
+                    .token_to_str(token, Special::Tokenize)
+                    .is_ok_and(|piece| piece.starts_with(char::is_whitespace))
+        })
+        .map(|(_, token)| token)
+        .collect()
 }
 
 /// The grammar this render needs, or None. llama-cpp-4 panics on a grammar

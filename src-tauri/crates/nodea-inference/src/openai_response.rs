@@ -22,6 +22,16 @@ pub enum Event {
         text: String,
         logprob: Option<Value>,
     },
+    /// The next pieces of the tool calls, as OpenAI's delta.tool_calls.
+    ToolCallDeltas {
+        index: u32,
+        deltas: Vec<Value>,
+    },
+    /// The model's reasoning, apart from its answer (`reasoning_content`).
+    Reasoning {
+        index: u32,
+        text: String,
+    },
     ToolCalls {
         index: u32,
         calls: Vec<Value>,
@@ -116,6 +126,12 @@ impl Events {
         if self.started.insert(index) {
             out.push(Event::Started(index));
         }
+        if let Some(text) = t.reasoning.as_deref().filter(|r| !r.is_empty()) {
+            out.push(Event::Reasoning {
+                index,
+                text: text.to_string(),
+            });
+        }
         let logprob = t
             .logprobs
             .as_deref()
@@ -126,6 +142,11 @@ impl Events {
                 text: t.text.clone(),
                 logprob,
             });
+        }
+        if let Some(deltas) = t.tool_call_deltas.as_deref() {
+            if let Ok(Value::Array(deltas)) = serde_json::from_str(deltas) {
+                out.push(Event::ToolCallDeltas { index, deltas });
+            }
         }
         if let Some(calls) = t.tool_calls.as_deref() {
             if let Ok(Value::Array(calls)) = serde_json::from_str(calls) {
@@ -317,6 +338,8 @@ pub struct StreamWriter {
     started: BTreeSet<u32>,
     finished: BTreeMap<u32, String>,
     usage: Option<Usage>,
+    /// Choices whose tool calls arrived as deltas.
+    streamed_calls: BTreeSet<u32>,
 }
 
 impl StreamWriter {
@@ -328,6 +351,7 @@ impl StreamWriter {
             started: BTreeSet::new(),
             finished: BTreeMap::new(),
             usage: None,
+            streamed_calls: BTreeSet::new(),
         }
     }
 
@@ -398,6 +422,29 @@ impl StreamWriter {
                     &logprobs,
                 )])
             }
+            Event::Reasoning { index, text } => {
+                self.opened = true;
+                StreamStep::Write(vec![self.chunk(
+                    index,
+                    json!({ "reasoning_content": text }),
+                    None,
+                    &[],
+                )])
+            }
+            Event::ToolCallDeltas { index, deltas } => {
+                self.opened = true;
+                self.streamed_calls.insert(index);
+                StreamStep::Write(vec![self.chunk(
+                    index,
+                    json!({ "tool_calls": deltas }),
+                    None,
+                    &[],
+                )])
+            }
+            // A choice whose calls were streamed already sent them.
+            Event::ToolCalls { index, .. } if self.streamed_calls.contains(&index) => {
+                StreamStep::Write(vec![])
+            }
             Event::ToolCalls { index, calls } => {
                 self.opened = true;
                 StreamStep::Write(vec![self.chunk(
@@ -420,6 +467,7 @@ impl StreamWriter {
 #[derive(Default)]
 struct Choice {
     text: String,
+    reasoning: String,
     tool_calls: Vec<Value>,
     logprobs: Vec<Value>,
     finish_reason: Option<String>,
@@ -458,6 +506,16 @@ impl Accumulator {
                 c.logprobs.extend(logprob);
                 None
             }
+            Event::Reasoning { index, text } => {
+                self.choices
+                    .entry(index)
+                    .or_default()
+                    .reasoning
+                    .push_str(&text);
+                None
+            }
+            // The whole calls arrive with the finish; the pieces add nothing.
+            Event::ToolCallDeltas { .. } => None,
             Event::ToolCalls { index, calls } => {
                 self.choices
                     .entry(index)
@@ -486,6 +544,9 @@ impl Accumulator {
                         json!(c.text)
                     };
                     message["tool_calls"] = json!(c.tool_calls);
+                }
+                if !c.reasoning.is_empty() {
+                    message["reasoning_content"] = json!(c.reasoning);
                 }
                 choice_json(
                     *index,
@@ -697,5 +758,99 @@ mod tests {
         assert_eq!(body["choices"][1]["message"]["tool_calls"], calls);
         assert_eq!(body["choices"][1]["finish_reason"], "tool_calls");
         assert_eq!(body["usage"]["total_tokens"], 6);
+    }
+
+    #[test]
+    fn reasoning_is_reasoning_content_streamed_and_whole() {
+        let thought = G {
+            reasoning: Some("hmm".into()),
+            ..Default::default()
+        };
+        let tokens = [thought, text("42"), last("stop", (3, 2))];
+
+        let mut w = StreamWriter::new(c(), false);
+        let mut written = Vec::new();
+        for e in events(&tokens) {
+            if let StreamStep::Write(v) | StreamStep::Close(v) = w.on(e) {
+                written.extend(v);
+            }
+        }
+        assert_eq!(
+            data(&written[1])["choices"][0]["delta"],
+            json!({"reasoning_content": "hmm"})
+        );
+        assert_eq!(data(&written[2])["choices"][0]["delta"]["content"], "42");
+
+        let mut a = Accumulator::new(c());
+        let body = events(&tokens)
+            .into_iter()
+            .find_map(|e| a.on(e))
+            .unwrap()
+            .unwrap();
+        assert_eq!(body["choices"][0]["message"]["reasoning_content"], "hmm");
+        assert_eq!(body["choices"][0]["message"]["content"], "42");
+    }
+
+    #[test]
+    fn streamed_tool_calls_are_sent_once_as_deltas() {
+        let calls =
+            json!([{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+        let head = json!([{"index": 0, "id": "c", "type": "function",
+            "function": {"name": "f", "arguments": ""}}]);
+        let piece = json!([{"index": 0, "function": {"arguments": "{}"}}]);
+        let tokens = [
+            G {
+                tool_call_deltas: Some(head.to_string()),
+                ..Default::default()
+            },
+            G {
+                tool_call_deltas: Some(piece.to_string()),
+                tool_calls: Some(calls.to_string()),
+                finish_reason: Some("tool_calls".into()),
+                last: true,
+                usage: Some(nodea_proto::Usage {
+                    prompt_tokens: 3,
+                    completion_tokens: 4,
+                    cached_tokens: None,
+                }),
+                ..Default::default()
+            },
+        ];
+
+        let mut w = StreamWriter::new(c(), false);
+        let mut written = Vec::new();
+        for e in events(&tokens) {
+            if let StreamStep::Write(v) | StreamStep::Close(v) = w.on(e) {
+                written.extend(v);
+            }
+        }
+        let deltas: Vec<Value> = written
+            .iter()
+            .filter(|w| w.starts_with("data: {"))
+            .map(|w| data(w)["choices"][0]["delta"]["tool_calls"].clone())
+            .filter(|d| !d.is_null())
+            .collect();
+        assert_eq!(deltas, vec![head, piece]);
+
+        let mut a = Accumulator::new(c());
+        let body = events(&tokens)
+            .into_iter()
+            .find_map(|e| a.on(e))
+            .unwrap()
+            .unwrap();
+        assert_eq!(body["choices"][0]["message"]["tool_calls"], calls);
+    }
+
+    #[test]
+    fn no_reasoning_means_no_reasoning_content() {
+        let mut a = Accumulator::new(c());
+        let body = events(&[text("42"), last("stop", (3, 1))])
+            .into_iter()
+            .find_map(|e| a.on(e))
+            .unwrap()
+            .unwrap();
+        assert!(body["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! The `tools` fixture is Qwen3-0.6B, a thinking model. Prompts end in
 //! `/no_think`, Qwen3's own switch, so a small `max_tokens` is not spent on
-//! reasoning; `reasoning_is_not_forwarded` covers the thinking path.
+//! reasoning; the `reasoning_*` tests cover the thinking path.
 
 mod support;
 
@@ -71,6 +71,51 @@ fn tool_call_is_parsed_into_openai_shape() {
         serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
     assert!(arguments["city"].is_string(), "{arguments}");
     assert!(!run.text(0).contains("<tool_call>"), "{:?}", run.text(0));
+}
+
+#[test]
+fn tool_calls_stream_in_pieces_that_join_up() {
+    let Some(model) = model("tools") else { return };
+    let request = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"What is the weather in Oslo? /no_think"}}],
+        "max_tokens":128,"temperature":0,"tools":[{WEATHER_TOOL}],"tool_choice":"required",
+        "tool_call_deltas":true}}"#
+    ));
+
+    let run = run(&model, &request);
+
+    // assert_invariants checks that the pieces join up to tool_calls.
+    assert_invariants(&request, &run);
+    assert_eq!(run.finish_reason(0), "tool_calls", "{:#?}", run.messages);
+    let (deltas, carried) = run.tool_call_deltas(0);
+    assert!(deltas.len() >= 2, "a name, then arguments: {deltas:?}");
+    assert!(
+        carried >= 2,
+        "the call should arrive over several messages: {:#?}",
+        run.messages
+    );
+    assert_eq!(deltas[0]["function"]["arguments"], "");
+}
+
+#[test]
+fn tool_call_deltas_leave_the_answer_alone() {
+    let Some(model) = model("tools") else { return };
+    let ask = |deltas: bool| {
+        req(&format!(
+            r#"{{"messages":[{{"role":"user","content":"What is the weather in Oslo? /no_think"}}],
+            "max_tokens":128,"temperature":0,"tools":[{WEATHER_TOOL}],"tool_call_deltas":{deltas}}}"#
+        ))
+    };
+    let (with, without) = (ask(true), ask(false));
+
+    let streamed = run(&model, &with);
+    let whole = run(&model, &without);
+
+    assert_invariants(&with, &streamed);
+    assert_invariants(&without, &whole);
+    assert_eq!(streamed.text(0), whole.text(0));
+    assert_eq!(streamed.tool_calls(0), whole.tool_calls(0));
+    assert_eq!(streamed.finish_reason(0), whole.finish_reason(0));
 }
 
 #[test]
@@ -165,6 +210,83 @@ fn reasoning_is_not_forwarded() {
 
     // assert_invariants already refuses <think> and </think> in any text.
     assert_invariants(&request, &run);
+}
+
+#[test]
+fn reasoning_is_sent_apart_when_asked() {
+    let Some(model) = model("tools") else { return };
+    let ask = |include: bool| {
+        req(&format!(
+            r#"{{"messages":[{{"role":"user","content":"What is 17 + 25?"}}],
+            "max_tokens":400,"temperature":0,"include_reasoning":{include}}}"#
+        ))
+    };
+    let (with, without) = (ask(true), ask(false));
+
+    let shown = run(&model, &with);
+    let hidden = run(&model, &without);
+
+    assert_invariants(&with, &shown);
+    assert_invariants(&without, &hidden);
+    assert!(
+        !shown.reasoning(0).trim().is_empty(),
+        "{:#?}",
+        shown.messages
+    );
+    assert_eq!(hidden.reasoning(0), "");
+    // The same tokens either way: only where the reasoning goes differs.
+    assert_eq!(shown.text(0), hidden.text(0));
+    assert_eq!(
+        shown.usage().completion_tokens,
+        hidden.usage().completion_tokens
+    );
+    assert!(!shown.text(0).contains(shown.reasoning(0).trim()));
+}
+
+#[test]
+fn a_reasoning_budget_ends_the_reasoning_and_the_model_answers() {
+    let Some(model) = model("tools") else { return };
+    let ask = |budget: &str| {
+        req(&format!(
+            r#"{{"messages":[{{"role":"user","content":"What is 17 + 25?"}}],
+            "max_tokens":400,"temperature":0,"include_reasoning":true{budget}}}"#
+        ))
+    };
+    let (free, capped) = (ask(""), ask(r#","reasoning_budget":64"#));
+
+    let thought = run(&model, &free);
+    let cut = run(&model, &capped);
+
+    assert_invariants(&free, &thought);
+    assert_invariants(&capped, &cut);
+    assert!(
+        thought.usage().completion_tokens > 60,
+        "the question should take more thinking than the budget: {:#?}",
+        thought.messages
+    );
+    assert!(cut.reasoning(0).len() < thought.reasoning(0).len() / 2);
+    assert!(!cut.reasoning(0).trim().is_empty());
+    assert!(!cut.text(0).trim().is_empty(), "{:#?}", cut.messages);
+    assert_eq!(cut.finish_reason(0), "stop");
+}
+
+#[test]
+fn asking_for_reasoning_leaves_a_plain_model_alone() {
+    let Some(model) = model("smoke") else { return };
+    let ask = |include: bool| {
+        req(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Name three colours."}}],
+            "max_tokens":24,"temperature":0,"include_reasoning":{include}}}"#
+        ))
+    };
+    let (with, without) = (ask(true), ask(false));
+
+    let shown = run(&model, &with);
+    let hidden = run(&model, &without);
+
+    assert_invariants(&with, &shown);
+    assert_eq!(shown.text(0), hidden.text(0));
+    assert_eq!(shown.reasoning(0), "");
 }
 
 #[test]

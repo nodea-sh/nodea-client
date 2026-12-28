@@ -151,6 +151,63 @@ impl Run {
             .collect()
     }
 
+    /// The concatenated reasoning of one choice.
+    pub fn reasoning(&self, choice: u32) -> String {
+        self.messages
+            .iter()
+            .filter(|m| m.choice_index == Some(choice))
+            .filter_map(|m| m.reasoning.as_deref())
+            .collect()
+    }
+
+    /// This choice's tool call deltas, in order, and how many messages
+    /// carried them.
+    pub fn tool_call_deltas(&self, choice: u32) -> (Vec<serde_json::Value>, usize) {
+        let carried: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| m.choice_index == Some(choice))
+            .filter_map(|m| m.tool_call_deltas.as_deref())
+            .collect();
+        let deltas = carried
+            .iter()
+            .flat_map(|raw| {
+                match serde_json::from_str::<serde_json::Value>(raw)
+                    .unwrap_or_else(|e| panic!("tool_call_deltas {raw:?}: {e}"))
+                {
+                    serde_json::Value::Array(d) => d,
+                    other => panic!("tool_call_deltas is not an array: {other}"),
+                }
+            })
+            .collect();
+        (deltas, carried.len())
+    }
+
+    /// The deltas joined into whole tool calls.
+    pub fn joined_tool_call_deltas(&self, choice: u32) -> Vec<serde_json::Value> {
+        let mut calls: Vec<serde_json::Value> = Vec::new();
+        for d in self.tool_call_deltas(choice).0 {
+            let k = d["index"].as_u64().expect("a delta has an index") as usize;
+            if k == calls.len() {
+                assert!(
+                    d["id"].is_string() && d["function"]["name"].is_string(),
+                    "{d}"
+                );
+                calls.push(serde_json::json!({"id": d["id"], "type": d["type"],
+                    "function": {"name": d["function"]["name"], "arguments": ""}}));
+            }
+            assert!(k < calls.len(), "a delta for a call never announced: {d}");
+            let piece = d["function"]["arguments"].as_str().unwrap_or_default();
+            let joined = calls[k]["function"]["arguments"]
+                .as_str()
+                .unwrap()
+                .to_string()
+                + piece;
+            calls[k]["function"]["arguments"] = serde_json::json!(joined);
+        }
+        calls
+    }
+
     /// The message carrying this choice's finish_reason.
     pub fn terminal(&self, choice: u32) -> &GeneratedText {
         self.messages
@@ -733,11 +790,39 @@ pub fn assert_invariants(req: &ChatCompletionRequest, run: &Run) {
             );
         }
 
-        // 7. No template or control markers.
+        // 7. No template or control markers, in the answer or the reasoning.
         for marker in MARKERS {
             assert!(
                 !message.text.contains(marker),
                 "{marker} reached the client: {}",
+                dump()
+            );
+            assert!(
+                !message.reasoning.as_deref().unwrap_or("").contains(marker),
+                "{marker} reached the client as reasoning: {}",
+                dump()
+            );
+        }
+
+        // 11. Tool call deltas only when asked for.
+        if message.tool_call_deltas.is_some() {
+            assert!(
+                req.tool_call_deltas == Some(true),
+                "tool call deltas nobody asked for: {}",
+                dump()
+            );
+        }
+
+        // 10. Reasoning only when asked for, and never an empty field.
+        if let Some(reasoning) = &message.reasoning {
+            assert!(
+                req.include_reasoning == Some(true),
+                "reasoning nobody asked for: {}",
+                dump()
+            );
+            assert!(
+                !reasoning.is_empty(),
+                "an empty reasoning field: {}",
                 dump()
             );
         }
@@ -766,6 +851,16 @@ pub fn assert_invariants(req: &ChatCompletionRequest, run: &Run) {
             "choice {choice} sent something after it finished: {}",
             dump()
         );
+
+        // 11. Streamed tool calls join up to the whole ones.
+        if req.tool_call_deltas == Some(true) && run.finish_reason(choice) == "tool_calls" {
+            assert_eq!(
+                run.joined_tool_call_deltas(choice),
+                run.tool_calls(choice),
+                "the deltas do not join up to tool_calls: {}",
+                dump()
+            );
+        }
 
         // 8. No stop string reaches the client.
         let text = run.text(choice);
@@ -873,6 +968,29 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
     (
         "cancel",
         &["contract_lifecycle::cancel_stops_within_one_step"],
+    ),
+    (
+        "sampling_topk_minp_v1",
+        &[
+            "contract_chat::top_k_one_and_min_p_one_sample_the_greedy_answer",
+            "contract_chat::a_min_p_outside_zero_to_one_is_an_error",
+        ],
+    ),
+    (
+        "reasoning_v1",
+        &[
+            "contract_tools::reasoning_is_sent_apart_when_asked",
+            "contract_tools::reasoning_is_not_forwarded",
+            "contract_tools::asking_for_reasoning_leaves_a_plain_model_alone",
+            "contract_tools::a_reasoning_budget_ends_the_reasoning_and_the_model_answers",
+        ],
+    ),
+    (
+        "tool_call_deltas_v1",
+        &[
+            "contract_tools::tool_calls_stream_in_pieces_that_join_up",
+            "contract_tools::tool_call_deltas_leave_the_answer_alone",
+        ],
     ),
     (
         "prefix_cache_v1",

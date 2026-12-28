@@ -91,6 +91,17 @@ pub fn node_capabilities() -> Vec<String> {
         // reports the reused part as Usage.cached_tokens. The backend shows
         // cached tokens only for a node that reports this.
         "prefix_cache_v1".to_string(),
+        // Honours ChatCompletionRequest.top_k and min_p. The backend sends
+        // them to no node that does not report this.
+        "sampling_topk_minp_v1".to_string(),
+        // Sends a reasoning model's thinking as GeneratedText.reasoning when
+        // the request sets include_reasoning. The backend sets it only for a
+        // node that reports this.
+        "reasoning_v1".to_string(),
+        // Streams tool calls as GeneratedText.tool_call_deltas when the
+        // request sets tool_call_deltas. The backend sets it only for a node
+        // that reports this.
+        "tool_call_deltas_v1".to_string(),
     ]
 }
 
@@ -127,6 +138,9 @@ mod tests {
             "multi_model_v1",
             "embeddings_v1",
             "prefix_cache_v1",
+            "sampling_topk_minp_v1",
+            "reasoning_v1",
+            "tool_call_deltas_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

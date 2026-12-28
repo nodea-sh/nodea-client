@@ -214,6 +214,51 @@ fn same_seed_same_output() {
     assert_eq!(first.text(0), second.text(0));
 }
 
+/// top_k = 1 keeps only the most likely token, so sampling at any
+/// temperature and seed gives the greedy answer; so does min_p = 1, which
+/// keeps only tokens as likely as the most likely one.
+#[test]
+fn top_k_one_and_min_p_one_sample_the_greedy_answer() {
+    let Some(model) = model("smoke") else { return };
+    let ask = |extra: &str| {
+        req(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Write a poem about rain."}}],
+            "max_tokens":32,{extra}}}"#
+        ))
+    };
+    let greedy = run(&model, &ask(r#""temperature":0"#)).text(0);
+
+    for extra in [
+        r#""temperature":1.5,"seed":7,"top_k":1"#,
+        r#""temperature":1.5,"seed":7,"min_p":1.0"#,
+    ] {
+        let request = ask(extra);
+        let sampled = run(&model, &request);
+        assert_invariants(&request, &sampled);
+        assert_eq!(sampled.text(0), greedy, "{extra}");
+    }
+    // Without the truncation the same seed and temperature wander off.
+    assert_ne!(
+        run(&model, &ask(r#""temperature":1.5,"seed":7"#)).text(0),
+        greedy
+    );
+}
+
+#[test]
+fn a_min_p_outside_zero_to_one_is_an_error() {
+    let Some(model) = model("smoke") else { return };
+    let request = req(r#"{"messages":[{"role":"user","content":"Hi"}],"min_p":1.5}"#);
+
+    let run = run(&model, &request);
+
+    assert_eq!(
+        run.error_code(),
+        Some("invalid_request"),
+        "{:#?}",
+        run.messages
+    );
+}
+
 #[test]
 fn logit_bias_bans_a_token() {
     let Some(model) = model("smoke") else { return };

@@ -68,6 +68,7 @@ fn request_dict(r: &ChatCompletionRequest) -> Value {
         ("top_p", r.top_p),
         ("frequency_penalty", r.frequency_penalty),
         ("presence_penalty", r.presence_penalty),
+        ("min_p", r.min_p),
     ] {
         if let Some(v) = v {
             out.insert(name.into(), f32_value(v));
@@ -78,6 +79,9 @@ fn request_dict(r: &ChatCompletionRequest) -> Value {
     }
     if let Some(v) = r.seed {
         out.insert("seed".into(), json!(v));
+    }
+    if let Some(v) = r.top_k {
+        out.insert("top_k".into(), json!(v));
     }
     if let Some(v) = r.top_logprobs {
         out.insert("top_logprobs".into(), json!(v));
@@ -90,6 +94,12 @@ fn request_dict(r: &ChatCompletionRequest) -> Value {
     }
     if let Some(v) = &r.reasoning_effort {
         out.insert("reasoning_effort".into(), json!(v));
+    }
+    if let Some(v) = r.include_reasoning {
+        out.insert("include_reasoning".into(), json!(v));
+    }
+    if let Some(v) = r.tool_call_deltas {
+        out.insert("tool_call_deltas".into(), json!(v));
     }
     for (name, v) in [
         ("response_format", &r.response_format),

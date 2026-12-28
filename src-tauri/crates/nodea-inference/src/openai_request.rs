@@ -79,6 +79,8 @@ pub fn parse_value(data: &J, node_capabilities: &[&str]) -> Result<Parsed, Refus
     let web_search_options = parse_web_search_options(body).map_err(invalid)?;
     let reasoning_effort = parse_reasoning_effort(body).map_err(invalid)?;
 
+    let tool_call_deltas =
+        (stream && tools.is_some() && caps.contains("tool_call_deltas_v1")).then_some(true);
     let request = ChatCompletionRequest {
         messages,
         temperature: sampling.temperature,
@@ -88,6 +90,12 @@ pub fn parse_value(data: &J, node_capabilities: &[&str]) -> Result<Parsed, Refus
         stop: sampling.stop,
         frequency_penalty: sampling.frequency_penalty,
         presence_penalty: sampling.presence_penalty,
+        top_k: sampling
+            .top_k
+            .filter(|_| caps.contains("sampling_topk_minp_v1")),
+        min_p: sampling
+            .min_p
+            .filter(|_| caps.contains("sampling_topk_minp_v1")),
         response_format,
         tools,
         tool_choice,
@@ -97,6 +105,8 @@ pub fn parse_value(data: &J, node_capabilities: &[&str]) -> Result<Parsed, Refus
         logit_bias,
         web_search_options,
         reasoning_effort,
+        include_reasoning: caps.contains("reasoning_v1").then_some(true),
+        tool_call_deltas,
         ..Default::default()
     };
     Ok(Parsed {
@@ -380,6 +390,8 @@ fn policy(field: &str) -> Option<Spec> {
         "web_search_options" => honoured(Some("web_search")),
         "reasoning_effort" => honoured(Some("reasoning_effort")),
         "seed" | "parallel_tool_calls" => honoured(Some("llama_cpp_engine")),
+        // Not OpenAI's; best-effort like seed.
+        "top_k" | "min_p" => honoured(Some("sampling_topk_minp_v1")),
         "prediction" => return other(
             Unsupported,
             "'prediction' (Predicted Outputs) is not supported: speculative decoding here needs a \
@@ -473,9 +485,11 @@ const FORCED_IGNORE: &[&str] = &[
     "prompt_cache_retention",
     "prompt_cache_options",
     "seed",
+    "top_k",
+    "min_p",
 ];
 /// `BEST_EFFORT_PARAMS`.
-const BEST_EFFORT: &[&str] = &["seed"];
+const BEST_EFFORT: &[&str] = &["seed", "top_k", "min_p"];
 
 fn is_default_noop(field: &str, value: &J) -> bool {
     match field {
@@ -753,6 +767,8 @@ struct Sampling {
     stop: Vec<String>,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
 }
 
 /// `_number`: `low` and `high` as Python's `{:g}` prints them.
@@ -816,6 +832,8 @@ fn parse_sampling(body: &[(String, J)]) -> Result<Sampling, String> {
         stop,
         frequency_penalty: number(body, "frequency_penalty", -2.0, 2.0)?,
         presence_penalty: number(body, "presence_penalty", -2.0, 2.0)?,
+        top_k: integer(body, "top_k", Some(0))?.map(|k| u32::try_from(k).unwrap_or(u32::MAX)),
+        min_p: number(body, "min_p", 0.0, 1.0)?,
     })
 }
 

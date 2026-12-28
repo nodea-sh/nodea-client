@@ -197,6 +197,7 @@ pub(super) fn reasoning_kwargs(effort: Option<&str>) -> Result<Option<Value>, St
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Parsed {
     pub content: String,
+    pub reasoning: String,
     pub tool_calls: Vec<Value>,
 }
 
@@ -205,6 +206,10 @@ pub(super) fn parsed_message(json: &str) -> Result<Parsed, String> {
         serde_json::from_str(json).map_err(|e| format!("parsed message is not JSON: {e}"))?;
     Ok(Parsed {
         content: value["content"].as_str().unwrap_or_default().to_string(),
+        reasoning: value["reasoning_content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         tool_calls: value["tool_calls"].as_array().cloned().unwrap_or_default(),
     })
 }

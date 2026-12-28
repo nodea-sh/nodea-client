@@ -80,6 +80,21 @@ message GeneratedText {
   // Unset for the node's own failures. A backend that predates it reads
   // `error` alone and keeps answering 502.
   optional string error_code = 10;
+
+  // The model's reasoning (its thinking before the answer) that this chunk
+  // adds, kept out of `text`. Sent only when the request set
+  // include_reasoning. The chat template's own parser splits reasoning from
+  // the answer; a model without reasoning never sets it. A chunk can carry
+  // reasoning with empty text.
+  optional string reasoning = 11;
+
+  // Tool calls as they are generated, as OpenAI's delta.tool_calls array in
+  // verbatim JSON: a call first appears with its index, id, type and name and
+  // empty arguments; later entries carry only the next piece of its
+  // arguments. Joined in order they equal the terminal message's tool_calls,
+  // which is still sent whole. Sent only when the request set
+  // tool_call_deltas.
+  optional string tool_call_deltas = 12;
 }
 
 message Heartbeat {
@@ -444,6 +459,32 @@ message ChatCompletionRequest {
   // "model_not_loaded"; a key it does not hold is refused the same way. An
   // old node ignores the field and serves whatever it has loaded.
   optional string model_key = 20;
+
+  // Sampling beyond OpenAI's fields, as other chat APIs and local servers take
+  // them. top_k keeps only the k most likely tokens (0 or unset: no limit);
+  // min_p drops tokens less likely than min_p times the most likely one
+  // (unset: no filter). Honoured by a node that advertises
+  // sampling_topk_minp_v1; the backend sends them to no other node, and an
+  // older node ignores them.
+  optional uint32 top_k = 21;
+  optional float min_p = 22;
+
+  // Ask for the model's reasoning, as GeneratedText.reasoning. Sent only to a
+  // node that advertises reasoning_v1. Unset, the node drops reasoning as it
+  // always has, so an older backend never sees the new field.
+  optional bool include_reasoning = 23;
+
+  // The most tokens a reasoning model may think for before the node closes
+  // its reasoning with the chat template's own end tag and lets it answer.
+  // Unset: the node's default, 8192. Honoured by a reasoning_v1 node; the
+  // backend sends it to no other.
+  optional uint32 reasoning_budget = 24;
+
+  // Stream tool calls as they are generated, in GeneratedText.tool_call_deltas.
+  // Sent only to a node that advertises tool_call_deltas_v1, and only for a
+  // streamed request with tools. Unset, the node sends each call whole on the
+  // terminal message, as it always has.
+  optional bool tool_call_deltas = 25;
 }
 
 enum StageTransport {
