@@ -50,3 +50,8 @@ tokio = { version = "1", features = ["test-util"] }
 reqwest = { version = "0.11", default-features = false, features = ["json", "stream"] }
 # Decodes base64 embeddings in the local endpoint tests.
 base64 = "0.22"
+
+# setrlimit for the test that loads a pool part under a memory limit
+# (tests/pool_context_tests.rs); already in the tree.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

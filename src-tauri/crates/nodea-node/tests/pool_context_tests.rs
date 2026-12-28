@@ -478,3 +478,74 @@ async fn a_three_part_pool_at_32k_serves_a_prompt_beyond_30k_tokens() {
     assert_served(&served, 30_000);
     three.unload().await;
 }
+
+/// A part whose context cannot be allocated fails at load, not on its first
+/// request. Linux only: the test runs itself again in a child process that
+/// caps its address space (RLIMIT_AS) a little above what it has mapped, so
+/// the part's weights and an 8,192-token cache fit while a 40,960-token cache
+/// (about 2.3 GB for 14 layers) does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_part_whose_context_cannot_be_allocated_fails_to_load() {
+    const CHILD: &str = "NODEA_POOL_CONTEXT_LIMITED_CHILD";
+    const TEST: &str = "a_part_whose_context_cannot_be_allocated_fails_to_load";
+    let Some(path) = tools(TEST) else {
+        return;
+    };
+
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            // One malloc arena, so the cap measures the model, not reserves.
+            .env("MALLOC_ARENA_MAX", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            stdout.contains("SMALL LOADED") && stdout.contains("LARGE FAILED"),
+            "status {}\nstdout:\n{stdout}\nstderr:\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let manager = create_model_manager(cache.path().to_path_buf());
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mapped_kb: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmSize:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap();
+    let limit = mapped_kb * 1024 + (1536 << 20);
+    let rlimit = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: limit,
+    };
+    // SAFETY: a plain syscall on a valid struct.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &rlimit) }, 0);
+
+    let range = nodea_inference::slice::LayerRange { start: 0, end: 14 };
+    runtime.block_on(async {
+        let mut manager = manager.lock().await;
+        manager
+            .load_part(&path, range, Some(8_192))
+            .await
+            .expect("an 8,192-token part fits under the cap");
+        println!("SMALL LOADED");
+        manager.unload();
+        match manager.load_part(&path, range, Some(40_960)).await {
+            Ok(()) => println!("LARGE LOADED"),
+            Err(error) => {
+                assert!(manager.loaded_part().is_none());
+                println!("LARGE FAILED: {error}");
+            }
+        }
+    });
+}

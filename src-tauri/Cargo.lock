@@ -2912,6 +2912,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures",
+ "libc",
  "nodea-inference",
  "nodea-p2p",
  "nodea-proto",
