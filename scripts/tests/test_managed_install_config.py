@@ -44,20 +44,27 @@ def test_the_token_and_email_are_hidden_secure_properties() -> None:
         assert props[name].get("Value") is None
 
 
-def test_policy_values_are_written_only_when_set_and_kept() -> None:
-    for component, name, prop in [
-        ("NodeaManagedEnrollmentToken", "EnrollmentToken", "ENROLLMENT_TOKEN"),
-        ("NodeaManagedUserEmail", "UserEmail", "USER_EMAIL"),
+def test_policy_values_are_written_only_when_set_and_never_logged() -> None:
+    actions = {a.get("Id"): a for a in fragment().iter(f"{WIX}CustomAction")}
+    sequence = {c.get("Action"): c.text for c in fragment().iter(f"{WIX}Custom")}
+    for action, name, prop in [
+        ("NodeaWriteEnrollmentToken", "EnrollmentToken", "ENROLLMENT_TOKEN"),
+        ("NodeaWriteUserEmail", "UserEmail", "USER_EMAIL"),
     ]:
-        c = components()[component]
-        assert c.findtext(f"{WIX}Condition") == prop
-        assert c.get("Permanent") == "yes"
-        assert c.get("Win64") == "yes"
-        [value] = c.iter(f"{WIX}RegistryValue")
-        assert value.get("Root") == "HKLM"
-        assert value.get("Key") == r"SOFTWARE\Policies\Nodea"
-        assert value.get("Name") == name
-        assert value.get("Value") == f"[{prop}]"
+        a = actions[action]
+        # As the system, with the command (which holds the value) kept out
+        # of the log.
+        assert a.get("Execute") == "deferred"
+        assert a.get("Impersonate") == "no"
+        assert a.get("HideTarget") == "yes"
+        command = a.get("ExeCommand")
+        assert r'add "HKLM\SOFTWARE\Policies\Nodea"' in command
+        assert f'/v {name} /t REG_SZ /d "[{prop}]"' in command
+        assert command.endswith("/reg:64")
+        assert sequence[action] == f'{prop} AND NOT REMOVE~="ALL"'
+    # The installer logs every value the Registry table writes.
+    for value in fragment().iter(f"{WIX}RegistryValue"):
+        assert "Policies" not in value.get("Key")
 
 
 def test_the_run_value_is_machine_wide_and_only_on_a_managed_device() -> None:

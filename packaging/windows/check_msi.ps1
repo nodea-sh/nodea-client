@@ -42,26 +42,41 @@ foreach ($p in 'ENROLLMENT_TOKEN', 'USER_EMAIL') {
   if (($secure -split ';') -notcontains $p) { Fail "$p is not a secure property" }
 }
 
-# The registry values, their components, conditions and attributes.
-$expected = @{
-  'NodeaManagedEnrollmentToken' = @('SOFTWARE\Policies\Nodea', 'EnrollmentToken', '[ENROLLMENT_TOKEN]', 'ENROLLMENT_TOKEN', $true)
-  'NodeaManagedUserEmail'       = @('SOFTWARE\Policies\Nodea', 'UserEmail', '[USER_EMAIL]', 'USER_EMAIL', $true)
-  'NodeaMachineRun'             = @('Software\Microsoft\Windows\CurrentVersion\Run', 'Nodea', '"[INSTALLDIR]Nodea.exe" --autostart', 'ENROLLMENT_TOKEN OR NODEA_EXISTING_TOKEN', $false)
-}
-foreach ($component in $expected.Keys) {
-  $key, $name, $value, $condition, $permanent = $expected[$component]
-  $reg = Query "SELECT ``Root``, ``Key``, ``Name``, ``Value`` FROM ``Registry`` WHERE ``Component_``='$component'"
-  if ($reg.Count -ne 1) { Fail "$component has $($reg.Count) registry rows" }
-  Write-Host "$component -> root $($reg[0][0]) $($reg[0][1]) $($reg[0][2]) = $($reg[0][3])"
-  if ($reg[0][0] -ne '2' -or $reg[0][1] -ne $key -or $reg[0][2] -ne $name -or $reg[0][3] -ne $value) {
-    Fail "$component writes the wrong value"
+# The policy values: deferred custom actions running as the system, their
+# command hidden from the log, and only when their property is set.
+foreach ($ca in @(
+    @('NodeaWriteEnrollmentToken', 'EnrollmentToken', '[ENROLLMENT_TOKEN]', 'ENROLLMENT_TOKEN AND NOT REMOVE~="ALL"'),
+    @('NodeaWriteUserEmail', 'UserEmail', '[USER_EMAIL]', 'USER_EMAIL AND NOT REMOVE~="ALL"'))) {
+  $id, $name, $value, $condition = $ca
+  $row = (Query "SELECT ``Type``, ``Target`` FROM ``CustomAction`` WHERE ``Action``='$id'")
+  if ($row.Count -ne 1) { Fail "no custom action $id" }
+  $type = [int]$row[0][0]
+  Write-Host "$id type $type"
+  foreach ($bit in @(@(0x400, 'deferred'), @(0x800, 'not impersonated'), @(0x2000, 'hidden target'))) {
+    if (-not ($type -band $bit[0])) { Fail "$id is not $($bit[1])" }
   }
-  $attributes = [int](Query "SELECT ``Attributes`` FROM ``Component`` WHERE ``Component``='$component'")[0][0]
-  if (-not ($attributes -band 256)) { Fail "$component is not a 64-bit component" }
-  if ([bool]($attributes -band 16) -ne $permanent) { Fail "$component permanent should be $permanent" }
-  $cond = (Query "SELECT ``Condition`` FROM ``Component`` WHERE ``Component``='$component'")[0][0]
-  if ($cond -ne $condition) { Fail "$component condition is '$cond', expected '$condition'" }
+  # Contains, not -like: the brackets of [ENROLLMENT_TOKEN] are wildcards.
+  $target = $row[0][1]
+  if (-not ($target.Contains('"HKLM\SOFTWARE\Policies\Nodea"') -and $target.Contains("/v $name ") -and
+            $target.Contains("/d `"$value`"") -and $target.EndsWith('/reg:64'))) {
+    Fail "$id runs the wrong command"
+  }
+  $seq = (Query "SELECT ``Condition`` FROM ``InstallExecuteSequence`` WHERE ``Action``='$id'")
+  if ($seq.Count -ne 1 -or $seq[0][0] -ne $condition) { Fail "$id is scheduled with the wrong condition" }
 }
+$policyRows = Query "SELECT ``Registry`` FROM ``Registry`` WHERE ``Key``='SOFTWARE\Policies\Nodea'"
+if ($policyRows.Count -ne 0) { Fail 'the Registry table writes policy values, which the log would show' }
+
+# The Run value, only on a managed device.
+$reg = Query "SELECT ``Root``, ``Key``, ``Name``, ``Value`` FROM ``Registry`` WHERE ``Component_``='NodeaMachineRun'"
+if ($reg.Count -ne 1) { Fail "NodeaMachineRun has $($reg.Count) registry rows" }
+Write-Host "NodeaMachineRun -> root $($reg[0][0]) $($reg[0][1]) $($reg[0][2]) = $($reg[0][3])"
+if ($reg[0][0] -ne '2' -or $reg[0][1] -ne 'Software\Microsoft\Windows\CurrentVersion\Run' -or $reg[0][2] -ne 'Nodea' -or $reg[0][3] -ne '"[INSTALLDIR]Nodea.exe" --autostart') {
+  Fail 'NodeaMachineRun writes the wrong value'
+}
+$component = (Query "SELECT ``Attributes``, ``Condition`` FROM ``Component`` WHERE ``Component``='NodeaMachineRun'")[0]
+if (-not ([int]$component[0] -band 256)) { Fail 'NodeaMachineRun is not a 64-bit component' }
+if ($component[1] -ne 'ENROLLMENT_TOKEN OR NODEA_EXISTING_TOKEN') { Fail "NodeaMachineRun condition is '$($component[1])'" }
 Write-Host 'MSI tables: OK'
 
 # A managed install, then an uninstall.
@@ -75,13 +90,14 @@ if ($policy.UserEmail -ne 'ci@example.com') { Fail 'UserEmail was not written' }
 $run = (Get-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run').Nodea
 Write-Host "Run value: $run"
 if ($run -notlike '*Nodea.exe" --autostart') { Fail 'the Run value is missing or wrong' }
-$leaks = @(Select-String -Path $log -Pattern $token -SimpleMatch)
+$email = 'ci@example.com'
+$leaks = @(Select-String -Path $log -Pattern $token, $email -SimpleMatch)
 if ($leaks.Count -gt 0) {
   # Where, with the token masked.
-  $leaks | ForEach-Object { Write-Host ($_.Line.Replace($token, '<TOKEN>')) }
-  Fail 'the enrollment token is in the installer log'
+  $leaks | ForEach-Object { Write-Host ($_.Line.Replace($token, '<TOKEN>').Replace($email, '<EMAIL>')) }
+  Fail 'the enrollment token or the email is in the installer log'
 }
-Write-Host 'Install: OK (the token is not in the log)'
+Write-Host 'Install: OK (neither the token nor the email is in the log)'
 
 $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/x', "`"$Msi`"", '/qn')
 if ($p.ExitCode -ne 0) { Fail "uninstall failed with $($p.ExitCode)" }
