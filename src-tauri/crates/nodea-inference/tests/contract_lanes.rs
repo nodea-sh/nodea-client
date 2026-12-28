@@ -191,14 +191,11 @@ fn a_request_whose_cells_are_not_free_waits_and_then_runs() {
     let Some(model) = load("smoke", 2) else {
         return;
     };
-    // 2,600 + 60 and 1,500 + 4 do not fit 4,096 cells together. The first
-    // cannot stop early (its end tokens are banned), so the second would
-    // stream while it runs if it did not wait.
-    let first = req(&format!(
-        r#"{{"messages":[{{"role":"user","content":"{}"}}],"max_tokens":60,"temperature":0,
-        "logit_bias":{{"0":-100,"1":-100,"2":-100}}}}"#,
-        "word ".repeat(2600)
-    ));
+    // The first reserves its short prompt and 3,500 tokens, so a second of
+    // 1,500 + 4 does not fit 4,096 cells beside it. Its prompt is short and
+    // it ends on its own after a few dozen tokens: the wait is short even on
+    // a slow machine, yet without it the second would stream meanwhile.
+    let first = question("the sea", 3500);
     let reqs = vec![first, words(1500, 4)];
 
     let (runs, overlapped) = run_recording(&model, &reqs);
