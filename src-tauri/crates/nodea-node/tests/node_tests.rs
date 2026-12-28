@@ -840,6 +840,21 @@ async fn a_load_shard_loads_and_reports_its_placements_context() {
     assert_eq!(ready.placement, shard.placement);
     let part = core.model_manager.lock().await.loaded_part().unwrap();
     assert_eq!(part.n_ctx(), 16_384);
+    // DeviceIdentity lists the part, marked as one, with its context and
+    // what it measured it takes.
+    let resident =
+        nodea_node::catalogue::resident(&*core.model_manager.lock().await, &core.model_cache_dir);
+    assert_eq!(resident.models.len(), 1, "{:?}", resident.models);
+    let listed = &resident.models[0];
+    assert_eq!(
+        (
+            listed.model_key.as_str(),
+            listed.kind.as_str(),
+            listed.n_ctx
+        ),
+        ("tools", "part", 16_384)
+    );
+    assert!(listed.memory_mb > 0, "{listed:?}");
 
     node::handle_message(&core, &events, &tx, DEVICE, load_shard(&shard)).await;
     let statuses = load_statuses(&mut rx).await;

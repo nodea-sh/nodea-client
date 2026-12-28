@@ -210,7 +210,9 @@ message LoadedModel {
   string model_key = 1;              // REGISTRY KEY, as LoadModel.model_key
   string model_ref = 2;              // HF repo, as LoadModel.model_ref
   uint32 n_ctx = 3;                  // context window it was loaded with, in tokens
-  string kind = 4;                   // "chat"
+  // "chat" or "embedding", or "part" for a pool part (spec §11.1): it holds
+  // some layers only, serves only its pool, and is never routed a request whole.
+  string kind = 4;
   uint32 memory_mb = 5;              // memory it actually uses, measured after load
 }
 
