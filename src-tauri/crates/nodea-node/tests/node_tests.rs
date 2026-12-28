@@ -765,3 +765,97 @@ async fn embed_requests_are_answered_by_the_embedding_resident() {
 
     core.model_manager.lock().await.unload();
 }
+
+/// A LoadShard for the tools model's first 14 of 28 layers (a head), asking
+/// for `n_ctx`, with the file it names already in the cache: the whole GGUF,
+/// which a part loads its range from as it would a partial file.
+fn tools_shard_in_cache(
+    test: &str,
+    n_ctx: Option<u32>,
+) -> Option<(tempfile::TempDir, nodea_node::proto::LoadShard)> {
+    use nodea_node::proto::{LayerRange, LoadShard, PoolPlacement, PoolRole};
+    let model = nodea_inference::test_models::get("tools").expect("no tools model in models.toml");
+    let path = model.path();
+    if !path.exists() {
+        if std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1") {
+            panic!("tools model missing at {}", path.display());
+        }
+        eprintln!("SKIP {test}: tools model not fetched");
+        return None;
+    }
+    let shard = LoadShard {
+        model_key: "tools".to_string(),
+        model_ref: model.repo.clone(),
+        model_name: model.file.clone(),
+        revision: model.revision.clone(),
+        placement: Some(PoolPlacement {
+            pool_id: "pool-1".to_string(),
+            role: PoolRole::Head as i32,
+            layers: Some(LayerRange { start: 0, end: 14 }),
+            position: 0,
+            pool_size: 2,
+            n_layer: 28,
+            n_ctx,
+        }),
+        file_sha256: None,
+    };
+    let cache = tempfile::tempdir().unwrap();
+    let dest = cache
+        .path()
+        .join(nodea_node::stage::plan_shard(&shard).unwrap().file_name);
+    if std::fs::hard_link(&path, &dest).is_err() {
+        std::fs::copy(&path, &dest).unwrap();
+    }
+    Some((cache, shard))
+}
+
+fn load_shard(shard: &nodea_node::proto::LoadShard) -> StreamEventsResponse {
+    StreamEventsResponse {
+        request_id: String::new(),
+        msg: Some(stream_events_response::Msg::LoadShard(shard.clone())),
+    }
+}
+
+/// A LoadShard whose placement carries a context loads the part with it and
+/// reports it on ready, with the placement. The same LoadShard again is served
+/// by the part already loaded; one asking for no context reloads the part at
+/// the 8,192 of backends that plan none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_shard_loads_and_reports_its_placements_context() {
+    let Some((cache, shard)) = tools_shard_in_cache(
+        "a_load_shard_loads_and_reports_its_placements_context",
+        Some(16_384),
+    ) else {
+        return;
+    };
+    let core = NodeCore::new(cache.path().to_path_buf());
+    let events = Recorder::default();
+    let (tx, mut rx) = mpsc::channel(256);
+
+    node::handle_message(&core, &events, &tx, DEVICE, load_shard(&shard)).await;
+    let statuses = load_statuses(&mut rx).await;
+    let ready = statuses.last().unwrap();
+    assert_eq!(ready.status, "ready", "{statuses:?}");
+    assert_eq!(ready.n_ctx, Some(16_384));
+    assert_eq!(ready.placement, shard.placement);
+    let part = core.model_manager.lock().await.loaded_part().unwrap();
+    assert_eq!(part.n_ctx(), 16_384);
+
+    node::handle_message(&core, &events, &tx, DEVICE, load_shard(&shard)).await;
+    let statuses = load_statuses(&mut rx).await;
+    assert_eq!(statuses.len(), 1, "no reload: {statuses:?}");
+    assert_eq!(statuses[0].n_ctx, Some(16_384));
+    let same = core.model_manager.lock().await.loaded_part().unwrap();
+    assert!(Arc::ptr_eq(&part, &same), "the loaded part was kept");
+    drop((part, same));
+
+    let mut legacy = shard.clone();
+    legacy.placement.as_mut().unwrap().n_ctx = None;
+    node::handle_message(&core, &events, &tx, DEVICE, load_shard(&legacy)).await;
+    let statuses = load_statuses(&mut rx).await;
+    let ready = statuses.last().unwrap();
+    assert_eq!(ready.status, "ready", "{statuses:?}");
+    assert_eq!(ready.n_ctx, Some(nodea_inference::POOL_CONTEXT));
+
+    core.model_manager.lock().await.unload();
+}
