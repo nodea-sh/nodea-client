@@ -1022,30 +1022,60 @@ mod tests {
         let idp_url = attempt.sso_start(&email).await.expect("sso start");
 
         // The browser: Keycloak's login page, its form, then the redirects up
-        // to the backend's desktop-callback page.
+        // to the backend's desktop-callback page. Cookies are kept by hand:
+        // Keycloak marks them Secure, and a cookie store would not send those
+        // back over the local realm's plain HTTP.
         let browser = reqwest::Client::builder()
-            .cookie_store(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
+        let mut jar: HashMap<String, String> = HashMap::new();
+        fn keep(jar: &mut HashMap<String, String>, response: &reqwest::Response) {
+            for value in response.headers().get_all("set-cookie") {
+                if let Some((name, rest)) = value.to_str().unwrap_or("").split_once('=') {
+                    let value = rest.split(';').next().unwrap_or("");
+                    jar.insert(name.to_string(), value.to_string());
+                }
+            }
+        }
+        fn cookies(jar: &HashMap<String, String>) -> String {
+            jar.iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+        fn first_form(body: &str, marker: &str) -> Option<String> {
+            let form = body.split("<form").find(|f| f.contains(marker))?;
+            let action = form.split("action=\"").nth(1)?.split('"').next()?;
+            Some(action.replace("&amp;", "&"))
+        }
+
         let mut response = browser.get(&idp_url).send().await.unwrap();
+        keep(&mut jar, &response);
         while response.status().is_redirection() {
             let next = response.headers()["location"].to_str().unwrap().to_string();
-            response = browser.get(&next).send().await.unwrap();
+            response = browser
+                .get(&next)
+                .header("cookie", cookies(&jar))
+                .send()
+                .await
+                .unwrap();
+            keep(&mut jar, &response);
         }
         let page = response.text().await.unwrap();
-        let action = page
-            .split("action=\"")
-            .nth(1)
-            .and_then(|s| s.split('"').next())
-            .expect("Keycloak login form")
-            .replace("&amp;", "&");
+        let action = first_form(&page, "kc-form-login").expect("Keycloak login form");
         let mut response = browser
             .post(&action)
-            .form(&[("username", user.as_str()), ("password", password.as_str())])
+            .header("cookie", cookies(&jar))
+            .form(&[
+                ("username", user.as_str()),
+                ("password", password.as_str()),
+                ("credentialId", ""),
+            ])
             .send()
             .await
             .unwrap();
+        keep(&mut jar, &response);
         let mut forwarded = None;
         // OIDC: redirects to the backend callback, then to the desktop page.
         // SAML: Keycloak answers with an auto-posting form to the ACS.
@@ -1056,18 +1086,21 @@ mod tests {
                     forwarded = Some(next);
                     break;
                 }
-                response = browser.get(&next).send().await.unwrap();
+                response = browser
+                    .get(&next)
+                    .header("cookie", cookies(&jar))
+                    .send()
+                    .await
+                    .unwrap();
+                keep(&mut jar, &response);
                 continue;
             }
             let body = response.text().await.unwrap();
-            let action = body
-                .split("action=\"")
-                .nth(1)
-                .and_then(|s| s.split('"').next())
+            let action = first_form(&body, "method=\"post\"")
+                .or_else(|| first_form(&body, "method=\"POST\""))
                 .unwrap_or_else(|| {
-                    panic!("no redirect and no form: {}", &body[..body.len().min(400)])
-                })
-                .replace("&amp;", "&");
+                    panic!("no redirect and no form: {}", &body[..body.len().min(600)])
+                });
             let fields: Vec<(String, String)> = body
                 .split("<input")
                 .skip(1)
