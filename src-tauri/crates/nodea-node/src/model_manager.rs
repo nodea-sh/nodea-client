@@ -31,8 +31,8 @@ use tokio_util::sync::CancellationToken;
 pub use nodea_inference::download::{download_model_to, DownloadProgress, DownloadTimeouts};
 pub use nodea_inference::{
     describe_prompt, ChatTurn, ContextSize, GenerationError, GenerationOptions, GenerationOutcome,
-    GenerationUsage, LoadOptions, TokenUpdate, DEFAULT_SYSTEM_PROMPT, DEFAULT_TEMPERATURE,
-    MIN_CONTEXT, POOL_CONTEXT,
+    GenerationUsage, KvCacheType, LoadOptions, TokenUpdate, DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_TEMPERATURE, MIN_CONTEXT, POOL_CONTEXT,
 };
 
 /// The error a load that does not fit next to the residents fails with
@@ -71,6 +71,9 @@ pub struct Resident {
     slice: Option<Arc<ModelSlice>>,
     /// Load order: the most recently loaded resident has the largest.
     seq: u64,
+    /// How the KV cache stores keys and values ("q8_0" or "f16"); None for
+    /// an embedding model.
+    kv_cache: Option<&'static str>,
     loaded: Mutex<Loaded>,
 }
 
@@ -85,6 +88,10 @@ impl Resident {
 
     pub fn range(&self) -> Option<LayerRange> {
         self.range
+    }
+
+    pub fn kv_cache(&self) -> Option<&'static str> {
+        self.kv_cache
     }
 
     pub fn n_ctx(&self) -> Option<u32> {
@@ -309,7 +316,13 @@ impl LoadPlan {
                         };
                     }
                 }
-                let model = match Model::load(&self.path, options).await {
+                let path = self.path.clone();
+                let loaded = with_kv_fallback(options, |options| {
+                    let path = path.clone();
+                    async move { Model::load(&path, options).await }
+                })
+                .await;
+                let model = match loaded {
                     Ok(model) => model,
                     Err(error) => {
                         grow_back(&shrunk).await;
@@ -323,8 +336,11 @@ impl LoadPlan {
                 // The context the backend planned for the pool, clamped to
                 // the trained context by the slice; the old fixed size from
                 // a backend that plans none.
+                // Pool parts keep an F16 cache: the backend plans their
+                // memory with it.
                 let options = LoadOptions {
                     n_ctx: ContextSize::Fixed(n_ctx.unwrap_or(POOL_CONTEXT)),
+                    kv_cache: KvCacheType::F16,
                     ..LoadOptions::default()
                 };
                 let slice = ModelSlice::load(&self.path, range, options)
@@ -508,6 +524,7 @@ impl ModelManager {
                         min: MIN_CONTEXT,
                         budget_mb: Some(budget.saturating_sub(used)),
                     },
+                    kv_cache: WHOLE_MODEL_KV,
                     ..LoadOptions::default()
                 };
                 Ok(LoadPlan {
@@ -542,6 +559,11 @@ impl ModelManager {
             Loaded::Part(slice) => Some(slice.clone()),
             Loaded::Whole(_) | Loaded::Embedding(_) => None,
         };
+        let kv_cache = match &built.loaded {
+            Loaded::Whole(model) => model.info().kv_cache,
+            Loaded::Part(_) => Some(KvCacheType::F16.as_str()),
+            Loaded::Embedding(_) => None,
+        };
         self.next_seq += 1;
         let resident = Resident {
             key: built.key.clone(),
@@ -554,6 +576,7 @@ impl ModelManager {
             memory_mb: AtomicU32::new(built.memory_mb.unwrap_or(0)),
             slice,
             seq: self.next_seq,
+            kv_cache,
             loaded: Mutex::new(built.loaded),
         };
         self.residents.insert(built.key, Arc::new(resident));
@@ -868,9 +891,103 @@ pub async fn release_for_exit(
     tokio::time::timeout(lock_timeout, release).await.is_ok()
 }
 
+/// A whole model's KV cache: F16, which decodes faster, unless it cannot hold
+/// the model's trained context and Q8_0 (about twice the context in the same
+/// memory) holds more.
+pub const WHOLE_MODEL_KV: KvCacheType = KvCacheType::Auto;
+
+/// Load with `options`; when a load that may use a Q8_0 cache fails (a
+/// quantized V cache needs flash attention, which some devices lack), once
+/// more with F16.
+async fn with_kv_fallback<T, F, Fut>(options: LoadOptions, mut load: F) -> Result<T, String>
+where
+    F: FnMut(LoadOptions) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    match load(options).await {
+        Err(error) if options.kv_cache != KvCacheType::F16 => {
+            eprintln!(
+                "Loading with a {} KV cache failed ({error}); loading with F16",
+                options.kv_cache.as_str()
+            );
+            load(LoadOptions {
+                kv_cache: KvCacheType::F16,
+                ..options
+            })
+            .await
+        }
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_q8_0_or_auto_load_retries_with_f16() {
+        for kv in [KvCacheType::Q8_0, KvCacheType::Auto] {
+            let tried = std::sync::Mutex::new(Vec::new());
+            let loaded = with_kv_fallback(
+                LoadOptions {
+                    kv_cache: kv,
+                    ..LoadOptions::default()
+                },
+                |options| {
+                    tried.lock().unwrap().push(options.kv_cache);
+                    async move {
+                        match options.kv_cache {
+                            KvCacheType::F16 => Ok(options.kv_cache),
+                            _ => Err("no flash attention".to_string()),
+                        }
+                    }
+                },
+            )
+            .await;
+            assert_eq!(loaded, Ok(KvCacheType::F16));
+            assert_eq!(*tried.lock().unwrap(), vec![kv, KvCacheType::F16]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_q8_0_load_that_works_and_an_f16_failure_are_not_retried() {
+        for kv in [KvCacheType::Q8_0, KvCacheType::F16] {
+            let calls = std::sync::atomic::AtomicU32::new(0);
+            let result = with_kv_fallback(
+                LoadOptions {
+                    kv_cache: kv,
+                    ..LoadOptions::default()
+                },
+                |options| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        match options.kv_cache {
+                            KvCacheType::F16 => Err("bad file".to_string()),
+                            _ => Ok(()),
+                        }
+                    }
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), kv == KvCacheType::Q8_0);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn a_whole_model_is_planned_with_an_automatic_cache() {
+        let mut manager = ModelManager::new(std::env::temp_dir());
+        let plan = manager
+            .prepare_load(
+                "m",
+                crate::reload::LoadTarget::Whole(std::env::temp_dir().join("m.gguf")),
+            )
+            .unwrap();
+        match plan.kind {
+            PlanKind::Whole { options, .. } => assert_eq!(options.kv_cache, KvCacheType::Auto),
+            PlanKind::Part(..) => panic!("a whole model planned as a part"),
+        }
+    }
     use crate::generations::Generations;
     use std::time::Duration;
 

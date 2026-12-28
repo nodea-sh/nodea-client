@@ -221,6 +221,9 @@ def render_report(base: list[dict], head: list[dict]) -> str:
         f"- **head**: {describe(head)}",
         f"- **model**: {model.get('name')} ({model.get('file')}), "
         f"n_ctx {first['load']['n_ctx']}, gpu layers {first['load']['n_gpu_layers']}",
+        # A harness that predates the field ran with an f16 cache.
+        f"- **KV cache**: base {base[0]['load'].get('kv_cache', 'f16')}, "
+        f"head {head[0]['load'].get('kv_cache', 'f16')}",
         f"- **machine**: {machine.get('cpu')}, {machine.get('total_memory_mb')} MB, "
         f"{machine.get('os')}/{machine.get('arch')}",
         f"- **runs per side**: {len(base)} rounds x {first['repeats']} repeats "

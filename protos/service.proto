@@ -234,6 +234,10 @@ message LoadedModel {
   // some layers only, serves only its pool, and is never routed a request whole.
   string kind = 4;
   uint32 memory_mb = 5;              // memory it actually uses, measured after load
+  // How its KV cache stores keys and values: "q8_0" (whole chat models, where
+  // the device supports it) or "f16". Unset for an embedding model, and from
+  // a node that predates it, whose caches are all f16.
+  optional string kv_cache = 6;
 }
 
 

@@ -49,6 +49,7 @@ fn device_identity_carries_its_residents() {
             n_ctx: 8192,
             kind: "chat".into(),
             memory_mb: 700,
+            kv_cache: Some("q8_0".into()),
         }],
         ..old
     };

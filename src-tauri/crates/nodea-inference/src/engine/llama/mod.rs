@@ -379,14 +379,19 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         }
     })?;
 
-    let settings = context::ContextSettings::new(&model, &options);
-    let n_ctx = context_fit::resolve(
-        backend,
-        path,
-        options.n_gpu_layers,
-        options.n_ctx,
+    let (settings, n_ctx) = context_fit::choose_kv_cache(
+        context::ContextSettings::new(&model, &options),
         model.n_ctx_train(),
-        &settings,
+        |settings| {
+            context_fit::resolve(
+                backend,
+                path,
+                options.n_gpu_layers,
+                options.n_ctx,
+                model.n_ctx_train(),
+                settings,
+            )
+        },
     );
 
     let memory_mb = context_fit::projected_mb(path, options.n_gpu_layers, n_ctx, &settings);
@@ -459,6 +464,7 @@ fn describe(inner: &Inner) -> ModelInfo {
         n_ctx_train: Some(inner.model.n_ctx_train()).filter(|&n| n > 0),
         n_embd_out: None,
         pooling: None,
+        kv_cache: Some(inner.context.kv_cache().as_str()),
     }
 }
 

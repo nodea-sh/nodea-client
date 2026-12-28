@@ -161,6 +161,46 @@ fn a_q8_0_kv_cache_generates() {
         "{:#?}",
         run.messages
     );
+    assert_eq!(model.info().kv_cache, Some("q8_0"));
+}
+
+#[test]
+fn a_q8_0_cache_serves_a_prompt_that_nearly_fills_the_context() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: nodea_inference::ContextSize::Fixed(2048),
+                kv_cache: KvCacheType::Q8_0,
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap();
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(185);
+    let request = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"{filler}How many foxes?"}}],"max_tokens":16,"temperature":0}}"#
+    ));
+
+    let run = run(&model, &request);
+
+    assert_invariants(&request, &run);
+    let prompt = run.usage().prompt_tokens;
+    assert!(
+        prompt > 1800 && prompt + 16 <= 2048,
+        "{prompt}-token prompt"
+    );
+    assert_eq!(run.outcome, Ok(GenerationOutcome::Completed));
+}
+
+#[test]
+fn an_f16_cache_is_reported_as_f16() {
+    let Some(model) = support::model("smoke") else {
+        return;
+    };
+    assert_eq!(model.info().kv_cache, Some("f16"));
 }
 
 #[test]

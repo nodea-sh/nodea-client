@@ -275,6 +275,21 @@ pub enum KvCacheType {
     #[default]
     F16,
     Q8_0,
+    /// `F16`, the faster of the two, unless it cannot hold the model's
+    /// trained context and `Q8_0` holds more. Chosen at load; a loaded model
+    /// always reports the type it chose.
+    Auto,
+}
+
+impl KvCacheType {
+    /// As the node reports it (`LoadedModel.kv_cache`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 impl Default for LoadOptions {
@@ -340,6 +355,9 @@ pub struct ModelInfo {
     pub n_embd_out: Option<u32>,
     /// An embedding model's pooling: "mean", "cls", "last" or "none".
     pub pooling: Option<String>,
+    /// How a chat model's KV cache stores keys and values; None for an
+    /// embedding model, which keeps no cache between inputs.
+    pub kv_cache: Option<&'static str>,
 }
 
 /// Why an embeddings request failed. `code` is the wire's

@@ -2,7 +2,8 @@
 //!
 //!   cargo run --release -p nodea-inference --bin nodea-bench [--features metal] -- \
 //!     --model smoke|tools|/path/to/file.gguf [--scenarios prefill,decode,single,...]
-//!     [--repeats 3] [--warmup 1] [--n-ctx 8192] [--gpu-layers N] [--label name] [--out file.json]
+//!     [--repeats 3] [--warmup 1] [--n-ctx 8192] [--gpu-layers N] [--kv auto|q8_0|f16]
+//!     [--label name] [--out file.json]
 //!
 //! Every request is greedy with a fixed seed and a scripted history (the
 //! assistant turns are canned, not generated), so two builds see the same
@@ -28,8 +29,8 @@
 use nodea_inference::proto::GeneratedText;
 use nodea_inference::slice::{self, LayerRange, ModelSlice, StageEmit, StageInput, StageLink};
 use nodea_inference::{
-    request, test_models, wire, ChatTurn, ContextSize, GenerationOptions, LoadOptions, Model,
-    TokenUpdate,
+    request, test_models, wire, ChatTurn, ContextSize, GenerationOptions, KvCacheType, LoadOptions,
+    Model, TokenUpdate,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -59,9 +60,13 @@ const SCENARIOS: &[&str] = &[
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                    [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,agent_replay,
                                 concurrent_1,concurrent_4,concurrent_8,pooled_prefill,pooled_decode]
-                   [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N]
+                   [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N] [--kv auto|q8_0|f16]
                    [--label name] [--out file.json] [--idle-model <name|path.gguf>]
 
+  --kv         the whole model's KV cache type, default auto as a node loads it
+               (f16 unless only q8_0 holds the trained context; the report shows
+               the type chosen);
+               pooled scenarios always use f16, as pool parts do
   --model      a test model name from tests/models.toml (smoke, tools, lfm2, gemma3)
                or a path to a GGUF
   --scenarios  comma-separated, default all:
@@ -108,6 +113,7 @@ fn parse_args() -> Result<Args, String> {
         warmup: 1,
         load: LoadOptions {
             n_ctx: ContextSize::Fixed(8192),
+            kv_cache: KvCacheType::Auto,
             ..LoadOptions::default()
         },
         label: String::new(),
@@ -127,6 +133,14 @@ fn parse_args() -> Result<Args, String> {
             "--warmup" => args.warmup = number(value()?)?,
             "--n-ctx" => args.load.n_ctx = ContextSize::Fixed(number(value()?)? as u32),
             "--gpu-layers" => args.load.n_gpu_layers = number(value()?)? as u32,
+            "--kv" => {
+                args.load.kv_cache = match value()?.as_str() {
+                    "q8_0" => KvCacheType::Q8_0,
+                    "f16" => KvCacheType::F16,
+                    "auto" => KvCacheType::Auto,
+                    other => return Err(format!("--kv: {other} is not auto, q8_0 or f16")),
+                }
+            }
             "--label" => args.label = value()?,
             "--out" => args.out = Some(PathBuf::from(value()?)),
             "--idle-model" => args.idle_model = Some(value()?),
@@ -1014,13 +1028,23 @@ async fn run(args: Args) -> Result<(), String> {
     let load_start = Instant::now();
     let model = Model::load(&path, args.load).await?;
     let load_s = load_start.elapsed().as_secs_f64();
+    let kv_cache = model.info().kv_cache;
     let info = serde_json::to_value(model.info()).unwrap_or(Value::Null);
 
     let mut scenarios = Vec::new();
     for name in &args.scenarios {
         // Loaded for its own scenario only, so it weighs on no other's memory.
         let pool = match name.starts_with("pooled_") {
-            true => Some(Pool::load(&path, args.load).await?),
+            true => Some(
+                Pool::load(
+                    &path,
+                    LoadOptions {
+                        kv_cache: KvCacheType::F16,
+                        ..args.load
+                    },
+                )
+                .await?,
+            ),
             false => None,
         };
         let engine = match &pool {
@@ -1051,7 +1075,12 @@ async fn run(args: Args) -> Result<(), String> {
             "size_bytes": std::fs::metadata(&path).map(|m| m.len()).ok(),
             "info": info,
         },
-        "load": {"n_ctx": n_ctx, "n_gpu_layers": n_gpu_layers, "load_s": load_s},
+        "load": {
+            "n_ctx": n_ctx,
+            "n_gpu_layers": n_gpu_layers,
+            "kv_cache": kv_cache,
+            "load_s": load_s,
+        },
         "idle_model": args.idle_model,
         "machine": machine(),
         "repeats": args.repeats,

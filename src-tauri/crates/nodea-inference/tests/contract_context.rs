@@ -3,7 +3,7 @@
 mod support;
 
 use nodea_inference::partial::gguf::read_header;
-use nodea_inference::{ContextSize, LoadOptions, Model};
+use nodea_inference::{estimate_memory_mb, ContextSize, KvCacheType, LoadOptions, Model};
 use std::path::Path;
 use support::{assert_invariants, model_path, req, rt, run, run_with, FIXTURE_LOAD};
 use tokio_util::sync::CancellationToken;
@@ -324,4 +324,127 @@ fn a_long_context_model_serves_a_prompt_beyond_32k_tokens() {
     let usage = run.usage();
     assert!(usage.prompt_tokens > 32_768, "{usage:?}");
     assert!(usage.completion_tokens > 0, "{usage:?}");
+}
+
+#[test]
+fn a_q8_0_cache_fits_more_context_in_the_same_budget() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let trained = n_ctx_train(&path);
+    let at = |n_ctx: u32, kv_cache| {
+        estimate_memory_mb(
+            &path,
+            LoadOptions {
+                n_ctx: ContextSize::Fixed(n_ctx),
+                kv_cache,
+                ..FIXTURE_LOAD
+            },
+        )
+        .unwrap()
+    };
+    assert!(at(trained, KvCacheType::Q8_0) < at(trained, KvCacheType::F16));
+
+    // What an F16 cache needs at half the trained context.
+    let budget_mb = at(trained / 2, KvCacheType::F16);
+    let fit = |kv_cache| {
+        rt().block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: ContextSize::Fit {
+                    min: 1024,
+                    budget_mb: Some(budget_mb),
+                },
+                kv_cache,
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap()
+        .n_ctx()
+    };
+    let (f16, q8_0) = (fit(KvCacheType::F16), fit(KvCacheType::Q8_0));
+
+    assert!(f16 <= trained / 2, "f16 fitted {f16} of {trained}");
+    assert!(
+        q8_0 >= f16 + f16 / 4,
+        "q8_0 fitted {q8_0}, f16 {f16}, in {budget_mb} MB"
+    );
+}
+
+#[test]
+fn auto_keeps_the_faster_f16_cache_when_it_holds_the_trained_context() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let trained = n_ctx_train(&path);
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: ContextSize::Fit {
+                    min: 1024,
+                    budget_mb: None,
+                },
+                kv_cache: KvCacheType::Auto,
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap();
+
+    assert_eq!(model.n_ctx(), trained);
+    assert_eq!(model.info().kv_cache, Some("f16"));
+}
+
+#[test]
+fn auto_takes_q8_0_when_f16_cannot_hold_the_trained_context() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let trained = n_ctx_train(&path);
+    let budget_mb = estimate_memory_mb(
+        &path,
+        LoadOptions {
+            n_ctx: ContextSize::Fixed(trained / 2),
+            kv_cache: KvCacheType::F16,
+            ..FIXTURE_LOAD
+        },
+    )
+    .unwrap();
+    let load = |kv_cache| {
+        rt().block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: ContextSize::Fit {
+                    min: 1024,
+                    budget_mb: Some(budget_mb),
+                },
+                kv_cache,
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap()
+    };
+    let (auto, q8_0) = (load(KvCacheType::Auto), load(KvCacheType::Q8_0));
+
+    assert_eq!(auto.info().kv_cache, Some("q8_0"));
+    assert_eq!(auto.n_ctx(), q8_0.n_ctx());
+}
+
+#[test]
+fn auto_with_a_fixed_context_is_f16() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: ContextSize::Fixed(1024),
+                kv_cache: KvCacheType::Auto,
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap();
+
+    assert_eq!(model.info().kv_cache, Some("f16"));
 }

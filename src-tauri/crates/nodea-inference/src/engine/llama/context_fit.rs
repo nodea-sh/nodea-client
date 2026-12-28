@@ -16,7 +16,7 @@
 
 use super::context::ContextSettings;
 use super::logits_source::context_params;
-use crate::types::ContextSize;
+use crate::types::{ContextSize, KvCacheType};
 use llama_cpp_4::fit::{fit_params, get_device_memory_data, FitParams};
 use llama_cpp_4::llama_backend::LlamaBackend;
 use llama_cpp_4::model::params::LlamaModelParams;
@@ -238,6 +238,34 @@ pub(super) fn choose_context(
     rounded.max(floor)
 }
 
+/// The cache type and context a load with `settings` gets, `fit` giving the
+/// context for one type. `Auto` is `F16`, which decodes faster, unless F16
+/// cannot hold the trained context (`n_ctx_train`, 0 when the model does not
+/// say) and Q8_0 holds more.
+pub(super) fn choose_kv_cache(
+    settings: ContextSettings,
+    n_ctx_train: u32,
+    fit: impl Fn(&ContextSettings) -> u32,
+) -> (ContextSettings, u32) {
+    if settings.kv_cache() != KvCacheType::Auto {
+        let n_ctx = fit(&settings);
+        return (settings, n_ctx);
+    }
+    let f16 = settings.with_kv_cache(KvCacheType::F16);
+    let f16_ctx = fit(&f16);
+    if n_ctx_train == 0 || f16_ctx >= n_ctx_train {
+        return (f16, f16_ctx);
+    }
+    let q8_0 = settings.with_kv_cache(KvCacheType::Q8_0);
+    let q8_0_ctx = fit(&q8_0);
+    if q8_0_ctx > f16_ctx {
+        eprintln!("An F16 KV cache fits {f16_ctx} tokens of context, Q8_0 {q8_0_ctx}: using Q8_0");
+        (q8_0, q8_0_ctx)
+    } else {
+        (f16, f16_ctx)
+    }
+}
+
 /// Never more than the model was trained on (0 means it does not say).
 pub(super) fn clamp_to_trained(n_ctx: u32, n_ctx_train: u32) -> u32 {
     if n_ctx_train > 0 {
@@ -250,6 +278,68 @@ pub(super) fn clamp_to_trained(n_ctx: u32, n_ctx_train: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings(kv_cache: KvCacheType) -> ContextSettings {
+        ContextSettings::for_estimate(&crate::types::LoadOptions {
+            kv_cache,
+            ..Default::default()
+        })
+        .with_kv_cache(kv_cache)
+    }
+
+    /// A fit where Q8_0 holds `q8_0` tokens and F16 `f16`.
+    fn fit(f16: u32, q8_0: u32) -> impl Fn(&ContextSettings) -> u32 {
+        move |s| match s.kv_cache() {
+            KvCacheType::Q8_0 => q8_0,
+            _ => f16,
+        }
+    }
+
+    fn chosen(kv_cache: KvCacheType, n_ctx_train: u32, f16: u32, q8_0: u32) -> (KvCacheType, u32) {
+        let (s, n_ctx) = choose_kv_cache(settings(kv_cache), n_ctx_train, fit(f16, q8_0));
+        (s.kv_cache(), n_ctx)
+    }
+
+    #[test]
+    fn auto_is_f16_when_f16_holds_the_trained_context() {
+        assert_eq!(
+            chosen(KvCacheType::Auto, 32_768, 32_768, 32_768),
+            (KvCacheType::F16, 32_768)
+        );
+    }
+
+    #[test]
+    fn auto_is_q8_0_when_only_q8_0_holds_more() {
+        assert_eq!(
+            chosen(KvCacheType::Auto, 131_072, 40_960, 81_920),
+            (KvCacheType::Q8_0, 81_920)
+        );
+        // Both stuck at the floor: Q8_0 buys nothing.
+        assert_eq!(
+            chosen(KvCacheType::Auto, 131_072, 8192, 8192),
+            (KvCacheType::F16, 8192)
+        );
+    }
+
+    #[test]
+    fn auto_is_f16_when_the_model_does_not_say_its_context() {
+        assert_eq!(
+            chosen(KvCacheType::Auto, 0, 8192, 8192),
+            (KvCacheType::F16, 8192)
+        );
+    }
+
+    #[test]
+    fn an_explicit_type_is_kept() {
+        assert_eq!(
+            chosen(KvCacheType::Q8_0, 32_768, 32_768, 32_768),
+            (KvCacheType::Q8_0, 32_768)
+        );
+        assert_eq!(
+            chosen(KvCacheType::F16, 131_072, 40_960, 81_920),
+            (KvCacheType::F16, 40_960)
+        );
+    }
 
     #[test]
     fn the_smaller_of_the_two_estimates_wins() {

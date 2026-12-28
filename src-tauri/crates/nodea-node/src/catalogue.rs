@@ -141,6 +141,7 @@ pub fn resident(manager: &crate::model_manager::ModelManager, cache_dir: &Path) 
                     false => r.kind().as_str().to_string(),
                 },
                 memory_mb: r.memory_mb().unwrap_or_default(),
+                kv_cache: r.kv_cache().map(str::to_string),
             })
         })
         .collect();

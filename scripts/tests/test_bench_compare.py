@@ -238,3 +238,10 @@ def test_other_scenarios_have_no_per_turn_rows():
     row(report, "multi_turn", "TTFT p50 ms")
     with pytest.raises(AssertionError):
         row(report, "multi_turn", "turn 1 TTFT ms")
+
+
+def test_the_kv_cache_of_each_side_is_shown_and_an_older_harness_is_f16():
+    head = result("feat", [100])
+    head["load"]["kv_cache"] = "q8_0"
+    report = bench_compare.render_report([result("main", [100])], [head])
+    assert "- **KV cache**: base f16, head q8_0" in report
