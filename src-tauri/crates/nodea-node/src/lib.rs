@@ -14,6 +14,7 @@ pub mod leases;
 pub mod local_endpoint;
 pub mod local_token;
 pub mod managed;
+pub mod managed_session;
 pub mod model_manager;
 pub mod node;
 pub mod p2p;
