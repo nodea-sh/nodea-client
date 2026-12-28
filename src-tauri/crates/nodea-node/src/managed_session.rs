@@ -274,14 +274,7 @@ impl ManagedSession {
             };
             let decision = match decision {
                 Some(d) => d,
-                None => match self
-                    .auth
-                    .access_token(
-                        self.facts.claimed_user_email.as_deref(),
-                        &self.facts.app_version,
-                    )
-                    .await
-                {
+                None => match self.access_token().await {
                     Ok(token) => {
                         self.mark(EnrollmentStatus::Active);
                         report(ManagedState::Active);
@@ -322,6 +315,17 @@ impl ManagedSession {
                 }
             }
         }
+    }
+
+    /// The current device access token (cached, or fetched once), without
+    /// enrolling, waiting or retrying: for a caller that only needs one now.
+    pub async fn access_token(&self) -> Result<AccessToken, EnrollError> {
+        self.auth
+            .access_token(
+                self.facts.claimed_user_email.as_deref(),
+                &self.facts.app_version,
+            )
+            .await
     }
 
     /// Drop the cached access token, after the backend refused the stream.
