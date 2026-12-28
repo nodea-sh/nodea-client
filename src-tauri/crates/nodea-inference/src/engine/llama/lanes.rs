@@ -12,7 +12,9 @@
 //!
 //! Each lane keeps its last conversation's KV cache, as one lane did before:
 //! a new request goes to the idle lane whose cache shares the longest
-//! whole-batch start with its prompt.
+//! whole-batch start with its prompt. While other requests run, a cache
+//! unused for `IDLE_CACHE` is emptied: decoding reads past every cached
+//! conversation's cells.
 //!
 //! A request reserves the cells it may need before it starts: its prompt and
 //! its `max_tokens`. One that sets no `max_tokens` reserves a fair share and
@@ -45,6 +47,11 @@ pub(super) const MAX_LANES: u32 = 4;
 /// The longest a request waits for a lane before it is answered with
 /// `overloaded` (Q3).
 pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a lane keeps a conversation nobody is using while other
+/// requests run. Every decode step reads past the cells of every cached
+/// conversation, so a kept one slows the others.
+pub(super) const IDLE_CACHE: Duration = Duration::from_secs(120);
 
 /// The most `retry_after_ms` asks a client to wait.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -83,6 +90,11 @@ fn reserve(prompt: usize, max_tokens: usize, set: bool, n_ctx: usize, lanes: usi
     cells.min(n_ctx)
 }
 
+/// Whether a conversation unused for `idle` is no longer kept.
+fn stale(idle: Duration) -> bool {
+    idle >= IDLE_CACHE
+}
+
 /// The fewest tokens a fair-share reservation leaves for the reply.
 const MIN_FAIR_GENERATE: usize = 2048;
 
@@ -105,6 +117,8 @@ struct Lane {
     whole_batches: usize,
     /// When it last finished a request, for least-recently-used choices.
     used_at: u64,
+    /// When it last finished a request, for `IDLE_CACHE`.
+    idle_since: Instant,
     active: Option<Active>,
 }
 
@@ -187,6 +201,7 @@ impl<'m> Scheduler<'m> {
                     cached: Vec::new(),
                     whole_batches: 0,
                     used_at: 0,
+                    idle_since: Instant::now(),
                     active: None,
                 })
                 .collect(),
@@ -244,6 +259,7 @@ impl<'m> Scheduler<'m> {
         if admit {
             self.admit();
         }
+        self.drop_stale();
         if catch_unwind(AssertUnwindSafe(|| self.step())).is_err() {
             // What a panicking step leaves in the cache is not trusted.
             eprintln!("A decode step panicked; ending the requests it served");
@@ -259,6 +275,21 @@ impl<'m> Scheduler<'m> {
             }
         }
         self.publish();
+    }
+
+    /// While requests run, empty idle lanes' caches unused for
+    /// `IDLE_CACHE`. A request starting on one has taken it already.
+    fn drop_stale(&mut self) {
+        if !self.running() {
+            return;
+        }
+        for i in 0..self.lanes.len() {
+            let lane = &self.lanes[i];
+            if lane.active.is_none() && !lane.cached.is_empty() && stale(lane.idle_since.elapsed())
+            {
+                self.forget(i);
+            }
+        }
     }
 
     fn publish(&self) {
@@ -630,6 +661,7 @@ impl<'m> Scheduler<'m> {
         }
         self.clock += 1;
         self.lanes[lane].used_at = self.clock;
+        self.lanes[lane].idle_since = Instant::now();
         let _ = active.req.reply.send(outcome);
     }
 }
@@ -660,6 +692,12 @@ mod tests {
         assert_eq!(reserve(7000, 25_768, false, 32_768, 4), 9048);
         // Never more than the context.
         assert_eq!(reserve(30_000, 5000, true, 32_768, 4), 32_768);
+    }
+
+    #[test]
+    fn an_unused_conversation_is_kept_for_two_minutes() {
+        assert!(!stale(Duration::from_secs(119)));
+        assert!(stale(Duration::from_secs(120)));
     }
 
     #[test]
