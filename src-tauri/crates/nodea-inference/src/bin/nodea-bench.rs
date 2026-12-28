@@ -53,13 +53,15 @@ const SCENARIOS: &[&str] = &[
     "concurrent_1",
     "concurrent_4",
     "concurrent_8",
+    "shared_prefix_4",
     "pooled_prefill",
     "pooled_decode",
 ];
 
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                    [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,agent_replay,
-                                concurrent_1,concurrent_4,concurrent_8,pooled_prefill,pooled_decode]
+                                concurrent_1,concurrent_4,concurrent_8,shared_prefix_4,
+                                pooled_prefill,pooled_decode]
                    [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N] [--kv auto|q8_0|f16]
                    [--label name] [--out file.json] [--idle-model <name|path.gguf>]
 
@@ -83,6 +85,10 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                              history (tool call, tool result, user message)
                  concurrent_1, concurrent_4, concurrent_8
                              1, 4 or 8 requests submitted at once
+                 shared_prefix_4
+                             4 requests submitted at once with the same system
+                             prompt and tools as agent_replay (about 6,000 tokens)
+                             and different questions
                  pooled_prefill, pooled_decode
                              prefill and decode on the model cut into two pool
                              parts (head and tail) in this process
@@ -632,6 +638,22 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
                 steps.push(vec![request(&history)]);
             }
             steps
+        }
+        "shared_prefix_4" => {
+            let system = json!({"role": "system", "content": format!("{session}\n{}", agent_system())});
+            vec![AGENT_TURNS[..4]
+                .iter()
+                .map(|(_, _, _, question)| {
+                    let mut request = chat(
+                        vec![system.clone(), json!({"role": "user", "content": question})],
+                        32,
+                        false,
+                    );
+                    request["tools"] = agent_tools();
+                    request["tool_choice"] = json!("auto");
+                    request
+                })
+                .collect()]
         }
         "concurrent_1" | "concurrent_4" | "concurrent_8" => {
             let n: usize = name["concurrent_".len()..].parse().expect("checked in parse_args");
