@@ -166,3 +166,75 @@ def test_report_command_reads_files(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert bench_compare.main(["report", "--base", str(base), "--head", str(head)]) == 0
     out = capsys.readouterr().out
     assert "**base**: main" in out and "**head**: feat" in out
+
+
+def turns(label: str, runs: list[list[float]], name: str = "agent_replay") -> dict:
+    """A result with one scenario whose runs are lists of request TTFTs."""
+    data = result(label, [100])
+    data["repeats"] = len(runs)
+    data["scenarios"] = [
+        {
+            "name": name,
+            "runs": [
+                {
+                    "wall_s": sum(ttfts) / 1000,
+                    "ttft_ms": sum(ttfts) / len(ttfts),
+                    "throughput_tps": 10,
+                    "peak_rss_mb": 1000,
+                    "errors": 0,
+                    "requests": [{"ttft_ms": t, "output_sha": f"s{i}"} for i, t in enumerate(ttfts)],
+                }
+                for ttfts in runs
+            ],
+        }
+    ]
+    return data
+
+
+def test_percentile_interpolates_between_ranks():
+    assert bench_compare.percentile([10, 20, 30, 40], 50) == 25
+    assert bench_compare.percentile([10, 20, 30, 40], 95) == pytest.approx(38.5)
+    assert bench_compare.percentile([7], 95) == 7
+
+
+def test_ttft_percentiles_pool_every_request_of_a_round():
+    # Two runs of four requests: p95 is taken over all eight, not per run.
+    base = turns("main", [[100, 100, 100, 100], [100, 100, 100, 1000]], name="concurrent_4")
+    head = turns("feat", [[100, 100, 100, 100], [100, 100, 100, 100]], name="concurrent_4")
+    report = bench_compare.render_report([base], [head])
+    assert row(report, "concurrent_4", "TTFT p50 ms")[2:] == ["100", "100", "+0.0%", "~"]
+    p95 = row(report, "concurrent_4", "TTFT p95 ms")
+    assert p95[2] == "685" and p95[3] == "100" and p95[-1] == "better"
+
+
+def test_a_slower_tail_is_worse_even_when_the_median_holds():
+    base = turns("main", [[100, 100, 100, 100]], name="concurrent_4")
+    head = turns("feat", [[100, 100, 100, 400]], name="concurrent_4")
+    report = bench_compare.render_report([base], [head])
+    assert row(report, "concurrent_4", "TTFT p50 ms")[-1] == "~"
+    assert row(report, "concurrent_4", "TTFT p95 ms")[-1] == "WORSE"
+
+
+def test_raw_speed_scenarios_have_no_ttft_percentiles():
+    report = bench_compare.render_report([result("main", [100])], [result("feat", [130])])
+    with pytest.raises(AssertionError):
+        row(report, "decode", "TTFT p95 ms")
+
+
+def test_agent_replay_reports_each_turn_and_the_total():
+    base = turns("main", [[3000, 3200, 3400], [3000, 3200, 3400]])
+    head = turns("feat", [[3000, 400, 450], [3000, 400, 450]])
+    report = bench_compare.render_report([base], [head])
+    assert row(report, "agent_replay", "turn 1 TTFT ms")[-1] == "~"
+    assert row(report, "agent_replay", "turn 2 TTFT ms")[2:] == ["3,200", "400", "-87.5%", "better"]
+    assert row(report, "agent_replay", "turn 3 TTFT ms")[-1] == "better"
+    assert row(report, "agent_replay", "TTFT total ms")[2:4] == ["9,600", "3,850"]
+
+
+def test_other_scenarios_have_no_per_turn_rows():
+    report = bench_compare.render_report(
+        [turns("main", [[100, 200]], name="multi_turn")], [turns("feat", [[100, 200]], name="multi_turn")]
+    )
+    row(report, "multi_turn", "TTFT p50 ms")
+    with pytest.raises(AssertionError):
+        row(report, "multi_turn", "turn 1 TTFT ms")

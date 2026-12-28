@@ -47,6 +47,9 @@ METRICS = {
 }
 # The raw-speed scenarios report their rate; the rest of their row is noise.
 RAW_SPEED = {"prefill_tps", "decode_tps"}
+# Scenarios whose requests are the turns of one conversation: each turn's time
+# to first update gets its own row, and their sum one more.
+PER_TURN = {"agent_replay"}
 
 
 class BenchError(Exception):
@@ -150,6 +153,44 @@ def by_round(runs: list[tuple[int, int, dict]], metric: str) -> list[list[float]
     return list(rounds.values())
 
 
+def percentile(values: list[float], q: float) -> float:
+    """The q-th percentile (0-100), interpolating between the closest ranks."""
+    ordered = sorted(values)
+    rank = (len(ordered) - 1) * q / 100
+    low = int(rank)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+def request_metrics(runs: list[tuple[int, int, dict]], per_turn: bool) -> list[tuple[str, list[list[float]]]]:
+    """Rows computed from the requests rather than from a run's summary.
+
+    Time to first update p50 and p95 pool every request of a round, so the
+    tail is measured over all its runs: each round gives one value. For
+    turn-by-turn scenarios, also each turn's time and their sum per run.
+    """
+    pooled: dict[int, list[float]] = {}
+    for round_, _, run in runs:
+        pooled.setdefault(round_, []).extend(r["ttft_ms"] for r in run["requests"])
+    rows = [
+        (f"TTFT p{q} ms", [[percentile(values, q)] for values in pooled.values() if values])
+        for q in (50, 95)
+    ]
+    if per_turn:
+        turns = max(len(run["requests"]) for _, _, run in runs)
+        for turn in range(turns):
+            rounds: dict[int, list[float]] = {}
+            for round_, _, run in runs:
+                if turn < len(run["requests"]):
+                    rounds.setdefault(round_, []).append(run["requests"][turn]["ttft_ms"])
+            rows.append((f"turn {turn + 1} TTFT ms", list(rounds.values())))
+        totals: dict[int, list[float]] = {}
+        for round_, _, run in runs:
+            totals.setdefault(round_, []).append(sum(r["ttft_ms"] for r in run["requests"]))
+        rows.append(("TTFT total ms", list(totals.values())))
+    return rows
+
+
 def fmt(value: float) -> str:
     if abs(value) >= 100:
         return f"{value:,.0f}"
@@ -217,6 +258,19 @@ def render_report(base: list[dict], head: list[dict]) -> str:
             lines.append(
                 f"| {name} | {label} | {fmt(b_median)} | {fmt(h_median)} | {change:+.1%} | {word} |"
             )
+        if not raw_speed:
+            base_rows = request_metrics(base_runs[name], name in PER_TURN)
+            head_rows = dict(request_metrics(head_runs[name], name in PER_TURN))
+            for label, b in base_rows:
+                h = head_rows.get(label)
+                if not any(b) or not h or not any(h):
+                    continue
+                change, word = verdict(b, h, False, 0.05)
+                b_median = statistics.median(v for r in b for v in r)
+                h_median = statistics.median(v for r in h for v in r)
+                lines.append(
+                    f"| {name} | {label} | {fmt(b_median)} | {fmt(h_median)} | {change:+.1%} | {word} |"
+                )
         outputs.append(f"- {name}: {output_check(base_runs[name], head_runs[name])}")
         for side, runs in (("base", base_runs[name]), ("head", head_runs[name])):
             failed = sum(run.get("errors", 0) for _, _, run in runs)

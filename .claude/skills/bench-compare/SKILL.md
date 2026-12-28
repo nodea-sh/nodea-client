@@ -40,7 +40,8 @@ uses only the crate's public API.
 | `single` | one ~450-token request end to end | general |
 | `multi_turn` | 10 turns with a growing scripted history | Gap 2 (prefix cache): first update ms and wall s should drop |
 | `tool_loop` | 5 agent steps with tools and growing tool results | Gap 2, Gap 7 |
-| `concurrent` | 4 requests at once | Gap 1 (batching): output tok/s up, peak RSS down |
+| `agent_replay` | a coding agent's session: ~6k-token system prompt and tools, then 8 turns of growing history (tool call, tool result, user message); TTFT per turn and in total | Gap 2 (prefix cache): turns 2-8 TTFT should drop, turn 1 stay `~` |
+| `concurrent_1`, `concurrent_4`, `concurrent_8` | 1, 4 or 8 requests at once | Gap 1 (batching): TTFT p95 and wall s down, output tok/s up |
 | `(load)` row | model load seconds | Gap 3 |
 
 ## 3. Run
@@ -100,10 +101,12 @@ Never present `~` rows or tiny-model numbers as the expected production gain.
 - On Metal, CPU work per token that is shorter than the GPU's time per token is
   hidden: llama.cpp's decode returns before the GPU finishes. A 3 ms per-token
   CPU cost did not show on Qwen3-0.6B; 10 ms did (decode −67%).
-- `concurrent` calls the engine directly. Today the node serialises requests
-  behind a model lock (`src/node.rs`), so before Gap 1 this scenario runs 4
-  separate contexts in parallel (4× KV memory). The node does not behave that
-  way.
+- Every scenario except the raw-speed ones also gets `TTFT p50 ms` and
+  `TTFT p95 ms` rows, taken over all requests of a round: one value per round.
+  With few requests per round, p95 is close to the slowest request.
+- `concurrent_*` call the engine directly. A loaded model has one context and
+  runs requests one after another, so before Gap 1 the N-th request waits for
+  the N−1 before it: TTFT p95 is mostly time in line.
 - Each measured run starts its conversations with "Session <k>.", so runs
   cannot reuse each other's prompts from a cache, while run k is identical on
   both sides.

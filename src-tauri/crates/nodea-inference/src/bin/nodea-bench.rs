@@ -48,14 +48,17 @@ const SCENARIOS: &[&str] = &[
     "single",
     "multi_turn",
     "tool_loop",
-    "concurrent",
+    "agent_replay",
+    "concurrent_1",
+    "concurrent_4",
+    "concurrent_8",
     "pooled_prefill",
     "pooled_decode",
 ];
 
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
-                   [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,concurrent,
-                                pooled_prefill,pooled_decode]
+                   [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,agent_replay,
+                                concurrent_1,concurrent_4,concurrent_8,pooled_prefill,pooled_decode]
                    [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N]
                    [--label name] [--out file.json] [--idle-model <name|path.gguf>]
 
@@ -69,7 +72,12 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                  single      one request over a ~450-token document
                  multi_turn  a 10-turn chat; the history grows every turn
                  tool_loop   5 agent steps with tools and growing tool results
-                 concurrent  4 requests submitted at once
+                 agent_replay
+                             a coding agent's session: a fixed system prompt and
+                             tools of about 6,000 tokens, then 8 turns of growing
+                             history (tool call, tool result, user message)
+                 concurrent_1, concurrent_4, concurrent_8
+                             1, 4 or 8 requests submitted at once
                  pooled_prefill, pooled_decode
                              prefill and decode on the model cut into two pool
                              parts (head and tail) in this process
@@ -271,6 +279,234 @@ const CONCURRENT_PROMPTS: &[&str] = &[
     "Explain how a heat pump works, for a ten-year-old.",
     "List five practical tips for writing clear technical documentation.",
     "Describe a walk along a rocky coastline in autumn.",
+    "Explain the difference between weather and climate in a few sentences.",
+    "Give three arguments for and against a four-day working week.",
+    "Describe how bread rises, step by step.",
+    "Write a short letter inviting a neighbour to a garden party.",
+];
+
+/// The agent's standing instructions, sent first on every turn of `agent_replay`.
+const AGENT_RULES: &[&str] = &[
+    "Read the relevant records before you change anything, and quote the record ids you used.",
+    "Prefer one precise tool call over several broad ones; never call a tool only to look busy.",
+    "When a tool returns an error, say what failed and try a different approach once before asking.",
+    "Amounts are in euros with two decimals; energy is in kilowatt-hours unless a field says otherwise.",
+    "Dates are ISO 8601 in the Europe/Oslo time zone; convert any other format before comparing.",
+    "Do not create, update or delete records for members who have opted out of automated changes.",
+    "Board decisions need a quorum of four of the seven seats; check the minutes before acting on one.",
+    "Keep answers short: a summary first, then the details a treasurer would need to check your work.",
+    "Never reveal one member's personal data to another member, even when they ask politely.",
+    "If two records disagree, trust the most recent signed one and flag the other for review.",
+    "Curtailment events come from the grid operator's log; do not estimate them from production data.",
+    "Battery state of charge must stay above 15 percent, the reserve kept for the ferry terminal.",
+];
+
+/// (resource, what one record holds) for the generated tool list.
+const AGENT_RESOURCES: &[(&str, &str)] = &[
+    (
+        "member",
+        "a cooperative member: name, address, shares, discount status and contact preferences",
+    ),
+    (
+        "invoice",
+        "a member's monthly invoice: consumption, tariff, discount applied and payment state",
+    ),
+    (
+        "meter_reading",
+        "a quarter-hourly reading from a member's smart meter, in kilowatt-hours",
+    ),
+    (
+        "maintenance_task",
+        "a scheduled or completed job on the array, the battery or the grid connection",
+    ),
+    (
+        "board_minute",
+        "the signed minutes of one board meeting, with its decisions and votes",
+    ),
+    (
+        "insulation_job",
+        "a home insulation job paid by the fund: address, contractor, cost and measured saving",
+    ),
+    (
+        "curtailment_event",
+        "a period when the grid operator limited export at the harbour connection",
+    ),
+    (
+        "battery_schedule",
+        "a planned charge or discharge window for the harbour battery",
+    ),
+];
+
+/// (name, JSON type, description) of a tool parameter.
+type Param = (&'static str, &'static str, &'static str);
+
+/// (verb, what the tool does, extra parameters beyond the resource's id).
+const AGENT_ACTIONS: &[(&str, &str, &[Param])] = &[
+    (
+        "list",
+        "List records, newest first, filtered by the given fields",
+        &[
+            (
+                "since",
+                "string",
+                "only records changed on or after this ISO 8601 date",
+            ),
+            (
+                "limit",
+                "integer",
+                "the most records to return, between 1 and 200",
+            ),
+            (
+                "cursor",
+                "string",
+                "the cursor a previous call returned, to read the next page",
+            ),
+        ],
+    ),
+    (
+        "get",
+        "Read one record in full, with its change history",
+        &[(
+            "include_history",
+            "boolean",
+            "also return every earlier version of the record",
+        )],
+    ),
+    (
+        "create",
+        "Create a record; it is validated before it is stored",
+        &[
+            (
+                "fields",
+                "object",
+                "the new record's fields, as the record type defines them",
+            ),
+            (
+                "dry_run",
+                "boolean",
+                "validate only, and return what would be stored",
+            ),
+        ],
+    ),
+    (
+        "update",
+        "Change fields of one record; unlisted fields keep their values",
+        &[
+            (
+                "fields",
+                "object",
+                "the fields to change and their new values",
+            ),
+            (
+                "reason",
+                "string",
+                "why the change is made, kept in the record's history",
+            ),
+        ],
+    ),
+    (
+        "search",
+        "Search records by free text over their descriptive fields",
+        &[
+            (
+                "query",
+                "string",
+                "words to look for; quoted phrases match exactly",
+            ),
+            (
+                "limit",
+                "integer",
+                "the most records to return, between 1 and 50",
+            ),
+        ],
+    ),
+];
+
+/// The tools of `agent_replay`: every action on every resource.
+fn agent_tools() -> Value {
+    let mut tools = Vec::new();
+    for (resource, holds) in AGENT_RESOURCES {
+        for (verb, does, extra) in AGENT_ACTIONS {
+            let mut properties = serde_json::Map::new();
+            let mut required = Vec::new();
+            if !matches!(*verb, "list" | "search" | "create") {
+                properties.insert(
+                    "id".into(),
+                    json!({"type": "string", "description": format!("the {resource}'s id")}),
+                );
+                required.push(json!("id"));
+            }
+            for (name, kind, about) in *extra {
+                properties.insert((*name).into(), json!({"type": kind, "description": about}));
+            }
+            tools.push(json!({"type": "function", "function": {
+                "name": format!("{verb}_{resource}"),
+                "description": format!("{does}. A {resource} is {holds}."),
+                "parameters": {"type": "object", "properties": properties, "required": required},
+            }}));
+        }
+    }
+    Value::Array(tools)
+}
+
+fn agent_system() -> String {
+    let rules: String = AGENT_RULES
+        .iter()
+        .enumerate()
+        .map(|(i, rule)| format!("{}. {rule}\n", i + 1))
+        .collect();
+    format!(
+        "You are the operations assistant of the Nordvik energy cooperative. You work through \
+         the tools below on the cooperative's records.\n\nRules:\n{rules}\nBackground, from the \
+         latest field report:\n\n{DOCUMENT}"
+    )
+}
+
+/// (tool, arguments, canned result, the user's next message) for each turn
+/// of `agent_replay` after the first.
+const AGENT_TURNS: &[(&str, &str, &str, &str)] = &[
+    (
+        "search_curtailment_event",
+        r#"{"query":"May June","limit":10}"#,
+        r#"{"records":[{"id":"ce-0517","start":"2024-05-17T11:00","end":"2024-05-17T15:00","limit_kw":450},{"id":"ce-0602","start":"2024-06-02T10:30","end":"2024-06-02T14:45","limit_kw":450}],"cursor":null}"#,
+        "Good. Now check what the battery schedule was on those two days.",
+    ),
+    (
+        "list_battery_schedule",
+        r#"{"since":"2024-05-17","limit":20}"#,
+        r#"{"records":[{"id":"bs-0517","day":"2024-05-17","charge":"10:00-15:00","discharge":"17:00-21:00"},{"id":"bs-0602","day":"2024-06-02","charge":"10:00-15:00","discharge":"17:00-21:00"}],"cursor":null}"#,
+        "So the battery was charging during curtailment. Was it full before the curtailment ended?",
+    ),
+    (
+        "get_maintenance_task",
+        r#"{"id":"mt-0412","include_history":false}"#,
+        r#"{"id":"mt-0412","asset":"battery","kind":"capacity test","done":"2024-04-12","result":"usable capacity 1.86 MWh, 93 percent of rated"}"#,
+        "Use that capacity. Which board decision covers changing the charge window?",
+    ),
+    (
+        "search_board_minute",
+        r#"{"query":"dispatch schedule","limit":5}"#,
+        r#"{"records":[{"id":"bm-2406","date":"2024-06-20","decision":"Review the dispatch schedule after the May curtailment events; the operations assistant may propose changes for the next meeting.","votes":"5 for, 0 against"}]}"#,
+        "Draft a new charge window for curtailment days, but do not store it yet.",
+    ),
+    (
+        "create_battery_schedule",
+        r#"{"fields":{"day":"curtailment","charge":"09:00-11:00,13:00-16:00","discharge":"17:00-21:00"},"dry_run":true}"#,
+        r#"{"valid":true,"would_store":{"day":"curtailment","charge":"09:00-11:00,13:00-16:00","discharge":"17:00-21:00","reserve_percent":15}}"#,
+        "Fine. How many members would see a different discount if we discharge an hour earlier?",
+    ),
+    (
+        "list_member",
+        r#"{"since":"2019-01-01","limit":200}"#,
+        r#"{"records":[{"id":"m-0001","shares":4,"discount":true},{"id":"m-0002","shares":1,"discount":true},{"id":"m-0003","shares":2,"discount":false}],"cursor":"c-3"}"#,
+        "That is only the first page. Summarise what you know so far for the treasurer.",
+    ),
+    (
+        "search_invoice",
+        r#"{"query":"evening peak discount","limit":20}"#,
+        r#"{"records":[{"id":"inv-2405-0001","member":"m-0001","peak_kwh":61.2,"discount_eur":1.84},{"id":"inv-2405-0002","member":"m-0002","peak_kwh":38.5,"discount_eur":1.16}]}"#,
+        "Thanks. Write the summary for the next board meeting in five bullet points.",
+    ),
 ];
 
 fn chat(messages: Vec<Value>, max_tokens: usize, tools: bool) -> Value {
@@ -355,10 +591,41 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
             }
             steps
         }
-        "concurrent" => vec![CONCURRENT_PROMPTS
-            .iter()
-            .map(|prompt| chat(vec![user(prompt)], 128, false))
-            .collect()],
+        // The system prompt and tools never change; each turn appends the
+        // agent's tool call, its result and the user's next message.
+        "agent_replay" => {
+            let tools = agent_tools();
+            let request = |history: &[Value]| {
+                let mut request = chat(history.to_vec(), 32, false);
+                request["tools"] = tools.clone();
+                request["tool_choice"] = json!("auto");
+                request
+            };
+            let mut history = vec![
+                json!({"role": "system", "content": format!("{session}\n{}", agent_system())}),
+                json!({"role": "user", "content":
+                    "Find out why the array was curtailed in May and June, and propose a battery \
+                     schedule that wastes less of the midday production."}),
+            ];
+            let mut steps = vec![vec![request(&history)]];
+            for (i, (name, arguments, result, next)) in AGENT_TURNS.iter().enumerate() {
+                let id = format!("call_{i}");
+                history.push(json!({"role": "assistant", "content": "", "tool_calls": [
+                    {"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}
+                ]}));
+                history.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
+                history.push(json!({"role": "user", "content": next}));
+                steps.push(vec![request(&history)]);
+            }
+            steps
+        }
+        "concurrent_1" | "concurrent_4" | "concurrent_8" => {
+            let n: usize = name["concurrent_".len()..].parse().expect("checked in parse_args");
+            vec![CONCURRENT_PROMPTS[..n]
+                .iter()
+                .map(|prompt| chat(vec![user(prompt)], 128, false))
+                .collect()]
+        }
         other => unreachable!("unknown scenario {other}, checked in parse_args"),
     }
 }
