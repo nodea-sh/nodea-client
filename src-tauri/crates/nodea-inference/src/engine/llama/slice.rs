@@ -17,6 +17,11 @@
 //!   would keep only the last row.
 //! - The tail produces logits for the last row; the shared generation loop
 //!   samples them with the same sampler chain whole-model generation uses.
+//!
+//! A slice allocates one context, with its KV cache, at load and keeps it for
+//! as long as it is loaded, as a whole model does (`decoder.rs`). It lives on
+//! a thread of its own, which runs one request's stage at a time and clears
+//! the cache when the stage ends, however it ends.
 
 use llama_cpp_4::chat::ChatTemplates;
 use llama_cpp_4::context::params::LlamaContextParams;
@@ -30,8 +35,11 @@ use llama_cpp_4::sampling::LlamaSampler;
 use llama_cpp_4::token::LlamaToken;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 
 use super::backend;
 use super::chat::ChatInputs;
@@ -172,10 +180,15 @@ impl std::fmt::Display for SliceError {
 
 impl std::error::Error for SliceError {}
 
-/// A loaded range of a model. Cheap to open a `StageSession` from; holds no
-/// per-request state itself.
+/// A loaded range of a model, with the one context its stages run on.
 pub struct ModelSlice {
-    model: Arc<LlamaModel>,
+    core: Arc<SliceModel>,
+    stage: StageThread,
+}
+
+/// What a slice loaded: the model range and what a stage needs of it.
+pub(super) struct SliceModel {
+    model: LlamaModel,
     /// The chat templates, read from the GGUF header metadata (present on every
     /// slice, head or not, since they are not layer tensors). A head renders
     /// the prompt from these; a tail re-renders the same request for its parse
@@ -204,27 +217,182 @@ impl ModelSlice {
     }
 
     pub fn info(&self) -> &SliceInfo {
-        &self.info
+        &self.core.info
     }
 
-    /// Open a per-request stage: one llama context with its own KV cache.
-    /// `n_ctx` is clamped to the context this slice was loaded with.
+    /// Open a stage on a context of its own, apart from the slice's: for an
+    /// in-process chain, whose stages all run on one thread. `n_ctx` is
+    /// clamped to the context this slice was loaded with.
     pub fn open(&self, n_ctx: u32) -> Result<StageSession<'_>, SliceError> {
-        StageSession::new(self, n_ctx.min(self.n_ctx))
+        StageSession::new(&self.core, n_ctx.min(self.core.n_ctx))
+    }
+
+    /// The context this slice was loaded with, in tokens: the size of the
+    /// context its stages run on. `open` clamps to it.
+    pub fn n_ctx(&self) -> u32 {
+        self.core.n_ctx
+    }
+
+    /// What this slice takes in memory - its layers' weights, its KV cache
+    /// and compute buffers - in MB, measured once its context was allocated.
+    /// None when the measurement came back empty.
+    pub fn memory_mb(&self) -> Option<u32> {
+        Some(self.stage.memory_mb).filter(|&mb| mb > 0)
     }
 
     /// The slice's own model: vocabulary and tokenizer for a distributed tail.
     pub(super) fn model(&self) -> &LlamaModel {
-        &self.model
+        &self.core.model
     }
 
     pub(super) fn templates(&self) -> Option<&ChatTemplates> {
-        self.templates.as_ref()
+        self.core.templates.as_ref()
     }
 
-    /// The context this slice was loaded with; `open` clamps to it.
-    pub(super) fn n_ctx(&self) -> u32 {
-        self.n_ctx
+    /// Run `stage` on the slice's own context and wait for it. One request at
+    /// a time: while a stage runs, another is refused, never queued behind it
+    /// nor let onto the same cache. The cache is cleared when `stage` returns
+    /// or panics, so the next request starts from position 0.
+    pub(super) fn run<R, F>(&self, stage: F) -> Result<R, String>
+    where
+        R: Send,
+        F: for<'c> FnOnce(&mut StageSession<'c>) -> R + Send,
+    {
+        self.stage.run(stage)
+    }
+}
+
+/// A stage to run on a slice's context, its lifetime erased (see `run`).
+type Job = Box<dyn for<'c> FnOnce(&mut StageSession<'c>) + Send + 'static>;
+
+/// A job, and what the thread drops once the job is done and the cache
+/// cleared: its caller waits for that.
+struct Message {
+    job: Job,
+    done: mpsc::SyncSender<()>,
+}
+
+/// The thread that owns a slice's one context. llama.cpp contexts are not
+/// `Send` and borrow their model, so the context lives on its own thread,
+/// which runs stages one after another.
+struct StageThread {
+    jobs: Option<mpsc::Sender<Message>>,
+    thread: Option<JoinHandle<()>>,
+    /// Set while a stage runs.
+    busy: AtomicBool,
+    memory_mb: u32,
+}
+
+/// Clears `busy` when the stage that set it is done.
+struct Busy<'a>(&'a AtomicBool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl StageThread {
+    /// Start the thread and allocate the context on it. Fails, with nothing
+    /// left running, when the context cannot be allocated.
+    fn start(core: Arc<SliceModel>) -> Result<Self, SliceError> {
+        let (jobs, queue) = mpsc::channel::<Message>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, SliceError>>();
+        let thread = std::thread::Builder::new()
+            .name("nodea-stage".to_string())
+            .spawn(move || {
+                let mut session = match StageSession::new(&core, core.n_ctx) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let bytes: usize = session
+                    .ctx
+                    .memory_breakdown()
+                    .iter()
+                    .map(|e| e.total())
+                    .sum();
+                let _ = ready_tx.send(Ok(crate::memory::bytes_to_mb(bytes as u64)));
+                for Message { job, done } in queue {
+                    // A panicking stage must not take the slice down with it:
+                    // its caller sees no result, and the cache is cleared for
+                    // the next request as after any other.
+                    let _ = catch_unwind(AssertUnwindSafe(|| job(&mut session)));
+                    session.reset();
+                    drop(done);
+                }
+                // `session` (the context) drops here, before this thread's
+                // reference to the model it borrows.
+            })
+            .map_err(|e| SliceError::Load(format!("could not start the stage thread: {e}")))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(memory_mb)) => Ok(Self {
+                jobs: Some(jobs),
+                thread: Some(thread),
+                busy: AtomicBool::new(false),
+                memory_mb,
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(SliceError::Load(
+                    "the stage thread stopped while allocating the context".into(),
+                ))
+            }
+        }
+    }
+
+    fn run<R, F>(&self, stage: F) -> Result<R, String>
+    where
+        R: Send,
+        F: for<'c> FnOnce(&mut StageSession<'c>) -> R + Send,
+    {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err("this pool part is already serving another request".into());
+        }
+        let _busy = Busy(&self.busy);
+
+        let (result_tx, result_rx) = mpsc::sync_channel::<R>(1);
+        let job: Box<dyn for<'c> FnOnce(&mut StageSession<'c>) + Send + '_> =
+            Box::new(move |session: &mut StageSession<'_>| {
+                let _ = result_tx.send(stage(session));
+            });
+        // SAFETY: only the lifetime of what `stage` borrows is erased. This
+        // call does not return until the thread has dropped the job (run or
+        // not) together with `done`, so nothing the job borrows is used after
+        // it returns. If the job never reaches the thread, the failed send
+        // hands it back and it drops here.
+        let job: Job = unsafe { std::mem::transmute(job) };
+        let (done, finished) = mpsc::sync_channel::<()>(0);
+        let jobs = self.jobs.as_ref().ok_or("the stage thread has stopped")?;
+        jobs.send(Message { job, done })
+            .map_err(|_| "the stage thread has stopped".to_string())?;
+        // Returns once `done` is dropped: after the job and the cache clear.
+        let _ = finished.recv();
+        result_rx
+            .try_recv()
+            .map_err(|_| "the stage panicked".to_string())
+    }
+}
+
+impl Drop for StageThread {
+    /// Free the context before the model: closing the queue ends the thread
+    /// once any running stage is done.
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -270,8 +438,8 @@ fn load_blocking(
     let model = LlamaModel::load_from_file(backend, path, &params)
         .map_err(|e| load_error(e.to_string()))?;
 
-    // A slice is not fitted (pools keep a fixed context): a
-    // `Fit` loads at its floor.
+    // A slice is not fitted (the backend plans a pool's context): a `Fit`
+    // loads at its floor.
     let n_ctx = super::context_fit::clamp_to_trained(opts.n_ctx.floor(), model.n_ctx_train());
 
     let role = role_of(range.start, end, n_layer_all);
@@ -287,13 +455,17 @@ fn load_blocking(
     // it; building it here is cheap and keeps `prepare` a pure session call.
     let templates = ChatTemplates::from_model(&model, None).ok();
     let context = ContextSettings::new(&model, &opts);
-    Ok(ModelSlice {
-        model: Arc::new(model),
+    let core = Arc::new(SliceModel {
+        model,
         templates,
         info,
         n_ctx,
         context,
-    })
+    });
+    // The context is allocated here, not per request, so a load that cannot
+    // hold it fails now rather than on the first request.
+    let stage = StageThread::start(core.clone())?;
+    Ok(ModelSlice { core, stage })
 }
 
 fn load_error(fallback: String) -> SliceError {
@@ -313,11 +485,11 @@ fn role_of(start: u32, end: u32, n_layer_all: u32) -> StageRole {
     }
 }
 
-/// One request's stage: a llama context over the slice's layers, holding this
-/// stage's KV cache. The head forwards tokens, a middle forwards hidden states
-/// to hidden states, the tail forwards hidden states to logits.
+/// A stage: a llama context over the slice's layers, holding this stage's KV
+/// cache. The head forwards tokens, a middle forwards hidden states to hidden
+/// states, the tail forwards hidden states to logits.
 pub struct StageSession<'s> {
-    slice: &'s ModelSlice,
+    slice: &'s SliceModel,
     /// Freed in `Drop`, after the context, so llama.cpp cannot call back into
     /// it. `None` on a tail stage, which captures nothing.
     capture: Option<*mut TensorCapture>,
@@ -341,7 +513,7 @@ impl Drop for StageSession<'_> {
 }
 
 impl<'s> StageSession<'s> {
-    fn new(slice: &'s ModelSlice, n_ctx: u32) -> Result<Self, SliceError> {
+    fn new(slice: &'s SliceModel, n_ctx: u32) -> Result<Self, SliceError> {
         let is_tail = matches!(slice.info.role, StageRole::Tail | StageRole::Whole);
         // The tensor to capture is this slice's last layer, which the fork
         // renumbers to `n_layer() - 1`.
@@ -389,6 +561,14 @@ impl<'s> StageSession<'s> {
 
     pub fn info(&self) -> &SliceInfo {
         &self.slice.info
+    }
+
+    /// Forget the request this stage ran: an empty KV cache, so the next one
+    /// starts from position 0 with no stale cells.
+    fn reset(&mut self) {
+        self.ctx.clear_kv_cache();
+        self.clear_capture();
+        self.last_output_row = 0;
     }
 
     /// A tail stage's context, so the shared generation loop can sample and
@@ -627,7 +807,7 @@ where
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let task = tokio::task::spawn_blocking(move || -> Result<_, GenerationError> {
-        let n_ctx = n_ctx.min(slices[0].n_ctx);
+        let n_ctx = n_ctx.min(slices[0].n_ctx());
         let mut stages = Vec::with_capacity(slices.len());
         for slice in &slices {
             stages.push(slice.open(n_ctx).map_err(|e| e.to_string())?);
@@ -639,16 +819,16 @@ where
             .as_tokens();
 
         let tail = slices.last().unwrap();
-        let params = inputs.apply_params(tail.model.add_bos_token(), tail.model.add_eos_token());
+        let params =
+            inputs.apply_params(tail.model().add_bos_token(), tail.model().add_eos_token());
         let applied = tail
-            .templates
-            .as_ref()
+            .templates()
             .ok_or_else(|| "the tail slice has no usable chat template".to_string())?
             .apply(&params)
             .map_err(|e| format!("the chat template could not render this request: {e}"))?;
 
         super::generate::run_stages(
-            &tail.model,
+            tail.model(),
             stages,
             &inputs,
             applied,

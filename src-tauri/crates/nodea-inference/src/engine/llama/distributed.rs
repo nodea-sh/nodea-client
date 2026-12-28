@@ -15,6 +15,9 @@
 //!
 //! Every stage checks that each input is at the position it expects, so a relay
 //! that drops or repeats a message fails the request instead of corrupting it.
+//!
+//! Each driver runs on the slice's own context (`ModelSlice::run`): one
+//! request at a time, its KV cache cleared when the request ends.
 
 use super::chat::ChatInputs;
 use super::generate::{check_fits, run_pooled, Plan};
@@ -101,18 +104,14 @@ impl<T: StageLink + ?Sized> StageLink for Box<T> {
     }
 }
 
-fn open_as<'s>(
-    slice: &'s ModelSlice,
-    n_ctx: u32,
-    role: StageRole,
-) -> Result<StageSession<'s>, String> {
+fn check_role(slice: &ModelSlice, role: StageRole) -> Result<(), String> {
     if slice.info().role != role {
         return Err(format!(
             "this device holds a {:?} slice, not a {role:?}",
             slice.info().role
         ));
     }
-    slice.open(n_ctx).map_err(|e| e.to_string())
+    Ok(())
 }
 
 fn hidden_of(out: StageOutput) -> Result<Hidden, String> {
@@ -138,9 +137,20 @@ pub fn run_head(
     turns: &[ChatTurn],
     options: &GenerationOptions,
     n_ctx: u32,
-    link: &mut dyn StageLink,
+    link: &mut (dyn StageLink + Send),
 ) -> Result<(), GenerationError> {
-    let mut stage = open_as(slice, n_ctx, StageRole::Head)?;
+    check_role(slice, StageRole::Head)?;
+    slice.run(|stage| head(stage, slice, turns, options, n_ctx, link))?
+}
+
+fn head(
+    stage: &mut StageSession<'_>,
+    slice: &ModelSlice,
+    turns: &[ChatTurn],
+    options: &GenerationOptions,
+    n_ctx: u32,
+    link: &mut (dyn StageLink + Send),
+) -> Result<(), GenerationError> {
     let prompt = stage
         .prepare(turns, options)
         .map_err(|e| e.to_string())?
@@ -204,8 +214,18 @@ pub fn run_head(
 }
 
 /// Run a middle stage of one request until the link ends it. Blocking.
-pub fn run_middle(slice: &ModelSlice, n_ctx: u32, link: &mut dyn StageLink) -> Result<(), String> {
-    let mut stage = open_as(slice, n_ctx, StageRole::Middle)?;
+/// `n_ctx` is unused: a middle checks no prompt length, and its context is
+/// the slice's own.
+pub fn run_middle(
+    slice: &ModelSlice,
+    _n_ctx: u32,
+    link: &mut (dyn StageLink + Send),
+) -> Result<(), String> {
+    check_role(slice, StageRole::Middle)?;
+    slice.run(|stage| middle(stage, link))?
+}
+
+fn middle(stage: &mut StageSession<'_>, link: &mut (dyn StageLink + Send)) -> Result<(), String> {
     let mut pos = 0u32;
     loop {
         match link.recv()? {
@@ -246,14 +266,14 @@ pub fn run_middle(slice: &ModelSlice, n_ctx: u32, link: &mut dyn StageLink) -> R
 
 /// The tail as the decode loop's logits source: each forward's input comes
 /// from the relay, and each sampled token goes back to the head.
-struct RemoteTail<'s, 'l> {
-    stage: StageSession<'s>,
-    link: &'l mut dyn StageLink,
+struct RemoteTail<'a, 's, 'l> {
+    stage: &'a mut StageSession<'s>,
+    link: &'l mut (dyn StageLink + Send),
     step: u32,
     pos: u32,
 }
 
-impl RemoteTail<'_, '_> {
+impl RemoteTail<'_, '_, '_> {
     /// Forward the next input, which must be hidden states for `self.step` at
     /// `self.pos`. Returns whether it was the step's last chunk.
     fn pull(&mut self) -> Result<bool, String> {
@@ -287,7 +307,7 @@ impl RemoteTail<'_, '_> {
     }
 }
 
-impl LogitsSource for RemoteTail<'_, '_> {
+impl LogitsSource for RemoteTail<'_, '_, '_> {
     fn prefill(&mut self, prompt: &[LlamaToken]) -> Result<(), String> {
         self.step = 1;
         while !self.pull()? {}
@@ -337,7 +357,7 @@ fn run_tail(
     options: &GenerationOptions,
     n_ctx: u32,
     cancel: &CancellationToken,
-    link: &mut dyn StageLink,
+    link: &mut (dyn StageLink + Send),
     tx: &tokio::sync::mpsc::Sender<TokenUpdate>,
 ) -> Result<GenerationOutcome, GenerationError> {
     if options.n.unwrap_or(1) > 1 {
@@ -345,8 +365,22 @@ fn run_tail(
             "n > 1 is not supported for a pooled model",
         ));
     }
+    check_role(slice, StageRole::Tail)?;
+    slice.run(|stage| tail(stage, slice, turns, options, n_ctx, cancel, link, tx))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tail(
+    stage: &mut StageSession<'_>,
+    slice: &ModelSlice,
+    turns: &[ChatTurn],
+    options: &GenerationOptions,
+    n_ctx: u32,
+    cancel: &CancellationToken,
+    link: &mut (dyn StageLink + Send),
+    tx: &tokio::sync::mpsc::Sender<TokenUpdate>,
+) -> Result<GenerationOutcome, GenerationError> {
     let n_ctx = n_ctx.min(slice.n_ctx());
-    let stage = open_as(slice, n_ctx, StageRole::Tail)?;
 
     // The tail renders the request itself, for its grammar/stop/parse state and
     // to check the head's prompt length (§8.3).
