@@ -42,6 +42,9 @@ case "$GPU" in
     ;;
 esac
 
+mkdir -p "$OUTDIR"
+OUTDIR=$(cd "$OUTDIR" && pwd)
+
 cd "$REPO/src-tauri"
 cargo build --release --locked --target "$TARGET" -p nodea-node --bin nodea-node --features "$GPU"
 BINARY="$REPO/src-tauri/target/$TARGET/release/nodea-node"

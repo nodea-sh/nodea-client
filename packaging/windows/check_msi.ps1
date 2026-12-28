@@ -75,7 +75,12 @@ if ($policy.UserEmail -ne 'ci@example.com') { Fail 'UserEmail was not written' }
 $run = (Get-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run').Nodea
 Write-Host "Run value: $run"
 if ($run -notlike '*Nodea.exe" --autostart') { Fail 'the Run value is missing or wrong' }
-if (Select-String -Path $log -Pattern $token -SimpleMatch -Quiet) { Fail 'the enrollment token is in the installer log' }
+$leaks = @(Select-String -Path $log -Pattern $token -SimpleMatch)
+if ($leaks.Count -gt 0) {
+  # Where, with the token masked.
+  $leaks | ForEach-Object { Write-Host ($_.Line.Replace($token, '<TOKEN>')) }
+  Fail 'the enrollment token is in the installer log'
+}
 Write-Host 'Install: OK (the token is not in the log)'
 
 $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/x', "`"$Msi`"", '/qn')

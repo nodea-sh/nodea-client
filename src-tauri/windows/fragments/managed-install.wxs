@@ -25,6 +25,13 @@
         Name="EnrollmentToken" Type="raw" Win64="yes" />
     </Property>
 
+    <!-- The installer logs each registry value it writes with this
+         template, whose default ends in "Value: [3]": that would put the
+         token in the log, hidden property or not. -->
+    <UI>
+      <ProgressText Action="WriteRegistryValues" Template="Key: [1], Name: [2]">Writing system registry values</ProgressText>
+    </UI>
+
     <ComponentGroup Id="NodeaManagedInstall" Directory="INSTALLDIR">
       <Component Id="NodeaManagedEnrollmentToken" Guid="0d92f952-7963-4e98-a845-ccc372f994da" Permanent="yes" Win64="yes">
         <Condition>ENROLLMENT_TOKEN</Condition>
