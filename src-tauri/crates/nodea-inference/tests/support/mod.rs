@@ -957,6 +957,8 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_lanes::a_full_queue_is_answered_overloaded_with_when_to_retry",
             "contract_lanes::each_lane_keeps_its_own_conversation",
             "contract_lanes::a_request_whose_cells_are_not_free_waits_and_then_runs",
+            "contract_lanes::a_prefix_held_by_a_running_request_is_shared",
+            "contract_lanes::shared_cells_are_counted_once",
         ],
     ),
     (

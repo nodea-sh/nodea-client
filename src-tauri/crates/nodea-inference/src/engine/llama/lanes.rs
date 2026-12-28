@@ -15,6 +15,11 @@
 //! whole-batch start with its prompt. While other requests run, a cache
 //! unused for `IDLE_CACHE` is emptied: decoding reads past every cached
 //! conversation's cells.
+//! When a running lane holds a longer whole-batch start, the new lane
+//! shares those cells instead (its sequence is added to them, no data
+//! moves), and a request whose start a running lane is still prefilling
+//! waits for it at the front of the queue. A shared cell counts once
+//! towards the pool.
 //!
 //! A request reserves the cells it may need before it starts: its prompt and
 //! its `max_tokens`. One that sets no `max_tokens` reserves a fair share and
@@ -107,6 +112,20 @@ pub(super) struct Request {
     pub(super) queued: Instant,
 }
 
+/// Where a request starts: on `lane`, keeping `keep` tokens of its cache,
+/// or sharing the first tokens of another lane's (`borrow`).
+struct Start {
+    lane: usize,
+    keep: usize,
+    borrow: Option<(usize, usize)>,
+}
+
+impl Start {
+    fn reused(&self) -> usize {
+        self.borrow.map_or(self.keep, |(_, len)| len)
+    }
+}
+
 /// One sequence of the context.
 struct Lane {
     seq: i32,
@@ -119,6 +138,9 @@ struct Lane {
     used_at: u64,
     /// When it last finished a request, for `IDLE_CACHE`.
     idle_since: Instant,
+    /// The lane whose cells this one shares, and for how many tokens from
+    /// position 0: those cells are counted under that lane.
+    borrow: Option<(usize, usize)>,
     active: Option<Active>,
 }
 
@@ -202,6 +224,7 @@ impl<'m> Scheduler<'m> {
                     whole_batches: 0,
                     used_at: 0,
                     idle_since: Instant::now(),
+                    borrow: None,
                     active: None,
                 })
                 .collect(),
@@ -272,6 +295,7 @@ impl<'m> Scheduler<'m> {
             for lane in &mut self.lanes {
                 lane.cached.clear();
                 lane.whole_batches = 0;
+                lane.borrow = None;
             }
         }
         self.publish();
@@ -342,16 +366,24 @@ impl<'m> Scheduler<'m> {
     fn admit(&mut self) {
         while let Some(front) = self.queue.front() {
             let prompt = front.plan.prompt();
-            let Some(lane) = self.pick_lane(prompt) else {
+            let Some(start) = self.pick_lane(prompt) else {
                 return;
             };
-            let keep = self.keepable(lane, prompt);
+            if self.prefilling_more_of(prompt, start.reused()) {
+                return;
+            }
             let need = reservation(&front.plan, self.n_ctx, self.lanes.len());
-            if !self.make_room(lane, need) {
+            let shared = start.borrow.map_or(0, |(_, len)| len);
+            let lender = start.borrow.map(|(lender, _)| lender);
+            if !self.make_room(start.lane, start.keep, need.saturating_sub(shared), lender) {
                 return;
             }
             let req = self.queue.pop_front().expect("front was Some");
-            let keep = self.cut(lane, keep);
+            let lane = start.lane;
+            let keep = match start.borrow {
+                Some((lender, len)) => self.share(lender, lane, len),
+                None => self.cut(lane, start.keep),
+            };
             match ChoiceRun::new(&self.inner.model, &req.plan, 0) {
                 Ok(run) => {
                     let tally = Tally::with_cached(keep);
@@ -373,17 +405,75 @@ impl<'m> Scheduler<'m> {
         }
     }
 
-    /// The idle lane whose cache shares the longest whole-batch start with
-    /// `prompt`; ties go to the one used least recently.
-    fn pick_lane(&self, prompt: &[LlamaToken]) -> Option<usize> {
-        (0..self.lanes.len())
-            .filter(|&i| self.lanes[i].active.is_none())
-            .max_by_key(|&i| {
-                (
-                    self.keepable(i, prompt),
-                    std::cmp::Reverse(self.lanes[i].used_at),
-                )
+    /// Where `prompt` starts: the idle lane whose cache shares the longest
+    /// whole-batch start with it (ties to the one used least recently), or,
+    /// when a running lane shares a longer one, an idle lane to share it
+    /// on (an empty one first, then the one used least recently).
+    fn pick_lane(&self, prompt: &[LlamaToken]) -> Option<Start> {
+        let idle = || (0..self.lanes.len()).filter(move |&i| self.lanes[i].active.is_none());
+        let lane = idle().max_by_key(|&i| {
+            (
+                self.keepable(i, prompt),
+                std::cmp::Reverse(self.lanes[i].used_at),
+            )
+        })?;
+        let keep = self.keepable(lane, prompt);
+        let running = (0..self.lanes.len())
+            .filter(|&i| self.lanes[i].active.is_some())
+            .map(|i| (i, self.keepable(i, prompt)))
+            .max_by_key(|&(_, len)| len)
+            .filter(|&(_, len)| len > keep);
+        Some(match running {
+            Some(borrow) => Start {
+                lane: idle()
+                    .min_by_key(|&i| (!self.lanes[i].cached.is_empty(), self.lanes[i].used_at))
+                    .expect("an idle lane"),
+                keep: 0,
+                borrow: Some(borrow),
+            },
+            None => Start {
+                lane,
+                keep,
+                borrow: None,
+            },
+        })
+    }
+
+    /// Whether a running lane still prefilling its prompt will compute more
+    /// whole batches of `prompt`'s start than `reused`: the request then
+    /// waits to share them.
+    fn prefilling_more_of(&self, prompt: &[LlamaToken], reused: usize) -> bool {
+        self.reusable
+            && self.lanes.iter().any(|lane| {
+                let Some(active) = &lane.active else {
+                    return false;
+                };
+                let theirs = active.req.plan.prompt();
+                let whole = theirs.len() / N_BATCH as usize * N_BATCH as usize;
+                matches!(active.state, State::Prefill(_))
+                    && reusable_prefix(theirs, whole, prompt) > reused
             })
+    }
+
+    /// Give `lane` the cells `lender` holds for its first `len` tokens.
+    /// Returns how many it now holds: nothing when they cannot be shared.
+    fn share(&mut self, lender: usize, lane: usize, len: usize) -> usize {
+        self.forget(lane);
+        let (from, to) = (self.lanes[lender].seq, self.lanes[lane].seq);
+        if self
+            .ctx
+            .copy_kv_cache_seq(from, to, Some(0), Some(len as u32))
+            .is_err()
+        {
+            return 0;
+        }
+        eprintln!("Lane {lane} shares {len} prompt tokens from lane {lender}");
+        let cached = self.lanes[lender].cached[..len].to_vec();
+        let state = &mut self.lanes[lane];
+        state.cached = cached;
+        state.whole_batches = len;
+        state.borrow = Some((lender, len));
+        len
     }
 
     fn keepable(&self, lane: usize, prompt: &[LlamaToken]) -> usize {
@@ -394,25 +484,59 @@ impl<'m> Scheduler<'m> {
         reusable_prefix(&lane.cached, lane.whole_batches, prompt)
     }
 
-    /// Free cells for `need` on `lane` by emptying other idle lanes' caches,
-    /// least recently used first. False when running requests hold too much.
-    fn make_room(&mut self, lane: usize, need: usize) -> bool {
+    /// Free cells for `need` on `lane`, which keeps its first `kept` tokens,
+    /// by emptying other idle lanes' caches (never `lender`'s), least
+    /// recently used first. False when running
+    /// requests hold too much.
+    fn make_room(&mut self, lane: usize, kept: usize, need: usize, lender: Option<usize>) -> bool {
         loop {
-            let others: usize = (0..self.lanes.len())
-                .filter(|&i| i != lane)
-                .map(|i| self.lanes[i].held())
-                .sum();
-            if others + need <= self.n_ctx {
+            if self.used(Some((lane, kept))) + need <= self.n_ctx {
                 return true;
             }
             let victim = (0..self.lanes.len())
                 .filter(|&i| {
-                    i != lane && self.lanes[i].active.is_none() && !self.lanes[i].cached.is_empty()
+                    i != lane
+                        && Some(i) != lender
+                        && self.lanes[i].active.is_none()
+                        && !self.lanes[i].cached.is_empty()
                 })
                 .min_by_key(|&i| self.lanes[i].used_at);
             match victim {
                 Some(i) => self.forget(i),
                 None => return false,
+            }
+        }
+    }
+
+    /// Cells the lanes hold or may grow to hold, a cell several share
+    /// counted once. With `skip` as (lane, kept), that lane is left out and
+    /// will keep only its first `kept` tokens' cells.
+    fn used(&self, skip: Option<(usize, usize)>) -> usize {
+        (0..self.lanes.len())
+            .filter(|&i| skip.is_none_or(|(lane, _)| lane != i))
+            .map(|i| {
+                let lane = &self.lanes[i];
+                let shared = match (lane.borrow, skip) {
+                    (Some((lender, len)), Some((skipped, kept))) if lender == skipped => {
+                        len.min(kept)
+                    }
+                    (Some((_, len)), _) => len,
+                    (None, _) => 0,
+                };
+                lane.held().saturating_sub(shared)
+            })
+            .sum()
+    }
+
+    /// `lane` now holds only its first `len` tokens: what it and the lanes
+    /// sharing its cells share shrinks to that.
+    fn shrink_borrows(&mut self, lane: usize, len: usize) {
+        for (i, state) in self.lanes.iter_mut().enumerate() {
+            if let Some((lender, shared)) = state.borrow {
+                if i == lane || lender == lane {
+                    let shared = shared.min(len);
+                    state.borrow = (shared > 0).then_some((lender, shared));
+                }
             }
         }
     }
@@ -432,6 +556,7 @@ impl<'m> Scheduler<'m> {
             self.forget(lane);
             return 0;
         }
+        self.shrink_borrows(lane, keep);
         let lane = &mut self.lanes[lane];
         lane.cached.truncate(keep);
         lane.whole_batches = keep;
@@ -443,6 +568,7 @@ impl<'m> Scheduler<'m> {
     fn forget(&mut self, lane: usize) {
         let seq = self.lanes[lane].seq as u32;
         let _ = self.ctx.clear_kv_cache_seq(Some(seq), None, None);
+        self.shrink_borrows(lane, 0);
         let lane = &mut self.lanes[lane];
         lane.cached.clear();
         lane.whole_batches = 0;
@@ -576,8 +702,7 @@ impl<'m> Scheduler<'m> {
         if len < reserved {
             return true;
         }
-        let held: usize = self.lanes.iter().map(Lane::held).sum();
-        if held < self.n_ctx {
+        if self.used(None) < self.n_ctx {
             self.lanes[lane].active.as_mut().expect("running").reserved = reserved + 1;
             return true;
         }

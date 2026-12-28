@@ -315,3 +315,114 @@ fn a_hybrid_model_serves_several_requests() {
     }
     assert!(overlapped, "the requests ran one after another");
 }
+
+/// A system prompt of some 2,300 tokens, then `question`. With `endless`
+/// the end tokens are banned, so the request runs to `max_tokens`.
+fn agent(question: &str, max_tokens: u32, endless: bool) -> ChatCompletionRequest {
+    let system = "You are a careful assistant on a ship. Answer briefly. ".repeat(190);
+    let bias = if endless {
+        r#","logit_bias":{"0":-100,"1":-100,"2":-100}"#
+    } else {
+        ""
+    };
+    req(&format!(
+        r#"{{"messages":[{{"role":"system","content":"{system}"}},{{"role":"user","content":"{question}"}}],"max_tokens":{max_tokens},"temperature":0{bias}}}"#
+    ))
+}
+
+fn cached(run: &Run) -> u32 {
+    run.usage().cached_tokens.unwrap_or(0)
+}
+
+/// Phase 5: a request sent with another that has the same long start
+/// waits for its prefill, then shares its cells while it runs; the answer
+/// is the one it gives alone.
+#[test]
+fn a_prefix_held_by_a_running_request_is_shared() {
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: nodea_inference::ContextSize::Fixed(16_384),
+                lanes: Some(2),
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap();
+    // One token: sampled from the prompt alone, never from a decode batch
+    // shared with the other request.
+    let second = agent("Name one sea.", 1, false);
+    let reqs = vec![agent("Describe the ship.", 200, true), second.clone()];
+
+    let (runs, overlapped) = run_recording(&model, &reqs);
+
+    for (req, run) in reqs.iter().zip(&runs) {
+        assert_invariants(req, run);
+        assert!(run.error().is_none(), "{:?}", run.error());
+    }
+    assert!(overlapped, "the requests ran one after another");
+    assert!(
+        cached(&runs[1]) >= 1536,
+        "the second reused {} tokens",
+        cached(&runs[1])
+    );
+    assert_eq!(runs[1].text(0), run(&model, &second).text(0));
+}
+
+/// Phase 5: a cell two lanes share counts once, so two requests with the
+/// same long start run together in a pool that cannot hold two copies.
+#[test]
+fn shared_cells_are_counted_once() {
+    let Some(model) = load("smoke", 2) else {
+        return;
+    };
+    // Some 2,300 + 300 and 2,300 + 4 tokens: over the 4,096 cells twice,
+    // within them once the 2,048-token start is shared.
+    let reqs = vec![
+        agent("Describe the ship.", 300, true),
+        agent("Name one sea.", 4, false),
+    ];
+
+    let (runs, overlapped) = run_recording(&model, &reqs);
+
+    for (req, run) in reqs.iter().zip(&runs) {
+        assert_invariants(req, run);
+        assert!(run.error().is_none(), "{:?}", run.error());
+    }
+    assert!(cached(&runs[1]) >= 1536, "reused {}", cached(&runs[1]));
+    assert!(overlapped, "the second waited for cells it shares");
+}
+
+/// Phase 5 (Q3): a hybrid model's state cannot be cut back, so it never
+/// shares a prefix.
+#[test]
+fn a_hybrid_model_never_shares_a_prefix() {
+    let Some(path) = model_path("lfm2") else {
+        return;
+    };
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: nodea_inference::ContextSize::Fixed(16_384),
+                lanes: Some(2),
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap();
+    let reqs = vec![
+        agent("Describe the ship.", 8, false),
+        agent("Name one sea.", 4, false),
+    ];
+
+    let (runs, _) = run_recording(&model, &reqs);
+
+    for (req, run) in reqs.iter().zip(&runs) {
+        assert_invariants(req, run);
+        assert!(run.error().is_none(), "{:?}", run.error());
+        assert_eq!(cached(run), 0);
+    }
+}
