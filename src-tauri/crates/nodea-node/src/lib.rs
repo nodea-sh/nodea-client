@@ -7,6 +7,7 @@ pub mod data_dir;
 pub mod direct;
 pub mod download_rate;
 pub mod embed_direct;
+pub mod enroll;
 pub mod generations;
 pub mod infer;
 pub mod leases;

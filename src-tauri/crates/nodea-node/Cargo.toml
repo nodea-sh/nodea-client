@@ -37,6 +37,9 @@ reqwest = { version = "0.11", features = ["json"] }
 # the TOML file on Linux and in tests. Both already in the tree through Tauri.
 plist = "1"
 toml = "0.9"
+# JWS/JWT encoding for enrollment proofs and assertions (src/enroll.rs); the
+# version nodea-p2p already uses.
+base64 = "0.22"
 
 # llama.cpp on Apple's GPU, as in the app.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -58,6 +61,9 @@ tokio = { version = "1", features = ["test-util"] }
 reqwest = { version = "0.11", default-features = false, features = ["json", "stream"] }
 # Decodes base64 embeddings in the local endpoint tests.
 base64 = "0.22"
+# An ES256 verifier independent of ring, which signs: checks that enrollment
+# proofs and assertions verify as standard JWS (src/enroll.rs tests).
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
 # setrlimit for the test that loads a pool part under a memory limit
 # (tests/pool_context_tests.rs); already in the tree.
