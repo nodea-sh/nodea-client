@@ -137,7 +137,20 @@ async fn refresh_tray(state: &AppState, app_handle: &tauri::AppHandle) {
 
     // A checkbox-style item (native checkmark), not a text swap - "Sharing"
     // stays put, checked means currently serving.
-    let _ = items.toggle_sharing.set_checked(label == "Serving");
+    let serving = label == "Serving";
+    let _ = items.toggle_sharing.set_checked(serving);
+    // A managed policy may forbid pausing: the item can still resume.
+    let _ = items
+        .toggle_sharing
+        .set_enabled(!serving || pause_allowed(state));
+}
+
+/// False on a managed device whose policy forbids pausing.
+fn pause_allowed(state: &AppState) -> bool {
+    state
+        .credential
+        .device()
+        .is_none_or(|device| device.config.allow_pause)
 }
 
 /// What a click on the tray's Sharing item does.
@@ -178,7 +191,13 @@ fn handle_menu_event(app_handle: &tauri::AppHandle, event: MenuEvent) {
                     (tray_status_label(&connection, &model) == "Serving", in_pool)
                 };
 
-                match tray_toggle_action(currently_serving, in_pool) {
+                let action = tray_toggle_action(currently_serving, in_pool);
+                if action != TrayToggle::Resume && !pause_allowed(&app_handle.state::<AppState>()) {
+                    // Put back the checkmark the click flipped.
+                    refresh_tray(&app_handle.state::<AppState>(), &app_handle).await;
+                    return;
+                }
+                match action {
                     TrayToggle::AskToPause => {
                         // US-066: a pool member's pause needs the app's
                         // confirmation dialog, whose confirm drains first
