@@ -3,6 +3,7 @@
 
 import type { PoolView } from './api'
 import { demoSearch } from '@/lib/demoSearch'
+import { demoManagedStatus } from '@/lib/managed'
 
 interface ConnectionStatus {
   type: 'Disconnected' | 'Connecting' | 'Connected' | 'Error' | 'Refused'
@@ -299,6 +300,13 @@ export const mockInvoke = async <T>(command: string, args?: any): Promise<T> => 
     case 'quit_app':
       console.log(`[Mock Tauri] ${command}`)
       return undefined as unknown as T
+
+    // Managed mode via ?managed=<state> (src/lib/managed.ts).
+    case 'managed_status':
+      return demoManagedStatus() as unknown as T
+
+    case 'device_access_token':
+      return (demoManagedStatus().mode === 'managed' ? 'demo-device-token' : null) as unknown as T
 
     case 'get_model_cache_info':
       return {

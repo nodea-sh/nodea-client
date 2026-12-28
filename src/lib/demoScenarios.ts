@@ -18,6 +18,13 @@ export const SCENARIOS: DemoScenario[] = [
   { id: 'model-failed', group: 'Needs you', label: 'Model failed', params: 'phase=stalled&p2p=on' },
   { id: 'deactivated', group: 'Needs you', label: 'Account deactivated', params: 'phase=refused' },
   { id: 'no-models', group: 'Needs you', label: 'No models yet', params: 'phase=connecting&models=none' },
+  { id: 'managed', group: 'Managed device', label: 'Active', params: 'managed=active&phase=serving&p2p=on&peers=2&localApi=on' },
+  { id: 'managed-locked', group: 'Managed device', label: 'Active · no pause, no self-update', params: 'managed=active&phase=serving&allowPause=false&selfUpdate=false&p2p=on&peers=2' },
+  { id: 'managed-enrolling', group: 'Managed device', label: 'Enrolling', params: 'managed=enrolling' },
+  { id: 'managed-pending', group: 'Managed device', label: 'Waiting for approval', params: 'managed=pending' },
+  { id: 'managed-capacity', group: 'Managed device', label: 'Waiting for capacity', params: 'managed=waiting_for_capacity' },
+  { id: 'managed-config-error', group: 'Managed device', label: 'Configuration error', params: 'managed=config_error' },
+  { id: 'managed-revoked', group: 'Managed device', label: 'Removed', params: 'managed=revoked' },
 ]
 
 export const IS_ARTIFACT = import.meta.env.VITE_ARTIFACT === '1'

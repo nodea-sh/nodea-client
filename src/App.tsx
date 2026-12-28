@@ -2,7 +2,7 @@ import { BrowserRouter, MemoryRouter, Routes, Route, Navigate, useLocation } fro
 import { artifactRoute, IS_ARTIFACT } from './lib/demoScenarios'
 import { Toaster } from './components/ui/sonner'
 import { AuthProvider } from './contexts/AuthContext'
-import { ProtectedRoute } from './components/ProtectedRoute'
+import { ProtectedRoute, UserOnly } from './components/ProtectedRoute'
 import { DeepLinkListener } from './components/DeepLinkListener'
 import { AppLayout } from './components/layout/AppLayout'
 import { LoginPage } from './pages/LoginPage'
@@ -43,26 +43,30 @@ function App() {
       <Router>
         <DeepLinkListener />
         <Routes>
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
-          <Route path="/reset-password/:token" element={<ResetPasswordPage />} />
-          <Route path="/signup" element={<SignupPage />} />
-          <Route path="/confirm-email/:token" element={<ConfirmEmailPage />} />
-          <Route path="/invitation/:token" element={<AcceptInvitationPage />} />
+          <Route path="/login" element={<UserOnly><LoginPage /></UserOnly>} />
+          <Route path="/forgot-password" element={<UserOnly><ForgotPasswordPage /></UserOnly>} />
+          <Route path="/reset-password/:token" element={<UserOnly><ResetPasswordPage /></UserOnly>} />
+          <Route path="/signup" element={<UserOnly><SignupPage /></UserOnly>} />
+          <Route path="/confirm-email/:token" element={<UserOnly><ConfirmEmailPage /></UserOnly>} />
+          <Route path="/invitation/:token" element={<UserOnly><AcceptInvitationPage /></UserOnly>} />
           <Route
             path="/onboarding"
             element={
-              <ProtectedRoute>
-                <OnboardingPage />
-              </ProtectedRoute>
+              <UserOnly>
+                <ProtectedRoute>
+                  <OnboardingPage />
+                </ProtectedRoute>
+              </UserOnly>
             }
           />
           <Route
             path="/onboarding/model"
             element={
-              <ProtectedRoute>
-                <OnboardingModelPage />
-              </ProtectedRoute>
+              <UserOnly>
+                <ProtectedRoute>
+                  <OnboardingModelPage />
+                </ProtectedRoute>
+              </UserOnly>
             }
           />
           <Route
@@ -82,7 +86,7 @@ function App() {
           </Route>
 
           {/* The menu-bar popover (a tray window in the app) */}
-          <Route path="/tray" element={<ProtectedRoute><TrayPage /></ProtectedRoute>} />
+          <Route path="/tray" element={<ProtectedRoute managedScreen={false}><TrayPage /></ProtectedRoute>} />
 
           {/* Fleet, Models, API keys and Team moved to the web console; /node is now /status. */}
           <Route path="*" element={<KeepQuery to="/status" />} />
