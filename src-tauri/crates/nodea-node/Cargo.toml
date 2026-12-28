@@ -33,10 +33,18 @@ axum = { version = "0.6", default-features = false, features = ["tokio", "http1"
 # Unattended Supabase sign-in (src/supabase_auth.rs); already in the tree
 # through nodea-inference, with its default TLS.
 reqwest = { version = "0.11", features = ["json"] }
+# Managed configuration (src/managed.rs): macOS managed preferences plists and
+# the TOML file on Linux and in tests. Both already in the tree through Tauri.
+plist = "1"
+toml = "0.9"
 
 # llama.cpp on Apple's GPU, as in the app.
 [target.'cfg(target_os = "macos")'.dependencies]
 nodea-inference = { path = "../nodea-inference", features = ["metal"] }
+
+# The managed configuration policy key (src/managed.rs); already in the tree.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 
 [dev-dependencies]
 tempfile = "3.8"
