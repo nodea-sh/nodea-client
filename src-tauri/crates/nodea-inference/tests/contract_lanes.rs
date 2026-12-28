@@ -319,7 +319,18 @@ fn a_hybrid_model_serves_several_requests() {
 /// A system prompt of some 2,300 tokens, then `question`. With `endless`
 /// the end tokens are banned, so the request runs to `max_tokens`.
 fn agent(question: &str, max_tokens: u32, endless: bool) -> ChatCompletionRequest {
-    let system = "You are a careful assistant on a ship. Answer briefly. ".repeat(190);
+    agent_of(190, question, max_tokens, endless)
+}
+
+/// `agent` with the system prompt's sentence `repeats` times, some 12
+/// tokens each.
+fn agent_of(
+    repeats: usize,
+    question: &str,
+    max_tokens: u32,
+    endless: bool,
+) -> ChatCompletionRequest {
+    let system = "You are a careful assistant on a ship. Answer briefly. ".repeat(repeats);
     let bias = if endless {
         r#","logit_bias":{"0":-100,"1":-100,"2":-100}"#
     } else {
@@ -376,14 +387,25 @@ fn a_prefix_held_by_a_running_request_is_shared() {
 /// same long start run together in a pool that cannot hold two copies.
 #[test]
 fn shared_cells_are_counted_once() {
-    let Some(model) = load("smoke", 2) else {
+    let Some(path) = model_path("smoke") else {
         return;
     };
-    // Some 2,300 + 300 and 2,300 + 4 tokens: over the 4,096 cells twice,
-    // within them once the 2,048-token start is shared.
+    let model = rt()
+        .block_on(Model::load(
+            &path,
+            LoadOptions {
+                n_ctx: nodea_inference::ContextSize::Fixed(2048),
+                lanes: Some(2),
+                ..FIXTURE_LOAD
+            },
+        ))
+        .unwrap();
+    // Some 610 + 900 and 610 + 4 tokens: over the 2,048 cells twice, within
+    // them once the 512-token start is shared. Short prompts, so the second
+    // waits only briefly for the first's, even on a slow machine.
     let reqs = vec![
-        agent("Describe the ship.", 300, true),
-        agent("Name one sea.", 4, false),
+        agent_of(50, "Describe the ship.", 900, true),
+        agent_of(50, "Name one sea.", 4, false),
     ];
 
     let (runs, overlapped) = run_recording(&model, &reqs);
@@ -392,7 +414,7 @@ fn shared_cells_are_counted_once() {
         assert_invariants(req, run);
         assert!(run.error().is_none(), "{:?}", run.error());
     }
-    assert!(cached(&runs[1]) >= 1536, "reused {}", cached(&runs[1]));
+    assert!(cached(&runs[1]) >= 512, "reused {}", cached(&runs[1]));
     assert!(overlapped, "the second waited for cells it shares");
 }
 
