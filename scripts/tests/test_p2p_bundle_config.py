@@ -19,9 +19,12 @@ def test_macos_asks_for_local_network_and_declares_the_service() -> None:
 
 def test_the_msi_includes_the_firewall_fragment() -> None:
     wix = json.loads((TAURI / "tauri.conf.json").read_text())["bundle"]["windows"]["wix"]
-    [fragment] = wix["fragmentPaths"]
-    root = ET.parse(TAURI / fragment).getroot()
-    components = {c.get("Id") for c in root.iter(f"{WIX}Component")}
+    assert "./windows/fragments/p2p-firewall.wxs" in wix["fragmentPaths"]
+    components = {
+        c.get("Id")
+        for fragment in wix["fragmentPaths"]
+        for c in ET.parse(TAURI / fragment).getroot().iter(f"{WIX}Component")
+    }
     assert set(wix["componentRefs"]) <= components
     assert "NodeaP2PFirewall" in components
 

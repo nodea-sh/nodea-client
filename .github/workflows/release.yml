@@ -658,7 +658,7 @@ jobs:
               cp "$FILE" "bundles/Nodea-linux.$kind"
               echo "Staged $FILE as Nodea-linux.$kind"
             done
-            dpkg -c bundles/Nodea-linux.deb | grep ' ./etc/xdg/autostart/nodea.desktop$'
+            dpkg -c bundles/Nodea-linux.deb | grep -E ' (\./)?etc/xdg/autostart/nodea\.desktop$'
           fi
 
       - uses: actions/upload-artifact@v4
@@ -687,7 +687,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y curl wget file git ca-certificates build-essential pkg-config \
-            cmake clang libclang-dev gnupg dpkg-dev
+            cmake clang libclang-dev gnupg dpkg-dev libssl-dev
 
       - name: Checkout code
         uses: actions/checkout@v4

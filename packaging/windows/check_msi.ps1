@@ -50,16 +50,16 @@ $expected = @{
 }
 foreach ($component in $expected.Keys) {
   $key, $name, $value, $condition, $permanent = $expected[$component]
-  $reg = Query "SELECT Root, Key, Name, Value FROM Registry WHERE Component_='$component'"
+  $reg = Query "SELECT ``Root``, ``Key``, ``Name``, ``Value`` FROM ``Registry`` WHERE ``Component_``='$component'"
   if ($reg.Count -ne 1) { Fail "$component has $($reg.Count) registry rows" }
   Write-Host "$component -> root $($reg[0][0]) $($reg[0][1]) $($reg[0][2]) = $($reg[0][3])"
   if ($reg[0][0] -ne '2' -or $reg[0][1] -ne $key -or $reg[0][2] -ne $name -or $reg[0][3] -ne $value) {
     Fail "$component writes the wrong value"
   }
-  $attributes = [int](Query "SELECT Attributes FROM Component WHERE Component='$component'")[0][0]
+  $attributes = [int](Query "SELECT ``Attributes`` FROM ``Component`` WHERE ``Component``='$component'")[0][0]
   if (-not ($attributes -band 256)) { Fail "$component is not a 64-bit component" }
   if ([bool]($attributes -band 16) -ne $permanent) { Fail "$component permanent should be $permanent" }
-  $cond = (Query "SELECT Condition FROM Component WHERE Component='$component'")[0][0]
+  $cond = (Query "SELECT ``Condition`` FROM ``Component`` WHERE ``Component``='$component'")[0][0]
   if ($cond -ne $condition) { Fail "$component condition is '$cond', expected '$condition'" }
 }
 Write-Host 'MSI tables: OK'

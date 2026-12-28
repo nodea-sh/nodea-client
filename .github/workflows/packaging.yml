@@ -188,13 +188,14 @@ jobs:
           DEB=$(scripts/select_bundle.sh 'deb/*.deb' src-tauri/target/release/bundle)
           RPM=$(scripts/select_bundle.sh 'rpm/*.rpm' src-tauri/target/release/bundle)
           dpkg -c "$DEB"
-          dpkg -c "$DEB" | grep -E ' \./etc/xdg/autostart/nodea\.desktop$'
-          dpkg -c "$DEB" | grep -E ' \./usr/bin/Nodea$'
+          dpkg -c "$DEB" | grep -E ' (\./)?etc/xdg/autostart/nodea\.desktop$'
+          dpkg -c "$DEB" | grep -E ' (\./)?usr/bin/Nodea$'
           rpm -qlp "$RPM"
           rpm -qlp "$RPM" | grep -x /etc/xdg/autostart/nodea.desktop
           rpm -qlp "$RPM" | grep -x /usr/bin/Nodea
           desktop-file-validate packaging/linux/nodea-autostart.desktop
-          dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./etc/xdg/autostart/nodea.desktop | grep -x 'Exec=/usr/bin/Nodea --autostart'
+          dpkg-deb -x "$DEB" unpacked
+          grep -x 'Exec=/usr/bin/Nodea --autostart' unpacked/etc/xdg/autostart/nodea.desktop
           mkdir -p out
           cp "$DEB" out/Nodea-linux.deb
           cp "$RPM" out/Nodea-linux.rpm
@@ -219,7 +220,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y curl wget file git ca-certificates build-essential pkg-config \
-            cmake clang libclang-dev gnupg dpkg-dev
+            cmake clang libclang-dev gnupg dpkg-dev libssl-dev
 
       - uses: actions/checkout@v4
 
