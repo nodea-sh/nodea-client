@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub use nodea_inference::download::{download_model_to, DownloadProgress, DownloadTimeouts};
@@ -74,7 +74,12 @@ pub struct Resident {
     /// How the KV cache stores keys and values ("q8_0" or "f16"); None for
     /// an embedding model.
     kv_cache: Option<&'static str>,
-    loaded: Mutex<Loaded>,
+    /// Requests a whole chat model runs at once (0 for the others); a
+    /// resize changes it with the context.
+    lanes: AtomicU32,
+    /// Generations share it, up to the model's lanes; a resize or unload
+    /// takes it alone, after the running ones and before any new one.
+    loaded: RwLock<Loaded>,
 }
 
 impl Resident {
@@ -92,6 +97,10 @@ impl Resident {
 
     pub fn kv_cache(&self) -> Option<&'static str> {
         self.kv_cache
+    }
+
+    pub fn lanes(&self) -> Option<u32> {
+        Some(self.lanes.load(Ordering::Relaxed)).filter(|&n| n > 0)
     }
 
     pub fn n_ctx(&self) -> Option<u32> {
@@ -119,10 +128,10 @@ impl Resident {
     /// it wait for the resize. Returns the context it runs with afterwards.
     pub async fn resize(&self, budget_mb: u32, wait: Option<Duration>) -> Result<u32, String> {
         let loaded = match wait {
-            Some(wait) => tokio::time::timeout(wait, self.loaded.lock())
+            Some(wait) => tokio::time::timeout(wait, self.loaded.write())
                 .await
                 .map_err(|_| format!("{} stayed busy; its context was not resized", self.key))?,
-            None => self.loaded.lock().await,
+            None => self.loaded.write().await,
         };
         let Loaded::Whole(model) = &*loaded else {
             return Err("Only a whole chat model's context is resized".to_string());
@@ -131,6 +140,7 @@ impl Resident {
         // Even a failed resize may have changed the size (it falls back to
         // the old one when it can): report what the model holds.
         self.n_ctx.store(model.n_ctx(), Ordering::Relaxed);
+        self.lanes.store(model.lanes(), Ordering::Relaxed);
         if let Some(mb) = model.memory_mb() {
             self.memory_mb.store(mb, Ordering::Relaxed);
         }
@@ -151,14 +161,14 @@ impl Resident {
         !self.is_part() && self.kind == ModelKind::Chat
     }
 
-    /// Embed `inputs` with this model. One request at a time per model: a
-    /// second waits here.
+    /// Embed `inputs` with this model. The model embeds one request at a
+    /// time: a second waits for it.
     pub async fn embed(
         &self,
         inputs: Vec<String>,
         dimensions: Option<u32>,
     ) -> Result<Embeddings, EmbedError> {
-        let loaded = self.loaded.lock().await;
+        let loaded = self.loaded.read().await;
         match &*loaded {
             Loaded::Embedding(model) => model.embed(inputs, dimensions).await,
             Loaded::Whole(_) | Loaded::Part(_) => Err(EmbedError {
@@ -169,13 +179,23 @@ impl Resident {
         }
     }
 
-    /// Whether a generation is running on this model.
+    /// Whether a request now would wait: every lane of a whole model is
+    /// running (or others wait already), an embedding is running, or the
+    /// model is being resized.
     pub fn busy(&self) -> bool {
-        self.loaded.try_lock().is_err()
+        match self.loaded.try_read() {
+            Ok(loaded) => match &*loaded {
+                Loaded::Whole(model) => model.busy(),
+                Loaded::Embedding(model) => model.busy(),
+                Loaded::Part(_) => false,
+            },
+            Err(_) => true,
+        }
     }
 
     /// Generate a response with this model, streaming each update to
-    /// `callback`. One generation at a time per model: a second waits here.
+    /// `callback`. A whole model runs up to its lanes of requests at once;
+    /// more wait for a lane, briefly, then are refused as `overloaded`.
     pub async fn generate_streaming<F>(
         &self,
         turns: &[ChatTurn],
@@ -186,7 +206,7 @@ impl Resident {
     where
         F: FnMut(TokenUpdate) -> Result<(), String> + Send,
     {
-        let loaded = self.loaded.lock().await;
+        let loaded = self.loaded.read().await;
         match &*loaded {
             Loaded::Whole(model) => {
                 model
@@ -564,6 +584,10 @@ impl ModelManager {
             Loaded::Part(_) => Some(KvCacheType::F16.as_str()),
             Loaded::Embedding(_) => None,
         };
+        let lanes = match &built.loaded {
+            Loaded::Whole(model) => model.lanes(),
+            Loaded::Part(_) | Loaded::Embedding(_) => 0,
+        };
         self.next_seq += 1;
         let resident = Resident {
             key: built.key.clone(),
@@ -577,7 +601,8 @@ impl ModelManager {
             slice,
             seq: self.next_seq,
             kv_cache,
-            loaded: Mutex::new(built.loaded),
+            lanes: AtomicU32::new(lanes),
+            loaded: RwLock::new(built.loaded),
         };
         self.residents.insert(built.key, Arc::new(resident));
     }
@@ -885,7 +910,7 @@ pub async fn release_for_exit(
         };
         for resident in residents {
             // Once its generation lets go, this is the last reference.
-            drop(resident.loaded.lock().await);
+            drop(resident.loaded.write().await);
         }
     };
     tokio::time::timeout(lock_timeout, release).await.is_ok()

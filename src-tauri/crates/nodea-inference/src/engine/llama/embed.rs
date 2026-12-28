@@ -44,6 +44,17 @@ pub struct EmbeddingModel {
     // Declared first so it drops first: the context goes before the model.
     worker: Worker,
     inner: Arc<Inner>,
+    /// Requests submitted and not yet answered.
+    in_flight: Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// Counts a request in flight until it drops.
+struct InFlight(Arc<std::sync::atomic::AtomicU32>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 struct Inner {
@@ -58,6 +69,11 @@ struct Inner {
 }
 
 impl EmbeddingModel {
+    /// Whether a request is being embedded: the model embeds one at a time.
+    pub fn busy(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
     pub async fn load(path: &Path, n_gpu_layers: u32) -> Result<EmbeddingModel, String> {
         if !path.exists() {
             return Err(format!("Model file not found: {:?}", path));
@@ -116,6 +132,9 @@ impl EmbeddingModel {
                 ));
             }
         }
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _in_flight = InFlight(self.in_flight.clone());
         let inner = self.inner.clone();
         let reply = self
             .worker
@@ -268,7 +287,11 @@ fn load_blocking(path: &Path, n_gpu_layers: u32) -> Result<EmbeddingModel, Strin
     });
     let (worker, pooling) = Worker::start(inner.clone())?;
     let _ = inner.pooling.set(pooling_name(pooling));
-    let model = EmbeddingModel { worker, inner };
+    let model = EmbeddingModel {
+        worker,
+        inner,
+        in_flight: Arc::default(),
+    };
     eprintln!("Embedding model loaded: {:?}", model.info());
     Ok(model)
 }

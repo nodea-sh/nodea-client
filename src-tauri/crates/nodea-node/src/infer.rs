@@ -318,6 +318,7 @@ impl InferHandler {
                     code: failure.map(|f| f.1),
                     message: failure.map(|f| f.0).unwrap_or("Generation ended").into(),
                     prompt_tokens: None,
+                    retry_after_ms: None,
                 },
             );
             let _ = stream.write_frame(&end.encode_to_vec()).await;

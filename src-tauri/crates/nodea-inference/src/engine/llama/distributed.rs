@@ -21,7 +21,7 @@
 
 use super::chat::ChatInputs;
 use super::generate::{check_fits, run_pooled, Plan};
-use super::logits_source::LogitsSource;
+use super::logits_source::{Logits, LogitsSource};
 use super::slice::{Hidden, ModelSlice, StageOutput, StageRole, StageSession};
 use crate::types::{ChatTurn, GenerationError, GenerationOptions, GenerationOutcome, TokenUpdate};
 use llama_cpp_4::context::LlamaContext;
@@ -334,7 +334,9 @@ impl LogitsSource for RemoteTail<'_, '_, '_> {
         }
         Ok(())
     }
+}
 
+impl Logits for RemoteTail<'_, '_, '_> {
     fn logits_ctx(&self) -> &LlamaContext<'_> {
         self.stage.ctx()
     }

@@ -43,6 +43,7 @@ pub const FIXTURE_LOAD: LoadOptions = LoadOptions {
     n_ctx: ContextSize::Fixed(FIXTURE_CTX),
     n_gpu_layers: 0,
     kv_cache: KvCacheType::F16,
+    lanes: None,
 };
 
 /// The context FIXTURE_LOAD loads with, in tokens.
@@ -282,6 +283,45 @@ pub fn run_with(
         outcome,
         elapsed,
     }
+}
+
+/// `reqs` on one model at once, each with its own cancel token and hook, as a
+/// node with lanes serves them. The runs come back in `reqs`' order.
+pub fn run_concurrently(
+    model: &Model,
+    reqs: &[ChatCompletionRequest],
+    cancels: &[CancellationToken],
+    on_message: impl Fn(usize, &GeneratedText) + Send + Sync,
+) -> Vec<Run> {
+    let _serialised = generation_lock();
+    let on_message = &on_message;
+    let one = |i: usize| {
+        let req = &reqs[i];
+        let cancel = cancels[i].clone();
+        async move {
+            let turns = request::chat_turns(req);
+            let options = request::generation_options(req);
+            let mut messages = Vec::new();
+            let start = Instant::now();
+            let outcome = model
+                .generate_streaming(&turns, &options, &cancel, |update| {
+                    let message = wire::generated_text("test", &update);
+                    on_message(i, &message);
+                    messages.push(message);
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = &outcome {
+                messages.push(wire::generation_error("test", error));
+            }
+            Run {
+                messages,
+                outcome,
+                elapsed: start.elapsed(),
+            }
+        }
+    };
+    rt().block_on(futures::future::join_all((0..reqs.len()).map(one)))
 }
 
 /// `run` on two models at once, as a node holding both does (multi_model_v1).
@@ -910,6 +950,15 @@ fn assert_tool_calls_shape(raw: &str) {
 /// The capability -> tests table behind `capabilities_match_the_suite`. A
 /// capability with no row here fails that test.
 pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
+    (
+        "lanes_v1",
+        &[
+            "contract_lanes::requests_on_several_lanes_run_together",
+            "contract_lanes::a_full_queue_is_answered_overloaded_with_when_to_retry",
+            "contract_lanes::each_lane_keeps_its_own_conversation",
+            "contract_lanes::a_request_whose_cells_are_not_free_waits_and_then_runs",
+        ],
+    ),
     (
         "structured_messages",
         &[

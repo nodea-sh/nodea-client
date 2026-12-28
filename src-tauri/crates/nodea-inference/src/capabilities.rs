@@ -102,6 +102,11 @@ pub fn node_capabilities() -> Vec<String> {
         // request sets tool_call_deltas. The backend sets it only for a node
         // that reports this.
         "tool_call_deltas_v1".to_string(),
+        // Runs several requests on one whole model at once (one lane per
+        // 8,192 tokens of context, up to 4, reported as LoadedModel.lanes).
+        // A request that finds every lane busy waits up to 10 s, then is
+        // answered with error_code "overloaded" and retry_after_ms.
+        "lanes_v1".to_string(),
     ]
 }
 
@@ -141,6 +146,7 @@ mod tests {
             "sampling_topk_minp_v1",
             "reasoning_v1",
             "tool_call_deltas_v1",
+            "lanes_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

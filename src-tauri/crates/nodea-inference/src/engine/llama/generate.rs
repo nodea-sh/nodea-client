@@ -1,14 +1,13 @@
 //! The decode loop.
 //!
-//! Choices run one after another. A whole model runs every request on the one
-//! context its decoder allocated at load; each prefill keeps the whole batches
-//! of the prompt's start that the cache already holds and runs the rest, so
-//! later choices of the same request read only the prompt's last batch again.
-//! Every step checks for
-//! cancellation first, so a cancel stops within one token.
+//! Choices run one after another. One choice is a `ChoiceRun`, driven a token
+//! at a time: by `run_with_source` for a pool's stage chain, and by the lane
+//! scheduler (`lanes`) for a whole model, which runs several requests' tokens
+//! in one batch. Every step checks for cancellation first, so a cancel stops
+//! within one token.
 
 use super::chat::{self, ChatInputs};
-use super::logits_source::{LogitsSource, WholeModel};
+use super::logits_source::{Logits, LogitsSource};
 use super::logprobs::{self, MAX_TOP_LOGPROBS};
 use super::sampling::{self, SamplerConfig};
 use super::stop::StopMatcher;
@@ -35,6 +34,9 @@ pub(super) struct Plan {
     prompt: Vec<LlamaToken>,
     sampler: SamplerConfig,
     max_tokens: usize,
+    /// Whether the request set `max_tokens`, rather than leaving it to the
+    /// context.
+    max_tokens_set: bool,
     n: usize,
     /// Some(alternatives) when logprobs were requested.
     logprobs: Option<usize>,
@@ -127,6 +129,7 @@ impl Plan {
                 .max_tokens
                 .unwrap_or(usize::MAX)
                 .min(n_ctx - prompt.len()),
+            max_tokens_set: options.max_tokens.is_some(),
             n: options.n.unwrap_or(1).max(1),
             logprobs: options
                 .logprobs
@@ -136,6 +139,26 @@ impl Plan {
             prompt,
             applied,
         })
+    }
+}
+
+impl Plan {
+    pub(super) fn prompt(&self) -> &[LlamaToken] {
+        &self.prompt
+    }
+
+    /// Choices to generate, one after another.
+    pub(super) fn n(&self) -> usize {
+        self.n
+    }
+
+    /// The most tokens a choice may generate.
+    pub(super) fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    pub(super) fn max_tokens_set(&self) -> bool {
+        self.max_tokens_set
     }
 }
 
@@ -158,23 +181,6 @@ struct Hangup;
 
 fn send(tx: &Sender<TokenUpdate>, update: TokenUpdate) -> Result<(), Hangup> {
     tx.blocking_send(update).map_err(|_| Hangup)
-}
-
-pub(super) fn run(
-    inner: &Inner,
-    whole: &mut WholeModel<'_>,
-    plan: &Plan,
-    cancel: &CancellationToken,
-    tx: &Sender<TokenUpdate>,
-) -> Result<GenerationOutcome, String> {
-    let outcome = run_choices(plan, |choice, tally| {
-        run_with_source(&inner.model, whole, plan, choice, cancel, tx, tally)
-    });
-    // What a failed or cancelled request leaves in the cache is not reused.
-    if !matches!(outcome, Ok(GenerationOutcome::Completed)) {
-        whole.forget();
-    }
-    outcome
 }
 
 /// Generate through a chain of slices run in process: the same plan, sampler
@@ -260,6 +266,27 @@ pub(super) struct Tally {
     cached_tokens: usize,
 }
 
+impl Tally {
+    pub(super) fn with_cached(cached_tokens: usize) -> Self {
+        Self {
+            cached_tokens,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn log(&self, prompt_tokens: usize, start: Instant) {
+        let elapsed = start.elapsed().as_secs_f64();
+        eprintln!(
+            "Generation complete: {} prompt ({} cached) + {} completion tokens in {:.2}s ({:.1} tokens/s)",
+            prompt_tokens,
+            self.cached_tokens,
+            self.completion_tokens,
+            elapsed,
+            self.completion_tokens as f64 / elapsed
+        );
+    }
+}
+
 /// The shared choice loop: `run_choice(choice, &mut tally)` runs the decode
 /// loop for one choice.
 fn run_choices<F>(plan: &Plan, mut run_choice: F) -> Result<GenerationOutcome, String>
@@ -281,15 +308,7 @@ where
         }
     }
 
-    let elapsed = start.elapsed().as_secs_f64();
-    eprintln!(
-        "Generation complete: {} prompt ({} cached) + {} completion tokens in {:.2}s ({:.1} tokens/s)",
-        plan.prompt.len(),
-        tally.cached_tokens,
-        tally.completion_tokens,
-        elapsed,
-        tally.completion_tokens as f64 / elapsed
-    );
+    tally.log(plan.prompt.len(), start);
     Ok(GenerationOutcome::Completed)
 }
 
@@ -310,11 +329,7 @@ pub(super) fn run_with_source(
     tx: &Sender<TokenUpdate>,
     tally: &mut Tally,
 ) -> Result<Option<()>, String> {
-    let n_vocab = model.n_vocab();
-
-    let grammar = grammar_sampler(&plan.applied, model)?;
-    let budget = budget_sampler(&plan.applied, model, plan.reasoning_budget)?;
-    let sampler = sampling::build(&plan.sampler, choice, n_vocab, grammar, budget);
+    let mut run = ChoiceRun::new(model, plan, choice)?;
 
     if cancel.is_cancelled() {
         return Ok(None);
@@ -324,34 +339,89 @@ pub(super) fn run_with_source(
         tally.cached_tokens = source.reused();
     }
 
-    let mut utf8 = Utf8Assembler::default();
-    let mut stop = StopMatcher::new(&plan.stops);
-    let mut raw = String::new();
-    // Visible content already handed to the stop matcher.
-    let mut fed = String::new();
-    let mut diverged = false;
-    // Reasoning already sent. Stop strings apply to the answer only.
-    let mut fed_reasoning = String::new();
-    let mut reasoning_diverged = false;
-    let mut tool_deltas = ToolDeltas::default();
-    let mut last_logprob: Option<String> = None;
-    let mut generated = 0usize;
-    let mut last_parse: Option<Instant> = None;
-    let mut finish = "length";
+    loop {
+        match run.step(model, plan, tx, source, cancel)? {
+            Step::Feed(token) => source.advance(token)?,
+            Step::Finished => break,
+            Step::Cancelled => return Ok(None),
+        }
+    }
+    run.finish(plan, tx, tally)
+}
 
-    let emit = |text: String,
-                reasoning: String,
-                deltas: Vec<serde_json::Value>,
-                logprob: &Option<String>|
-     -> Result<(), Hangup> {
+/// What a choice wants after reading one set of logits.
+pub(super) enum Step {
+    /// Feed this token back and bring the next logits.
+    Feed(LlamaToken),
+    /// No more tokens: `finish` sends the end of the choice.
+    Finished,
+    /// Cancelled, or the receiver hung up: nothing more is sent.
+    Cancelled,
+}
+
+/// One choice of a generation, a token at a time: `step` reads the logits a
+/// source holds for it and says what comes next, `finish` sends the end. The
+/// sequential loop (`run_with_source`) and a scheduler that runs several
+/// choices in one batch drive it alike.
+pub(super) struct ChoiceRun {
+    choice: usize,
+    sampler: LlamaSampler,
+    utf8: Utf8Assembler,
+    stop: StopMatcher,
+    raw: String,
+    /// Visible content already handed to the stop matcher.
+    fed: String,
+    diverged: bool,
+    /// Reasoning already sent. Stop strings apply to the answer only.
+    fed_reasoning: String,
+    reasoning_diverged: bool,
+    tool_deltas: ToolDeltas,
+    last_logprob: Option<String>,
+    generated: usize,
+    last_parse: Option<Instant>,
+    finish: &'static str,
+}
+
+impl ChoiceRun {
+    pub(super) fn new(model: &LlamaModel, plan: &Plan, choice: usize) -> Result<Self, String> {
+        let grammar = grammar_sampler(&plan.applied, model)?;
+        let budget = budget_sampler(&plan.applied, model, plan.reasoning_budget)?;
+        let sampler = sampling::build(&plan.sampler, choice, model.n_vocab(), grammar, budget);
+        Ok(Self {
+            choice,
+            sampler,
+            utf8: Utf8Assembler::default(),
+            stop: StopMatcher::new(&plan.stops),
+            raw: String::new(),
+            fed: String::new(),
+            diverged: false,
+            fed_reasoning: String::new(),
+            reasoning_diverged: false,
+            tool_deltas: ToolDeltas::default(),
+            last_logprob: None,
+            generated: 0,
+            last_parse: None,
+            finish: "length",
+        })
+    }
+
+    fn emit(
+        &self,
+        tx: &Sender<TokenUpdate>,
+        text: String,
+        reasoning: String,
+        deltas: Vec<serde_json::Value>,
+    ) -> Result<(), Hangup> {
         if text.is_empty() && reasoning.is_empty() && deltas.is_empty() {
             return Ok(());
         }
         send(
             tx,
             TokenUpdate {
-                choice_index: choice,
-                logprobs: (!text.is_empty()).then(|| logprob.clone()).flatten(),
+                choice_index: self.choice,
+                logprobs: (!text.is_empty())
+                    .then(|| self.last_logprob.clone())
+                    .flatten(),
                 text,
                 reasoning,
                 tool_call_deltas: (!deltas.is_empty())
@@ -359,30 +429,39 @@ pub(super) fn run_with_source(
                 ..TokenUpdate::default()
             },
         )
-    };
+    }
 
-    loop {
+    /// Sample from the logits `logits` holds for this choice, and stream what
+    /// the token adds. Every step checks for cancellation first.
+    pub(super) fn step(
+        &mut self,
+        model: &LlamaModel,
+        plan: &Plan,
+        tx: &Sender<TokenUpdate>,
+        logits: &mut dyn Logits,
+        cancel: &CancellationToken,
+    ) -> Result<Step, String> {
         if cancel.is_cancelled() {
             eprintln!("Generation cancelled by the backend");
-            return Ok(None);
+            return Ok(Step::Cancelled);
         }
-        if generated >= plan.max_tokens {
-            break;
+        if self.generated >= plan.max_tokens {
+            return Ok(Step::Finished);
         }
 
-        let token = source.sample(&sampler)?;
+        let token = logits.sample(&self.sampler)?;
 
         if model.is_eog_token(token) {
-            finish = "stop";
-            break;
+            self.finish = "stop";
+            return Ok(Step::Finished);
         }
-        generated += 1;
+        self.generated += 1;
 
         if let Some(top) = plan.logprobs {
-            last_logprob = Some(token_logprob(
-                source.logits_ctx(),
+            self.last_logprob = Some(token_logprob(
+                logits.logits_ctx(),
                 model,
-                source.logits_at(),
+                logits.logits_at(),
                 token,
                 top,
             ));
@@ -396,8 +475,9 @@ pub(super) fn run_with_source(
         let bytes = model
             .token_to_bytes_with_size(token, 256, special, None)
             .unwrap_or_default();
-        let before = raw.len();
-        raw.push_str(&utf8.push(&bytes));
+        let before = self.raw.len();
+        self.raw.push_str(&self.utf8.push(&bytes));
+        let raw = &self.raw;
 
         // A stop the chat format itself needs, on the raw output. Earlier
         // steps found none, so a match must end in what this token added.
@@ -412,162 +492,181 @@ pub(super) fn run_with_source(
             .filter_map(|s| raw[from..].find(s.as_str()).map(|i| from + i))
             .min()
         {
-            raw.truncate(at);
-            finish = "stop";
-            break;
+            self.raw.truncate(at);
+            self.finish = "stop";
+            return Ok(Step::Finished);
         }
 
         // Without the parser the new text is simply what this token added.
         // The parser re-reads the whole reply, so on a fast machine it runs
         // at most once per `PARSE_INTERVAL`, unless a stop string or logprobs
-        // need each token's text as it comes; the final parse below catches
-        // up. A slow machine parses every token, so text never waits for
-        // more than one token or `PARSE_INTERVAL`.
+        // need each token's text as it comes; the final parse in `finish`
+        // catches up. A slow machine parses every token, so text never waits
+        // for more than one token or `PARSE_INTERVAL`.
         let mut deltas = Vec::new();
         let (new, new_reasoning) = if !plan.parse {
             (
                 Some(raw[before..].to_string()).filter(|new| !new.is_empty()),
                 None,
             )
-        } else if last_parse.is_none_or(|at| at.elapsed() >= PARSE_INTERVAL)
+        } else if self
+            .last_parse
+            .is_none_or(|at| at.elapsed() >= PARSE_INTERVAL)
             || !plan.stops.is_empty()
             || plan.logprobs.is_some()
         {
-            let parsed = parse_output(plan, &raw, true);
+            let parsed = parse_output(plan, raw, true);
             let new = extension(
-                &fed,
+                &self.fed,
                 parsed.as_ref().map(|p| p.content.as_str()),
-                &mut diverged,
+                &mut self.diverged,
             );
             let new_reasoning = plan
                 .reasoning
                 .then(|| {
                     extension(
-                        &fed_reasoning,
+                        &self.fed_reasoning,
                         parsed.as_ref().map(|p| p.reasoning.as_str()),
-                        &mut reasoning_diverged,
+                        &mut self.reasoning_diverged,
                     )
                 })
                 .flatten();
             if plan.tool_deltas {
                 if let Some(parsed) = &parsed {
-                    deltas = tool_deltas.step(&parsed.tool_calls, choice, false);
+                    deltas = self
+                        .tool_deltas
+                        .step(&parsed.tool_calls, self.choice, false);
                 }
             }
-            last_parse = Some(Instant::now());
+            self.last_parse = Some(Instant::now());
             (new, new_reasoning)
         } else {
             (None, None)
         };
         let reasoning = new_reasoning.unwrap_or_default();
-        fed_reasoning.push_str(&reasoning);
+        self.fed_reasoning.push_str(&reasoning);
         let (text, stopped) = match new {
             Some(new) => {
-                fed.push_str(&new);
-                let pushed = stop.push(&new);
+                self.fed.push_str(&new);
+                let pushed = self.stop.push(&new);
                 (pushed.emit, pushed.stopped)
             }
             None => (String::new(), false),
         };
-        if emit(text, reasoning, deltas, &last_logprob).is_err() {
-            return Ok(None);
+        if self.emit(tx, text, reasoning, deltas).is_err() {
+            return Ok(Step::Cancelled);
         }
         if stopped {
-            finish = "stop";
-            break;
+            self.finish = "stop";
+            return Ok(Step::Finished);
         }
-
-        // Feed the token back for the next step.
-        source.advance(token)?;
+        Ok(Step::Feed(token))
     }
-    tally.completion_tokens += generated;
-    let stopped_by_user = finish == "stop" && stop_hit(&fed, &plan.stops);
-    raw.push_str(&utf8.finish());
 
-    // Final parse: the tool calls, and any content the partial parses held back.
-    let mut tool_calls = None;
-    let mut tail = String::new();
-    let mut reasoning_tail = String::new();
-    let mut final_deltas = Vec::new();
-    if !stopped_by_user {
-        let (content, reasoning, calls) = if plan.parse {
-            match plan
-                .applied
-                .parse(&raw, false)
-                .map_err(|e| e.to_string())
-                .and_then(|json| chat::parsed_message(&json))
-            {
-                Ok(parsed) => (
-                    Some(parsed.content),
-                    Some(parsed.reasoning),
-                    parsed.tool_calls,
-                ),
-                Err(error) => {
-                    eprintln!("Could not parse the final output ({error}); sending it as content");
-                    let partial = parse_output(plan, &raw, true);
-                    (
-                        partial.as_ref().map(|p| p.content.clone()),
-                        partial.map(|p| p.reasoning),
-                        Vec::new(),
-                    )
+    /// The end of the choice: the final parse, the tool calls and the
+    /// terminal update. Ok(None) when the receiver hung up.
+    pub(super) fn finish(
+        mut self,
+        plan: &Plan,
+        tx: &Sender<TokenUpdate>,
+        tally: &mut Tally,
+    ) -> Result<Option<()>, String> {
+        let choice = self.choice;
+        let mut finish = self.finish;
+        tally.completion_tokens += self.generated;
+        let stopped_by_user = finish == "stop" && stop_hit(&self.fed, &plan.stops);
+        self.raw.push_str(&self.utf8.finish());
+        let raw = &self.raw;
+
+        // Final parse: the tool calls, and any content the partial parses held back.
+        let mut tool_calls = None;
+        let mut tail = String::new();
+        let mut reasoning_tail = String::new();
+        let mut final_deltas = Vec::new();
+        if !stopped_by_user {
+            let (content, reasoning, calls) = if plan.parse {
+                match plan
+                    .applied
+                    .parse(raw, false)
+                    .map_err(|e| e.to_string())
+                    .and_then(|json| chat::parsed_message(&json))
+                {
+                    Ok(parsed) => (
+                        Some(parsed.content),
+                        Some(parsed.reasoning),
+                        parsed.tool_calls,
+                    ),
+                    Err(error) => {
+                        eprintln!(
+                            "Could not parse the final output ({error}); sending it as content"
+                        );
+                        let partial = parse_output(plan, raw, true);
+                        (
+                            partial.as_ref().map(|p| p.content.clone()),
+                            partial.map(|p| p.reasoning),
+                            Vec::new(),
+                        )
+                    }
+                }
+            } else {
+                (Some(raw.clone()), None, Vec::new())
+            };
+            if plan.reasoning {
+                if let Some(new) = extension(
+                    &self.fed_reasoning,
+                    reasoning.as_deref(),
+                    &mut self.reasoning_diverged,
+                ) {
+                    reasoning_tail = new;
                 }
             }
-        } else {
-            (Some(raw.clone()), None, Vec::new())
-        };
-        if plan.reasoning {
-            if let Some(new) = extension(
-                &fed_reasoning,
-                reasoning.as_deref(),
-                &mut reasoning_diverged,
-            ) {
-                reasoning_tail = new;
-            }
-        }
 
-        if let Some(new) = extension(&fed, content.as_deref(), &mut diverged) {
-            let pushed = stop.push(&new);
-            tail.push_str(&pushed.emit);
-            if pushed.stopped {
-                finish = "stop";
+            if let Some(new) = extension(&self.fed, content.as_deref(), &mut self.diverged) {
+                let pushed = self.stop.push(&new);
+                tail.push_str(&pushed.emit);
+                if pushed.stopped {
+                    finish = "stop";
+                } else {
+                    tail.push_str(&self.stop.finish());
+                }
             } else {
-                tail.push_str(&stop.finish());
+                tail.push_str(&self.stop.finish());
             }
-        } else {
-            tail.push_str(&stop.finish());
+
+            if !calls.is_empty() && !plan.tool_choice_none {
+                tool_calls = Some(chat::openai_tool_calls(&calls, choice).to_string());
+                finish = "tool_calls";
+            }
+            if plan.tool_deltas {
+                final_deltas = self.tool_deltas.step(&calls, choice, true);
+            }
         }
 
-        if !calls.is_empty() && !plan.tool_choice_none {
-            tool_calls = Some(chat::openai_tool_calls(&calls, choice).to_string());
-            finish = "tool_calls";
+        let is_final = choice + 1 == plan.n;
+        let terminal = TokenUpdate {
+            choice_index: choice,
+            logprobs: (!tail.is_empty())
+                .then(|| self.last_logprob.clone())
+                .flatten(),
+            text: tail,
+            is_last: true,
+            is_final,
+            finish_reason: Some(finish.to_string()),
+            usage: is_final.then_some(GenerationUsage {
+                prompt_tokens: plan.prompt.len() as u32,
+                completion_tokens: tally.completion_tokens as u32,
+                cached_tokens: Some(tally.cached_tokens as u32),
+            }),
+            tool_calls,
+            reasoning: reasoning_tail,
+            tool_call_deltas: (!final_deltas.is_empty())
+                .then(|| serde_json::Value::from(final_deltas).to_string()),
+        };
+        if send(tx, terminal).is_err() {
+            return Ok(None);
         }
-        if plan.tool_deltas {
-            final_deltas = tool_deltas.step(&calls, choice, true);
-        }
+        Ok(Some(()))
     }
-
-    let is_final = choice + 1 == plan.n;
-    let terminal = TokenUpdate {
-        choice_index: choice,
-        logprobs: (!tail.is_empty()).then(|| last_logprob.clone()).flatten(),
-        text: tail,
-        is_last: true,
-        is_final,
-        finish_reason: Some(finish.to_string()),
-        usage: is_final.then_some(GenerationUsage {
-            prompt_tokens: plan.prompt.len() as u32,
-            completion_tokens: tally.completion_tokens as u32,
-            cached_tokens: Some(tally.cached_tokens as u32),
-        }),
-        tool_calls,
-        reasoning: reasoning_tail,
-        tool_call_deltas: (!final_deltas.is_empty())
-            .then(|| serde_json::Value::from(final_deltas).to_string()),
-    };
-    if send(tx, terminal).is_err() {
-        return Ok(None);
-    }
-    Ok(Some(()))
 }
 
 /// The longest the decode loop waits between parses of the reply when

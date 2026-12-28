@@ -142,6 +142,7 @@ pub fn resident(manager: &crate::model_manager::ModelManager, cache_dir: &Path) 
                 },
                 memory_mb: r.memory_mb().unwrap_or_default(),
                 kv_cache: r.kv_cache().map(str::to_string),
+                lanes: r.lanes(),
             })
         })
         .collect();

@@ -109,6 +109,9 @@ pub const ERROR_CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 /// Something in the request the node cannot serve, e.g. a `logit_bias` id
 /// outside this model's vocabulary.
 pub const ERROR_INVALID_REQUEST: &str = "invalid_request";
+/// Every lane of the model is busy and the request could not wait for one:
+/// try again after `retry_after_ms`, or on another node.
+pub const ERROR_OVERLOADED: &str = "overloaded";
 
 /// Why a generation failed.
 ///
@@ -122,14 +125,26 @@ pub struct GenerationError {
     /// The prompt's size in tokens, set with `context_length_exceeded` so the
     /// backend can retry on a node whose context holds it.
     pub prompt_tokens: Option<u32>,
+    /// With `overloaded`: when a lane is likely to be free.
+    pub retry_after_ms: Option<u32>,
 }
 
 impl GenerationError {
+    pub fn overloaded(message: impl Into<String>, retry_after: std::time::Duration) -> Self {
+        Self {
+            code: Some(ERROR_OVERLOADED),
+            message: message.into(),
+            prompt_tokens: None,
+            retry_after_ms: Some(u32::try_from(retry_after.as_millis()).unwrap_or(u32::MAX)),
+        }
+    }
+
     pub fn context_length_exceeded(prompt_tokens: usize, message: impl Into<String>) -> Self {
         Self {
             code: Some(ERROR_CONTEXT_LENGTH_EXCEEDED),
             message: message.into(),
             prompt_tokens: Some(u32::try_from(prompt_tokens).unwrap_or(u32::MAX)),
+            retry_after_ms: None,
         }
     }
 
@@ -138,6 +153,7 @@ impl GenerationError {
             code: Some(ERROR_INVALID_REQUEST),
             message: message.into(),
             prompt_tokens: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -149,6 +165,7 @@ impl From<String> for GenerationError {
             code: None,
             message,
             prompt_tokens: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -264,6 +281,9 @@ pub struct LoadOptions {
     pub n_gpu_layers: u32,
     /// How the KV cache stores keys and values.
     pub kv_cache: KvCacheType,
+    /// Requests a whole model runs at once. None: one per 8,192 tokens of
+    /// the context it fits, up to 4.
+    pub lanes: Option<u32>,
 }
 
 /// The KV cache's element type. `Q8_0` takes about half the memory of `F16`
@@ -301,6 +321,7 @@ impl Default for LoadOptions {
             },
             n_gpu_layers: u32::MAX,
             kv_cache: KvCacheType::F16,
+            lanes: None,
         }
     }
 }
@@ -358,6 +379,8 @@ pub struct ModelInfo {
     /// How a chat model's KV cache stores keys and values; None for an
     /// embedding model, which keeps no cache between inputs.
     pub kv_cache: Option<&'static str>,
+    /// Requests a whole chat model runs at once; None for an embedding model.
+    pub lanes: Option<u32>,
 }
 
 /// Why an embeddings request failed. `code` is the wire's

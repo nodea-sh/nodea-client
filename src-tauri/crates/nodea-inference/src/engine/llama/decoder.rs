@@ -3,22 +3,20 @@
 //! A context is allocated at load and kept for as long as the model is, unless
 //! it is resized: its KV cache is reserved up front, so the context the node
 //! reports is one it really holds. A resize frees the context and allocates
-//! one of the new size, between two requests; the weights stay loaded, and
-//! the new context starts with an empty cache.
+//! one of the new size once no request is running; the weights stay loaded,
+//! and the new context starts with an empty cache.
 //! llama.cpp contexts are not `Send` and borrow their model, so the context
-//! lives on its own thread, which runs requests one after another.
+//! lives on its own thread, whose lane scheduler (`lanes`) runs up to the
+//! model's lane count of requests at once.
 
-use super::logits_source::WholeModel;
+use super::lanes::{Request, Scheduler};
 use super::Inner;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-type Job = Box<dyn for<'m> FnOnce(&mut WholeModel<'m>) + Send>;
-
 enum Message {
-    Run(Job),
+    Generate(Box<Request>),
     /// Rebuild the context at this many tokens.
     Resize(u32, tokio::sync::oneshot::Sender<Result<(), String>>),
 }
@@ -37,38 +35,58 @@ impl Decoder {
         let thread = std::thread::Builder::new()
             .name("nodea-decoder".to_string())
             .spawn(move || {
-                let mut whole = match WholeModel::new(&inner, inner.n_ctx()) {
-                    Ok(whole) => {
+                let mut scheduler = match Scheduler::new(&inner, inner.n_ctx()) {
+                    Ok(scheduler) => {
                         let _ = ready_tx.send(Ok(()));
-                        Some(whole)
+                        Some(scheduler)
                     }
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
                         return;
                     }
                 };
-                for message in queue {
+                let mut resize_to: Option<(u32, tokio::sync::oneshot::Sender<_>)> = None;
+                loop {
+                    let busy = scheduler.as_ref().is_some_and(|s| !s.idle());
+                    // Wait for work when there is none; otherwise take what
+                    // has arrived and go on stepping.
+                    let message = if busy || resize_to.is_some() {
+                        queue.try_recv().ok()
+                    } else {
+                        queue.recv().ok()
+                    };
                     match message {
-                        Message::Run(job) => {
+                        Some(Message::Generate(req)) => match scheduler.as_mut() {
+                            Some(scheduler) => scheduler.enqueue(*req),
                             // With no context (a resize that could not
-                            // allocate one) the job drops and its caller sees
-                            // the closed reply.
-                            if let Some(whole) = whole.as_mut() {
-                                // A panicking request must not take the model
-                                // down with it: its caller sees the dropped
-                                // reply, and the next request starts from an
-                                // empty cache, since this one's is not trusted.
-                                if catch_unwind(AssertUnwindSafe(|| job(&mut *whole))).is_err() {
-                                    whole.forget();
-                                }
-                            }
+                            // allocate one) the request drops and its
+                            // caller sees the closed reply.
+                            None => drop(req),
+                        },
+                        Some(Message::Resize(n_ctx, reply)) => resize_to = Some((n_ctx, reply)),
+                        // The model is going away and nothing is left to do.
+                        None if !busy && resize_to.is_none() => break,
+                        None => {}
+                    }
+                    // A resize waits for the running requests, and starts
+                    // no new ones meanwhile.
+                    let running = scheduler.as_ref().is_some_and(|s| s.running());
+                    if !running {
+                        if let Some((n_ctx, reply)) = resize_to.take() {
+                            let _ = reply.send(resize(&inner, &mut scheduler, n_ctx));
+                            continue;
                         }
-                        Message::Resize(n_ctx, reply) => {
-                            let _ = reply.send(resize(&inner, &mut whole, n_ctx));
+                    }
+                    if let Some(scheduler) = scheduler.as_mut() {
+                        if !scheduler.idle() {
+                            scheduler.tick(resize_to.is_none());
                         }
                     }
                 }
-                // `whole` (the context) drops here, before this thread's
+                if let Some(scheduler) = scheduler.as_mut() {
+                    scheduler.drain_queue("The model was unloaded");
+                }
+                // `scheduler` (the context) drops here, before this thread's
                 // reference to the model it borrows.
             })
             .map_err(|e| format!("Could not start the decoder thread: {e}"))?;
@@ -89,22 +107,12 @@ impl Decoder {
         }
     }
 
-    /// Queue `job` to run on the context. The returned receiver yields its
-    /// result, or closes if the job panicked.
-    pub(super) fn submit<R, F>(&self, job: F) -> Result<tokio::sync::oneshot::Receiver<R>, String>
-    where
-        R: Send + 'static,
-        F: for<'m> FnOnce(&mut WholeModel<'m>) -> R + Send + 'static,
-    {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        let job: Job = Box::new(move |whole: &mut WholeModel<'_>| {
-            let _ = reply.send(job(whole));
-        });
-        self.send(Message::Run(job))?;
-        Ok(result)
+    /// Hand `req` to the scheduler; its reply says how it ended.
+    pub(super) fn generate(&self, req: Request) -> Result<(), String> {
+        self.send(Message::Generate(Box::new(req)))
     }
 
-    /// Rebuild the context at `n_ctx` tokens once the queued requests are
+    /// Rebuild the context at `n_ctx` tokens once the running requests are
     /// done. On failure the old size is restored if it can be.
     pub(super) async fn resize(&self, n_ctx: u32) -> Result<(), String> {
         let (reply, result) = tokio::sync::oneshot::channel();
@@ -125,30 +133,41 @@ impl Decoder {
 
 /// Free the context, then allocate one of `n_ctx` tokens: freeing first
 /// means the two are never held at once. If the new one cannot be had, the
-/// old size is tried again so the model keeps serving.
+/// old size is tried again so the model keeps serving. Requests still queued
+/// move to the new context.
 fn resize<'m>(
     inner: &'m Inner,
-    whole: &mut Option<WholeModel<'m>>,
+    scheduler: &mut Option<Scheduler<'m>>,
     n_ctx: u32,
 ) -> Result<(), String> {
     let previous = inner.n_ctx();
-    whole.take();
-    match WholeModel::new(inner, n_ctx) {
+    let queued = scheduler
+        .as_mut()
+        .map(Scheduler::take_queue)
+        .unwrap_or_default();
+    scheduler.take();
+    let result = match Scheduler::new(inner, n_ctx) {
         Ok(resized) => {
-            *whole = Some(resized);
+            *scheduler = Some(resized);
             inner.set_n_ctx(n_ctx);
             Ok(())
         }
         Err(error) => {
-            *whole = WholeModel::new(inner, previous).ok();
-            if whole.is_none() {
+            *scheduler = Scheduler::new(inner, previous).ok();
+            if scheduler.is_none() {
                 inner.set_n_ctx(0);
             }
             Err(format!(
                 "Could not resize the context to {n_ctx} tokens: {error}"
             ))
         }
+    };
+    if let Some(scheduler) = scheduler.as_mut() {
+        for req in queued {
+            scheduler.enqueue(req);
+        }
     }
+    result
 }
 
 impl Drop for Decoder {

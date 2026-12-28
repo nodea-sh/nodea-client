@@ -176,6 +176,7 @@ pub async fn handle_message<E: NodeEvents>(
                     code: Some("public_api_disabled"),
                     message: "Your organization turned the public API off for its devices.".into(),
                     prompt_tokens: None,
+                    retry_after_ms: None,
                 },
             );
             let _ = tx
@@ -495,6 +496,7 @@ async fn handle_chat_completion<E: NodeEvents>(
             code: Some(MODEL_NOT_LOADED),
             message,
             prompt_tokens: None,
+            retry_after_ms: None,
         });
     };
     if !generations.attach(request_id, resident.key()).await {

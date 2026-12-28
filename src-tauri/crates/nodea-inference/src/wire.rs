@@ -63,6 +63,7 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
         logprobs: update.logprobs.clone(),
         reasoning: (!update.reasoning.is_empty()).then(|| update.reasoning.clone()),
         tool_call_deltas: update.tool_call_deltas.clone(),
+        retry_after_ms: None,
     }
 }
 
@@ -92,6 +93,7 @@ pub fn generation_error(request_id: &str, error: &GenerationError) -> GeneratedT
         choice_index: None,
         reasoning: None,
         tool_call_deltas: None,
+        retry_after_ms: error.retry_after_ms,
     }
 }
 

@@ -1,0 +1,671 @@
+//! Several requests on one whole-model context ("lanes").
+//!
+//! The context holds one sequence per lane over one pool of KV cells
+//! (unified KV), so a single request can still use the whole context, and
+//! lanes can share cells. The
+//! decoder thread runs a scheduler that, each step, either prefills one
+//! 512-token chunk of one lane's prompt, or decodes one token for every lane
+//! that is generating, in one batch. Prompt chunks never share a batch with
+//! decode tokens: a chunk then runs exactly as it would with the model to
+//! itself, which keeps the prefix cache's whole-batch rule, and a recurrent
+//! or hybrid model never mixes the two.
+//!
+//! Each lane keeps its last conversation's KV cache, as one lane did before:
+//! a new request goes to the idle lane whose cache shares the longest
+//! whole-batch start with its prompt.
+//!
+//! A request reserves the cells it may need before it starts: its prompt and
+//! its `max_tokens`. One that sets no `max_tokens` reserves a fair share and
+//! grows while cells are free; when the pool is full it ends with `length`,
+//! as at the end of the context. Requests wait in a bounded queue for a lane
+//! and cells; a full queue, or a wait longer than `QUEUE_WAIT`, is answered
+//! with `overloaded` and when to retry.
+
+use super::generate::{ChoiceRun, Plan, Step, Tally};
+use super::logits_source::{context_params, prefix_reusable, reusable_prefix, Logits};
+use super::slice::N_BATCH;
+use super::{backend, Inner};
+use crate::types::{GenerationError, GenerationOutcome, TokenUpdate};
+use llama_cpp_4::context::LlamaContext;
+use llama_cpp_4::llama_batch::LlamaBatch;
+use llama_cpp_4::token::LlamaToken;
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::Sender;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+/// Context per lane: a model gets one lane for each this many tokens of
+/// context it fits, up to `MAX_LANES` (D7).
+pub(super) const LANE_CONTEXT: u32 = 8192;
+pub(super) const MAX_LANES: u32 = 4;
+
+/// The longest a request waits for a lane before it is answered with
+/// `overloaded` (Q3).
+pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(10);
+
+/// The most `retry_after_ms` asks a client to wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// How many requests a context of `n_ctx` tokens runs at once.
+pub(super) fn lane_count(n_ctx: u32) -> u32 {
+    (n_ctx / LANE_CONTEXT).clamp(1, MAX_LANES)
+}
+
+/// How many requests may wait for a lane.
+pub(super) fn queue_cap(lanes: u32) -> usize {
+    (8 * lanes as usize).clamp(8, 32)
+}
+
+/// The cells a request reserves before it starts: its prompt and what it
+/// may generate. With no `max_tokens` and more than one lane, a fair share
+/// of the context, prompt included, but room for at least 2,048 tokens
+/// after the prompt; it grows while cells are free.
+pub(super) fn reservation(plan: &Plan, n_ctx: usize, lanes: usize) -> usize {
+    reserve(
+        plan.prompt().len(),
+        plan.max_tokens(),
+        plan.max_tokens_set() || lanes <= 1,
+        n_ctx,
+        lanes,
+    )
+}
+
+fn reserve(prompt: usize, max_tokens: usize, set: bool, n_ctx: usize, lanes: usize) -> usize {
+    let whole = prompt.saturating_add(max_tokens);
+    let cells = if set {
+        whole
+    } else {
+        whole.min((n_ctx / lanes).max(prompt + MIN_FAIR_GENERATE))
+    };
+    cells.min(n_ctx)
+}
+
+/// The fewest tokens a fair-share reservation leaves for the reply.
+const MIN_FAIR_GENERATE: usize = 2048;
+
+/// One generation request, as the decoder receives it.
+pub(super) struct Request {
+    pub(super) plan: Plan,
+    pub(super) cancel: CancellationToken,
+    pub(super) tx: Sender<TokenUpdate>,
+    pub(super) reply: oneshot::Sender<Result<GenerationOutcome, GenerationError>>,
+    pub(super) queued: Instant,
+}
+
+/// One sequence of the context.
+struct Lane {
+    seq: i32,
+    /// The tokens this sequence's cells hold, from position 0.
+    cached: Vec<LlamaToken>,
+    /// How many of `cached` a prefill computed in whole batches from
+    /// position 0: the most a later prompt may keep.
+    whole_batches: usize,
+    /// When it last finished a request, for least-recently-used choices.
+    used_at: u64,
+    active: Option<Active>,
+}
+
+struct Active {
+    req: Request,
+    choice: usize,
+    run: ChoiceRun,
+    tally: Tally,
+    started: Instant,
+    /// Cells this request may hold.
+    reserved: usize,
+    state: State,
+}
+
+enum State {
+    /// Prefilling the prompt from this position.
+    Prefill(usize),
+    /// The token to decode next.
+    Pending(LlamaToken),
+}
+
+impl Lane {
+    /// Cells it holds, or may grow to hold.
+    fn held(&self) -> usize {
+        match &self.active {
+            Some(active) => active.reserved.max(self.cached.len()),
+            None => self.cached.len(),
+        }
+    }
+}
+
+/// One row of a decoded batch: one lane's logits.
+struct Row<'a, 'm> {
+    ctx: &'a LlamaContext<'m>,
+    row: i32,
+}
+
+impl Logits for Row<'_, '_> {
+    fn logits_ctx(&self) -> &LlamaContext<'_> {
+        self.ctx
+    }
+
+    fn logits_at(&self) -> i32 {
+        self.row
+    }
+}
+
+pub(super) struct Scheduler<'m> {
+    inner: &'m Inner,
+    ctx: LlamaContext<'m>,
+    n_ctx: usize,
+    lanes: Vec<Lane>,
+    queue: VecDeque<Request>,
+    /// Whether a sequence's cache can be cut back to any position.
+    reusable: bool,
+    clock: u64,
+    last_was_prefill: bool,
+    /// Decode steps per second, as last measured, for `retry_after_ms`.
+    steps_per_s: f64,
+}
+
+impl<'m> Scheduler<'m> {
+    pub(super) fn new(inner: &'m Inner, n_ctx: u32) -> Result<Self, String> {
+        let lanes = inner.lanes_for(n_ctx);
+        let mut params = context_params(Some(n_ctx), &inner.context);
+        if lanes > 1 {
+            params = params.with_n_seq_max(lanes).with_kv_unified(true);
+        }
+        let ctx = inner
+            .model
+            .new_context(backend(), params)
+            .map_err(|e| format!("Could not create a context: {e}"))?;
+        Ok(Self {
+            inner,
+            ctx,
+            n_ctx: n_ctx as usize,
+            lanes: (0..lanes)
+                .map(|seq| Lane {
+                    seq: seq as i32,
+                    cached: Vec::new(),
+                    whole_batches: 0,
+                    used_at: 0,
+                    active: None,
+                })
+                .collect(),
+            queue: VecDeque::new(),
+            reusable: prefix_reusable(&inner.model),
+            clock: 0,
+            last_was_prefill: false,
+            steps_per_s: 0.0,
+        })
+    }
+
+    /// Whether no request is running or waiting.
+    pub(super) fn idle(&self) -> bool {
+        self.queue.is_empty() && self.lanes.iter().all(|l| l.active.is_none())
+    }
+
+    /// Whether a request is running.
+    pub(super) fn running(&self) -> bool {
+        self.lanes.iter().any(|l| l.active.is_some())
+    }
+
+    /// Queue `req`, or answer it with `overloaded` when the queue is full.
+    pub(super) fn enqueue(&mut self, req: Request) {
+        if self.queue.len() >= queue_cap(self.lanes.len() as u32) {
+            let retry = self.retry_after();
+            let _ = req.reply.send(Err(GenerationError::overloaded(
+                "Every lane of this model is busy and its queue is full",
+                retry,
+            )));
+            return;
+        }
+        self.queue.push_back(req);
+        self.publish();
+    }
+
+    /// The queued requests, for a rebuilt context to take over.
+    pub(super) fn take_queue(&mut self) -> Vec<Request> {
+        let queued = self.queue.drain(..).collect();
+        self.publish();
+        queued
+    }
+
+    /// Answer every queued request: the decoder is going away.
+    pub(super) fn drain_queue(&mut self, why: &str) {
+        for req in self.queue.drain(..) {
+            let _ = req.reply.send(Err(why.to_string().into()));
+        }
+        self.publish();
+    }
+
+    /// One round: drop what waited too long or was cancelled, start what
+    /// fits (unless `admit` is false), then run one step.
+    pub(super) fn tick(&mut self, admit: bool) {
+        self.expire();
+        if admit {
+            self.admit();
+        }
+        if catch_unwind(AssertUnwindSafe(|| self.step())).is_err() {
+            // What a panicking step leaves in the cache is not trusted.
+            eprintln!("A decode step panicked; ending the requests it served");
+            for i in 0..self.lanes.len() {
+                if self.lanes[i].active.is_some() {
+                    self.end(i, Err("Generation panicked".to_string().into()));
+                }
+            }
+            self.ctx.clear_kv_cache();
+            for lane in &mut self.lanes {
+                lane.cached.clear();
+                lane.whole_batches = 0;
+            }
+        }
+        self.publish();
+    }
+
+    fn publish(&self) {
+        let running = self.lanes.iter().filter(|l| l.active.is_some()).count();
+        self.inner.running.store(running as u32, Ordering::Relaxed);
+        self.inner
+            .queued
+            .store(self.queue.len() as u32, Ordering::Relaxed);
+    }
+
+    fn expire(&mut self) {
+        let retry = self.retry_after();
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        for req in self.queue.drain(..) {
+            if req.cancel.is_cancelled() || req.tx.is_closed() {
+                let _ = req.reply.send(Ok(GenerationOutcome::Cancelled));
+            } else if req.queued.elapsed() >= QUEUE_WAIT {
+                let _ = req.reply.send(Err(GenerationError::overloaded(
+                    "Every lane of this model stayed busy",
+                    retry,
+                )));
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.queue = kept;
+    }
+
+    /// When a lane is likely to be free: the soonest any running request
+    /// reaches its reservation at the measured decode rate.
+    fn retry_after(&self) -> Duration {
+        let soonest = self
+            .lanes
+            .iter()
+            .filter_map(|l| {
+                l.active
+                    .as_ref()
+                    .map(|a| a.reserved.saturating_sub(l.cached.len()))
+            })
+            .min();
+        let seconds = match soonest {
+            Some(tokens) if self.steps_per_s > 0.0 => tokens as f64 / self.steps_per_s,
+            _ => 1.0,
+        };
+        Duration::from_secs(seconds.ceil().max(1.0) as u64).min(MAX_RETRY_AFTER)
+    }
+
+    /// Start queued requests, oldest first, while a lane and the cells they
+    /// reserve are free.
+    fn admit(&mut self) {
+        while let Some(front) = self.queue.front() {
+            let prompt = front.plan.prompt();
+            let Some(lane) = self.pick_lane(prompt) else {
+                return;
+            };
+            let keep = self.keepable(lane, prompt);
+            let need = reservation(&front.plan, self.n_ctx, self.lanes.len());
+            if !self.make_room(lane, need) {
+                return;
+            }
+            let req = self.queue.pop_front().expect("front was Some");
+            let keep = self.cut(lane, keep);
+            match ChoiceRun::new(&self.inner.model, &req.plan, 0) {
+                Ok(run) => {
+                    let tally = Tally::with_cached(keep);
+                    self.lanes[lane].active = Some(Active {
+                        req,
+                        choice: 0,
+                        run,
+                        tally,
+                        started: Instant::now(),
+                        reserved: need,
+                        state: State::Prefill(keep),
+                    });
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    let _ = req.reply.send(Err(error.into()));
+                }
+            }
+        }
+    }
+
+    /// The idle lane whose cache shares the longest whole-batch start with
+    /// `prompt`; ties go to the one used least recently.
+    fn pick_lane(&self, prompt: &[LlamaToken]) -> Option<usize> {
+        (0..self.lanes.len())
+            .filter(|&i| self.lanes[i].active.is_none())
+            .max_by_key(|&i| {
+                (
+                    self.keepable(i, prompt),
+                    std::cmp::Reverse(self.lanes[i].used_at),
+                )
+            })
+    }
+
+    fn keepable(&self, lane: usize, prompt: &[LlamaToken]) -> usize {
+        if !self.reusable {
+            return 0;
+        }
+        let lane = &self.lanes[lane];
+        reusable_prefix(&lane.cached, lane.whole_batches, prompt)
+    }
+
+    /// Free cells for `need` on `lane` by emptying other idle lanes' caches,
+    /// least recently used first. False when running requests hold too much.
+    fn make_room(&mut self, lane: usize, need: usize) -> bool {
+        loop {
+            let others: usize = (0..self.lanes.len())
+                .filter(|&i| i != lane)
+                .map(|i| self.lanes[i].held())
+                .sum();
+            if others + need <= self.n_ctx {
+                return true;
+            }
+            let victim = (0..self.lanes.len())
+                .filter(|&i| {
+                    i != lane && self.lanes[i].active.is_none() && !self.lanes[i].cached.is_empty()
+                })
+                .min_by_key(|&i| self.lanes[i].used_at);
+            match victim {
+                Some(i) => self.forget(i),
+                None => return false,
+            }
+        }
+    }
+
+    /// Cut `lane`'s cache back to its first `keep` tokens. Returns what was
+    /// kept: nothing when the cut cannot be made.
+    fn cut(&mut self, lane: usize, keep: usize) -> usize {
+        let seq = self.lanes[lane].seq as u32;
+        let len = self.lanes[lane].cached.len();
+        let cut = keep > 0
+            && (keep == len
+                || self
+                    .ctx
+                    .clear_kv_cache_seq(Some(seq), Some(keep as u32), None)
+                    .unwrap_or(false));
+        if !cut {
+            self.forget(lane);
+            return 0;
+        }
+        let lane = &mut self.lanes[lane];
+        lane.cached.truncate(keep);
+        lane.whole_batches = keep;
+        keep
+    }
+
+    /// Empty `lane`'s cache: after a failed, cancelled or panicked request,
+    /// whatever it holds is not trusted.
+    fn forget(&mut self, lane: usize) {
+        let seq = self.lanes[lane].seq as u32;
+        let _ = self.ctx.clear_kv_cache_seq(Some(seq), None, None);
+        let lane = &mut self.lanes[lane];
+        lane.cached.clear();
+        lane.whole_batches = 0;
+    }
+
+    /// One prompt chunk of the request that started first, or one decode
+    /// token for every generating lane. With both waiting they take turns,
+    /// so prompts do not stall replies, nor replies new prompts.
+    fn step(&mut self) {
+        let prefilling = (0..self.lanes.len())
+            .filter(|&i| {
+                matches!(
+                    self.lanes[i].active.as_ref().map(|a| &a.state),
+                    Some(State::Prefill(_))
+                )
+            })
+            .min_by_key(|&i| self.lanes[i].active.as_ref().map(|a| a.started));
+        let decoding: Vec<usize> = (0..self.lanes.len())
+            .filter(|&i| {
+                matches!(
+                    self.lanes[i].active.as_ref().map(|a| &a.state),
+                    Some(State::Pending(_))
+                )
+            })
+            .collect();
+        match prefilling {
+            Some(lane) if decoding.is_empty() || !self.last_was_prefill => {
+                self.last_was_prefill = true;
+                self.prefill(lane);
+            }
+            _ if !decoding.is_empty() => {
+                self.last_was_prefill = false;
+                self.decode(&decoding);
+            }
+            _ => {}
+        }
+    }
+
+    /// Run the next chunk of `lane`'s prompt, in a batch of its own.
+    fn prefill(&mut self, lane: usize) {
+        let active = self.lanes[lane].active.as_ref().expect("prefilling");
+        if active.req.cancel.is_cancelled() {
+            eprintln!("Generation cancelled by the backend");
+            self.end(lane, Ok(GenerationOutcome::Cancelled));
+            return;
+        }
+        let State::Prefill(from) = active.state else {
+            return;
+        };
+        let prompt = active.req.plan.prompt();
+        let to = (from + N_BATCH as usize).min(prompt.len());
+        let seq = self.lanes[lane].seq;
+        let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
+        for (pos, &token) in prompt.iter().enumerate().take(to).skip(from) {
+            if let Err(e) = batch.add(token, pos as i32, &[seq], pos + 1 == prompt.len()) {
+                self.end(lane, Err(format!("Could not batch the prompt: {e}").into()));
+                return;
+            }
+        }
+        if let Err(e) = self.ctx.decode(&mut batch) {
+            self.end(
+                lane,
+                Err(format!("Could not decode the prompt: {e}").into()),
+            );
+            return;
+        }
+        let len = prompt.len();
+        let chunk = prompt[from..to].to_vec();
+        let full = chunk.len() == N_BATCH as usize;
+        let lane_state = &mut self.lanes[lane];
+        lane_state.cached.extend_from_slice(&chunk);
+        if full {
+            lane_state.whole_batches = lane_state.cached.len();
+        }
+        self.inner
+            .prefilled
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        if to < len {
+            self.lanes[lane].active.as_mut().expect("prefilling").state = State::Prefill(to);
+        } else {
+            self.sample(lane, batch.n_tokens() - 1);
+        }
+    }
+
+    /// Decode one token for each of `lanes` in one batch.
+    fn decode(&mut self, lanes: &[usize]) {
+        let started = Instant::now();
+        let mut batch = LlamaBatch::new(lanes.len(), self.lanes.len() as i32);
+        let mut rows = Vec::with_capacity(lanes.len());
+        for &lane in lanes {
+            if !self.room_for_one(lane) {
+                // The pool is full: this reply ends here, as at the end of
+                // the context.
+                self.finish_choice(lane);
+                continue;
+            }
+            let state = &self.lanes[lane];
+            let State::Pending(token) = state.active.as_ref().expect("decoding").state else {
+                continue;
+            };
+            if let Err(e) = batch.add(token, state.cached.len() as i32, &[state.seq], true) {
+                self.end(lane, Err(format!("Could not batch a token: {e}").into()));
+                continue;
+            }
+            rows.push((lane, token));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        if let Err(e) = self.ctx.decode(&mut batch) {
+            for &(lane, _) in &rows {
+                self.end(lane, Err(format!("Decode failed: {e}").into()));
+            }
+            return;
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        if seconds > 0.0 {
+            self.steps_per_s = 1.0 / seconds;
+        }
+        for (row, &(lane, token)) in rows.iter().enumerate() {
+            self.lanes[lane].cached.push(token);
+            self.sample(lane, row as i32);
+        }
+    }
+
+    /// Whether `lane` may take one more cell: within its reservation, or the
+    /// reservation can grow into free cells.
+    fn room_for_one(&mut self, lane: usize) -> bool {
+        let len = self.lanes[lane].cached.len();
+        let reserved = self.lanes[lane].active.as_ref().expect("running").reserved;
+        if len < reserved {
+            return true;
+        }
+        let held: usize = self.lanes.iter().map(Lane::held).sum();
+        if held < self.n_ctx {
+            self.lanes[lane].active.as_mut().expect("running").reserved = reserved + 1;
+            return true;
+        }
+        // Idle lanes' caches give way to a running reply.
+        let victim = (0..self.lanes.len())
+            .filter(|&i| self.lanes[i].active.is_none() && !self.lanes[i].cached.is_empty())
+            .min_by_key(|&i| self.lanes[i].used_at);
+        match victim {
+            Some(i) => {
+                self.forget(i);
+                self.room_for_one(lane)
+            }
+            None => false,
+        }
+    }
+
+    /// Read `lane`'s logits at `row` of the batch just decoded.
+    fn sample(&mut self, lane: usize, row: i32) {
+        let model = &self.inner.model;
+        let ctx = &self.ctx;
+        let active = self.lanes[lane].active.as_mut().expect("running");
+        let step = catch_unwind(AssertUnwindSafe(|| {
+            active.run.step(
+                model,
+                &active.req.plan,
+                &active.req.tx,
+                &mut Row { ctx, row },
+                &active.req.cancel,
+            )
+        }));
+        match step {
+            Ok(Ok(Step::Feed(token))) => active.state = State::Pending(token),
+            Ok(Ok(Step::Finished)) => self.finish_choice(lane),
+            Ok(Ok(Step::Cancelled)) => self.end(lane, Ok(GenerationOutcome::Cancelled)),
+            Ok(Err(error)) => self.end(lane, Err(error.into())),
+            Err(_) => self.end(lane, Err("Generation panicked".to_string().into())),
+        }
+    }
+
+    /// Send the end of `lane`'s current choice, then start the next one or
+    /// end the request.
+    fn finish_choice(&mut self, lane: usize) {
+        let active = self.lanes[lane].active.as_mut().expect("running");
+        let model = &self.inner.model;
+        let next = active.choice + 1;
+        let run = match ChoiceRun::new(model, &active.req.plan, next.min(active.req.plan.n() - 1)) {
+            Ok(run) => std::mem::replace(&mut active.run, run),
+            Err(error) => {
+                self.end(lane, Err(error.into()));
+                return;
+            }
+        };
+        match run.finish(&active.req.plan, &active.req.tx, &mut active.tally) {
+            Ok(Some(())) if next < active.req.plan.n() => {
+                active.choice = next;
+                let prompt = active.req.plan.prompt().to_vec();
+                let keep = self.keepable(lane, &prompt);
+                let keep = self.cut(lane, keep);
+                self.lanes[lane].active.as_mut().expect("running").state = State::Prefill(keep);
+            }
+            Ok(Some(())) => self.end(lane, Ok(GenerationOutcome::Completed)),
+            Ok(None) => self.end(lane, Ok(GenerationOutcome::Cancelled)),
+            Err(error) => self.end(lane, Err(error.into())),
+        }
+    }
+
+    /// End `lane`'s request with `outcome`.
+    fn end(&mut self, lane: usize, outcome: Result<GenerationOutcome, GenerationError>) {
+        let Some(active) = self.lanes[lane].active.take() else {
+            return;
+        };
+        match &outcome {
+            Ok(GenerationOutcome::Completed) => active
+                .tally
+                .log(active.req.plan.prompt().len(), active.started),
+            Ok(_) => self.forget(lane),
+            Err(error) => {
+                eprintln!("{}", error.message);
+                self.forget(lane);
+            }
+        }
+        self.clock += 1;
+        self.lanes[lane].used_at = self.clock;
+        let _ = active.req.reply.send(outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_lane_per_8192_tokens_of_context_up_to_four() {
+        assert_eq!(lane_count(4096), 1);
+        assert_eq!(lane_count(16_383), 1);
+        assert_eq!(lane_count(16_384), 2);
+        assert_eq!(lane_count(24_576), 3);
+        assert_eq!(lane_count(32_768), 4);
+        assert_eq!(lane_count(262_144), 4);
+    }
+
+    #[test]
+    fn a_reservation_is_the_prompt_and_max_tokens_or_a_fair_share() {
+        // max_tokens set: exactly what the request may use.
+        assert_eq!(reserve(100, 500, true, 32_768, 4), 600);
+        // Unset with four lanes: a quarter of the pool, prompt included...
+        assert_eq!(reserve(100, 32_668, false, 32_768, 4), 8192);
+        // ...four of which fit the pool together...
+        assert!(4 * reserve(1000, 31_768, false, 32_768, 4) <= 32_768);
+        // ...but at least 2,048 tokens after a long prompt.
+        assert_eq!(reserve(7000, 25_768, false, 32_768, 4), 9048);
+        // Never more than the context.
+        assert_eq!(reserve(30_000, 5000, true, 32_768, 4), 32_768);
+    }
+
+    #[test]
+    fn the_queue_holds_eight_per_lane_between_eight_and_thirty_two() {
+        assert_eq!(queue_cap(1), 8);
+        assert_eq!(queue_cap(2), 16);
+        assert_eq!(queue_cap(4), 32);
+    }
+}

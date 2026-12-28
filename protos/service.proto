@@ -77,6 +77,10 @@ message GeneratedText {
   //   "context_length_exceeded" - the prompt does not fit the model's context;
   //   "invalid_request" - something else in the request this node cannot
   //   serve, e.g. a logit_bias token id outside the model's vocabulary.
+  // And, though not the request's fault:
+  //   "overloaded" - every lane of the model was busy and the request could
+  //   not wait for one; retry_after_ms says when to try again, or try another
+  //   node.
   // Unset for the node's own failures. A backend that predates it reads
   // `error` alone and keeps answering 502.
   optional string error_code = 10;
@@ -95,6 +99,10 @@ message GeneratedText {
   // which is still sent whole. Sent only when the request set
   // tool_call_deltas.
   optional string tool_call_deltas = 12;
+
+  // With error_code "overloaded": how long until a lane of the model is
+  // likely to be free, in milliseconds. A guess from the requests running.
+  optional uint32 retry_after_ms = 13;
 }
 
 message Heartbeat {
@@ -239,6 +247,11 @@ message LoadedModel {
   // the node has. Unset for an embedding model, and from a node that predates
   // it, whose caches are all f16.
   optional string kv_cache = 6;
+  // Requests it runs at once (one per 8,192 tokens of context, up to 4).
+  // They share the context's KV cells, so one request may still use all of
+  // n_ctx. Unset for an embedding model or a pool part, and from a node that
+  // predates it: one at a time.
+  optional uint32 lanes = 7;
 }
 
 

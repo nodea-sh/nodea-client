@@ -731,6 +731,7 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
             choice_index: Some(2),
             reasoning: Some("hm".to_string()),
             tool_call_deltas: Some("[]".to_string()),
+            retry_after_ms: Some(3000),
         })),
         user_id: String::new(),
         device_id: "device-1".to_string(),

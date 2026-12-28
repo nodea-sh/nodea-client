@@ -50,6 +50,7 @@ fn device_identity_carries_its_residents() {
             kind: "chat".into(),
             memory_mb: 700,
             kv_cache: Some("q8_0".into()),
+            lanes: Some(4),
         }],
         ..old
     };
