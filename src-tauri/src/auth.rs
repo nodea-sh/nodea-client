@@ -112,6 +112,11 @@ fn supabase_redirect_url() -> String {
     )
 }
 
+/// The backend's HTTP API base URL, which also serves the device endpoints.
+pub(crate) fn api_base_url() -> &'static str {
+    BACKEND_URL.trim_end_matches('/')
+}
+
 /// How long to wait for the user to finish in the browser before giving up.
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
 

@@ -4,12 +4,15 @@
 mod app_updater;
 mod auth;
 mod grpc_client;
+mod managed_mode;
 mod popover;
 
 // The node's core lives in the library (see lib.rs) so integration tests can
 // reach it; these re-exports keep `crate::…` paths working in the binary.
 pub use ai4all_tauri::{devlog, model_manager, openai_request, proto, protocol, reconnect, status};
+pub use nodea_node::managed_session;
 
+use ai4all_tauri::credential::{Credential, UserSession};
 use ai4all_tauri::power::{self, PowerSettings, PowerView};
 use ai4all_tauri::token_store::{StoredTokens, TokenStore};
 use std::fs;
@@ -242,8 +245,9 @@ struct MessageLogEntry {
 // Derive Clone to make AppState compatible with Tauri's state management
 #[derive(Clone)]
 struct AppState {
-    access_token: Arc<Mutex<Option<String>>>,
-    refresh_token: Arc<Mutex<Option<String>>>,
+    /// The signed-in user's session, or on a managed device the device
+    /// credential. Chosen at startup and never switched.
+    credential: Arc<Credential>,
     device_id: Arc<String>, // Wrap in Arc for Clone
     message_log: Arc<Mutex<Vec<MessageLogEntry>>>,
     model_manager: model_manager::SharedModelManager,
@@ -288,6 +292,16 @@ struct AppState {
     local_api: Arc<ai4all_tauri::local_api::LocalApiService>,
 }
 
+impl AppState {
+    /// The user session, or why there is none: a managed device has no
+    /// user to sign in.
+    fn user_session(&self) -> Result<&UserSession, String> {
+        self.credential
+            .user_session()
+            .ok_or_else(|| "This device is managed by its organization".to_string())
+    }
+}
+
 /// Login with email and password
 #[tauri::command]
 async fn login_email_password(
@@ -296,16 +310,17 @@ async fn login_email_password(
     email: String,
     password: String,
 ) -> Result<String, String> {
+    let user = state.user_session()?;
     let auth_result = auth::authenticate_email_password(email, password)
         .await
         .map_err(|e| e.to_string())?;
 
     // Update in-memory state
-    let mut token = state.access_token.lock().await;
+    let mut token = user.access_token.lock().await;
     *token = Some(auth_result.access_token.clone());
     drop(token);
 
-    let mut refresh = state.refresh_token.lock().await;
+    let mut refresh = user.refresh_token.lock().await;
     *refresh = Some(auth_result.refresh_token.clone());
     drop(refresh);
 
@@ -330,16 +345,17 @@ async fn login_oauth(
     app_handle: tauri::AppHandle,
     provider: String,
 ) -> Result<String, String> {
+    let user = state.user_session()?;
     let auth_result = auth::authenticate_oauth(&provider)
         .await
         .map_err(|e| e.to_string())?;
 
     // Update in-memory state
-    let mut token = state.access_token.lock().await;
+    let mut token = user.access_token.lock().await;
     *token = Some(auth_result.access_token.clone());
     drop(token);
 
-    let mut refresh = state.refresh_token.lock().await;
+    let mut refresh = user.refresh_token.lock().await;
     *refresh = Some(auth_result.refresh_token.clone());
     drop(refresh);
 
@@ -375,11 +391,12 @@ async fn logout(
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     // Clear in-memory state
-    let mut token = state.access_token.lock().await;
+    let user = state.user_session()?;
+    let mut token = user.access_token.lock().await;
     *token = None;
     drop(token);
 
-    let mut refresh = state.refresh_token.lock().await;
+    let mut refresh = user.refresh_token.lock().await;
     *refresh = None;
     drop(refresh);
 
@@ -400,8 +417,10 @@ async fn logout(
 
 #[tauri::command]
 async fn is_authenticated(state: tauri::State<'_, AppState>) -> Result<bool, String> {
-    let token = state.access_token.lock().await;
-    Ok(token.is_some())
+    match state.credential.user_session() {
+        Some(user) => Ok(user.access_token.lock().await.is_some()),
+        None => Ok(false),
+    }
 }
 
 /// This machine's persistent device id, so the frontend can highlight "this
@@ -552,13 +571,21 @@ async fn connect_grpc(
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     // Only a presence check: connect_with_retry reads the token itself, per
-    // attempt, so a refresh mid-retry actually reaches the next attempt.
-    if state.access_token.lock().await.is_none() {
-        return Err("Not authenticated".to_string());
+    // attempt, so a refresh mid-retry actually reaches the next attempt. A
+    // managed device gets its token from the device credential.
+    if let Some(user) = state.credential.user_session() {
+        if user.access_token.lock().await.is_none() {
+            return Err("Not authenticated".to_string());
+        }
     }
+    start_connection(state.inner().clone(), app_handle).await;
+    Ok(())
+}
 
+/// Start the connection loop in the background, replacing any running one.
+pub(crate) async fn start_connection(state: AppState, app_handle: tauri::AppHandle) {
     let device_id = state.device_id.as_ref().clone();
-    let state_clone = state.inner().clone();
+    let state_clone = state.clone();
 
     // Cancel any still-running previous connection before starting a fresh
     // one (e.g. a quick pause/resume) - see CancellationToken usage in
@@ -624,8 +651,6 @@ async fn connect_grpc(
             }
         }
     });
-
-    Ok(())
 }
 
 /// Pause a pool member (spec §12.8, US-066): report `draining` so the
@@ -1118,12 +1143,13 @@ pub(crate) async fn refresh_access_token_into_state(
     state: &AppState,
     app_handle: &tauri::AppHandle,
 ) -> Option<String> {
-    let refresh_token = state.refresh_token.lock().await.clone()?;
+    let user = state.credential.user_session()?;
+    let refresh_token = user.refresh_token.lock().await.clone()?;
 
     match auth::refresh_access_token(refresh_token).await {
         Ok(auth_result) => {
-            *state.access_token.lock().await = Some(auth_result.access_token.clone());
-            *state.refresh_token.lock().await = Some(auth_result.refresh_token.clone());
+            *user.access_token.lock().await = Some(auth_result.access_token.clone());
+            *user.refresh_token.lock().await = Some(auth_result.refresh_token.clone());
             if let Err(e) = save_tokens_to_store(
                 app_handle,
                 &auth_result.access_token,
@@ -1168,7 +1194,8 @@ async fn auto_login(
     let is_authenticated = check_stored_auth_internal(state.clone(), app_handle).await?;
 
     if is_authenticated {
-        let token = state.access_token.lock().await;
+        let user = state.user_session()?;
+        let token = user.access_token.lock().await;
         Ok(token.clone())
     } else {
         Ok(None)
@@ -1189,6 +1216,10 @@ async fn check_stored_auth_internal(
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<bool, String> {
+    // A managed device has no user session to restore.
+    let Some(user) = state.credential.user_session() else {
+        return Ok(false);
+    };
     // Try to load tokens from store
     let (access_token, refresh_token) = match load_tokens_from_store(&app_handle).await {
         Ok(tokens) => tokens,
@@ -1200,11 +1231,11 @@ async fn check_stored_auth_internal(
 
     if let Ok(_user) = validation_result {
         // Token is valid, update in-memory state
-        let mut token = state.access_token.lock().await;
+        let mut token = user.access_token.lock().await;
         *token = Some(access_token.clone());
         drop(token);
 
-        let mut refresh = state.refresh_token.lock().await;
+        let mut refresh = user.refresh_token.lock().await;
         *refresh = Some(refresh_token);
         drop(refresh);
 
@@ -1224,11 +1255,11 @@ async fn check_stored_auth_internal(
     match refresh_result {
         Ok(auth_result) => {
             // Update both in-memory and persistent storage
-            let mut token = state.access_token.lock().await;
+            let mut token = user.access_token.lock().await;
             *token = Some(auth_result.access_token.clone());
             drop(token);
 
-            let mut refresh = state.refresh_token.lock().await;
+            let mut refresh = user.refresh_token.lock().await;
             *refresh = Some(auth_result.refresh_token.clone());
             drop(refresh);
 
@@ -1528,19 +1559,18 @@ fn main() {
             println!("Model cache directory: {:?}", model_cache_dir);
 
             // Keychain on macOS, DPAPI on Windows, an owner-only file elsewhere.
-            let device_key = match nodea_p2p::keystore::DeviceKey::load_or_create(
-                &nodea_p2p::secret::SecretStore::for_desktop(
-                    &app_data_dir,
-                    ai4all_tauri::token_store::KEYCHAIN_SERVICE,
-                    "device_key",
-                ),
-            ) {
-                Ok(key) => Some(Arc::new(key)),
-                Err(e) => {
-                    eprintln!("Device key unavailable, P2P links disabled: {}", e);
-                    None
-                }
-            };
+            let device_key = nodea_p2p::keystore::DeviceKey::load_or_create(
+                &managed_mode::device_key_store(&app_data_dir),
+            )
+            .map(Arc::new);
+            if let Err(e) = &device_key {
+                eprintln!("Device key unavailable, P2P links disabled: {}", e);
+            }
+            // With a managed configuration the device connects with its own
+            // credential; without one, as the signed-in user.
+            let credential = managed_mode::credential(&app_data_dir, &device_id, &device_key);
+            let managed = credential.is_managed();
+            let device_key = device_key.ok();
 
             let p2p = ai4all_tauri::p2p::P2pRuntime::new(
                 &device_id,
@@ -1571,8 +1601,7 @@ fn main() {
 
             // Store in app state
             app.manage(AppState {
-                access_token: Arc::new(Mutex::new(None)),
-                refresh_token: Arc::new(Mutex::new(None)),
+                credential: Arc::new(credential),
                 device_id: Arc::new(device_id),
                 message_log: Arc::new(Mutex::new(Vec::new())),
                 model_manager,
@@ -1592,6 +1621,9 @@ fn main() {
                 power: Arc::new(PowerSettings::new(&app_data_dir)),
             });
             app.manage(popover::PopoverState::default());
+            if managed {
+                tauri::async_runtime::spawn(managed_mode::start(app.handle().clone()));
+            }
             tauri::async_runtime::spawn(watch_power(app.handle().clone()));
 
             build_tray(app)?;
@@ -1672,6 +1704,8 @@ fn main() {
             get_local_api,
             set_local_api_enabled,
             regenerate_local_token,
+            managed_mode::managed_status,
+            managed_mode::device_access_token,
             get_power_state,
             set_plugged_in_only,
             hold_sharing_for_battery,
