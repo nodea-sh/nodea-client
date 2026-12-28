@@ -84,3 +84,61 @@ jobs:
             packaging/macos/nodea-managed.sample.mobileconfig
           if-no-files-found: error
           retention-days: 7
+
+  windows-msi:
+    runs-on: windows-latest
+    env:
+      # As in release.yml: the image's STL refuses its own libclang's version.
+      BINDGEN_EXTRA_CLANG_ARGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+    steps:
+      - uses: actions/checkout@v4
+
+      # The llama.cpp submodule has paths over MAX_PATH (as in ci.yml).
+      - name: Enable long paths
+        shell: pwsh
+        run: git config --system core.longpaths true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-packaging-windows-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-packaging-windows-
+
+      - name: Provide compile-time env
+        shell: bash
+        run: cp .env.test .env.production
+
+      - run: npm ci
+
+      # WiX's light runs the ICE validation on the MSI as it links it, the
+      # managed-install fragment included; a failing ICE fails this step.
+      - name: Build the MSI
+        shell: bash
+        run: npm run tauri build -- --bundles msi --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Check the MSI, install it with properties and uninstall it
+        shell: pwsh
+        run: |
+          $found = @(Get-ChildItem src-tauri/target/release/bundle/msi/*.msi)
+          if ($found.Count -ne 1) { Write-Host "::error::expected one MSI, found $($found.Count)"; exit 1 }
+          $msi = $found[0].FullName
+          pwsh -File packaging/windows/check_msi.ps1 -Msi $msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $msi out/Nodea-windows.msi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging-windows
+          path: out/Nodea-windows.msi
+          if-no-files-found: error
+          retention-days: 7

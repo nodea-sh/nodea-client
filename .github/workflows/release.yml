@@ -389,6 +389,14 @@ jobs:
           # files could never be installed by the in-app updater.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Windows code signing (Azure Artifact Signing). artifact-signing-cli
+          # reads the three AZURE_* credentials itself.
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
         run: |
           set -euo pipefail
 
@@ -426,7 +434,21 @@ jobs:
             # otherwise collapse into "failed to sign app".
             npm run tauri build -- --verbose
           elif [ "${{ matrix.platform }}" = "windows" ]; then
-            npm run tauri build -- --features vulkan
+            # Signed through Azure Artifact Signing (Trusted Signing) when its
+            # secrets are set: the bundler runs the sign command on the exe
+            # and the MSI before it signs the updater bundle, so the updater
+            # signature covers the signed MSI.
+            if [ -n "${AZURE_CLIENT_ID:-}" ] && [ -n "${AZURE_CLIENT_SECRET:-}" ] && [ -n "${AZURE_TENANT_ID:-}" ] \
+               && [ -n "${AZURE_SIGNING_ENDPOINT:-}" ] && [ -n "${AZURE_SIGNING_ACCOUNT:-}" ] && [ -n "${AZURE_SIGNING_PROFILE:-}" ]; then
+              cargo install --locked artifact-signing-cli
+              SIGN="artifact-signing-cli -e $AZURE_SIGNING_ENDPOINT -a $AZURE_SIGNING_ACCOUNT -c $AZURE_SIGNING_PROFILE -d Nodea %1"
+              CONFIG=$(SIGN="$SIGN" node -e 'console.log(JSON.stringify({bundle:{windows:{signCommand:process.env.SIGN}}}))')
+              echo "Signing with Azure Artifact Signing account $AZURE_SIGNING_ACCOUNT"
+              npm run tauri build -- --features vulkan --config "$CONFIG"
+            else
+              echo "::warning::No Azure Artifact Signing secrets configured - producing an unsigned MSI."
+              npm run tauri build -- --features vulkan
+            fi
           else
             # libvulkan.so.1 is the system's loader, which finds the user's
             # GPU driver; a bundled copy would not. linuxdeploy must still be
