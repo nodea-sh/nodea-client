@@ -115,6 +115,9 @@ message PoolPlacement {
   uint32 position = 4;             // 0-based order in the pipeline
   uint32 pool_size = 5;
   uint32 n_layer = 6;              // whole-model layer count
+  // The context window, in tokens, every member of the pool loads its part with.
+  // Unset: the fixed 8,192 of backends that predate it.
+  optional uint32 n_ctx = 7;
 }
 
 // Hidden states passed between pipeline members: the activations a stage emits
@@ -229,8 +232,8 @@ message ModelLoadStatus {
   // Set for a pool part, so the backend knows this load is a shard and which
   // one (spec §11.1). Unset for a whole-model load.
   optional PoolPlacement placement = 6;
-  // Set with status "ready" for a whole-model load: the context window, in
-  // tokens, the node loaded the model with. Unset from a node that predates it.
+  // Set with status "ready" for a whole-model load or a pool part: the context
+  // window, in tokens, the node loaded it with. Unset from a node that predates it.
   optional uint32 n_ctx = 7;
 }
 
