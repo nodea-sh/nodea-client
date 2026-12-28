@@ -55,13 +55,17 @@ pub struct Resident {
     /// The layer range of a pool part; None for a whole model.
     range: Option<LayerRange>,
     kind: ModelKind,
-    /// The context a whole model runs with now; 0 for a pool part. A shrink
-    /// to make room for another model lowers it.
+    /// The context a whole model runs with now, or a pool part's (which
+    /// never changes). A shrink to make room for another model lowers a whole
+    /// model's.
     n_ctx: AtomicU32,
+    /// The context a pool part's placement asked for (None: none, the fixed
+    /// default); None for a whole model. What a restore loads it with again.
+    requested_n_ctx: Option<u32>,
     /// The context a whole model loaded with: it never grows past it.
     loaded_n_ctx: u32,
     /// The memory a whole model takes at its context, as llama.cpp projects
-    /// it; 0 for a pool part (it is resident alone).
+    /// it, or a pool part's, measured once its context was allocated.
     memory_mb: AtomicU32,
     /// A pool part's slice, for a stage to run on without the lock.
     slice: Option<Arc<ModelSlice>>,
@@ -85,6 +89,12 @@ impl Resident {
 
     pub fn n_ctx(&self) -> Option<u32> {
         Some(self.n_ctx.load(Ordering::Relaxed)).filter(|&n| n > 0)
+    }
+
+    /// The context a pool part's placement asked for; None for a whole model
+    /// or a placement that asked for none.
+    pub fn requested_n_ctx(&self) -> Option<u32> {
+        self.requested_n_ctx
     }
 
     pub fn memory_mb(&self) -> Option<u32> {
@@ -205,7 +215,7 @@ enum PlanKind {
         /// The other whole models, whose contexts may shrink to make room.
         others: Vec<Arc<Resident>>,
     },
-    Part(LayerRange),
+    Part(LayerRange, Option<u32>),
 }
 
 /// A model built from a `LoadPlan`, not yet in the set.
@@ -213,6 +223,7 @@ pub struct Built {
     key: String,
     path: PathBuf,
     range: Option<LayerRange>,
+    requested_n_ctx: Option<u32>,
     kind: ModelKind,
     loaded: Loaded,
     memory_mb: Option<u32>,
@@ -228,8 +239,9 @@ impl LoadPlan {
                     .await
                     .map_err(|e| format!("Reading the model's header panicked: {e}"))??
             }
-            PlanKind::Part(_) => ModelKind::Chat,
+            PlanKind::Part(..) => ModelKind::Chat,
         };
+        let mut requested_n_ctx = None;
         let (loaded, range, memory_mb) = match self.kind {
             PlanKind::Whole {
                 options,
@@ -307,21 +319,27 @@ impl LoadPlan {
                 let memory_mb = model.memory_mb().or(estimate);
                 (Loaded::Whole(model), None, memory_mb)
             }
-            PlanKind::Part(range) => {
+            PlanKind::Part(range, n_ctx) => {
+                // The context the backend planned for the pool, clamped to
+                // the trained context by the slice; the old fixed size from
+                // a backend that plans none.
                 let options = LoadOptions {
-                    n_ctx: ContextSize::Fixed(POOL_CONTEXT),
+                    n_ctx: ContextSize::Fixed(n_ctx.unwrap_or(POOL_CONTEXT)),
                     ..LoadOptions::default()
                 };
                 let slice = ModelSlice::load(&self.path, range, options)
                     .await
                     .map_err(|e| e.to_string())?;
-                (Loaded::Part(Arc::new(slice)), Some(range), None)
+                requested_n_ctx = n_ctx;
+                let memory_mb = slice.memory_mb();
+                (Loaded::Part(Arc::new(slice)), Some(range), memory_mb)
             }
         };
         Ok(Built {
             key: self.key,
             path: self.path,
             range,
+            requested_n_ctx,
             kind,
             loaded,
             memory_mb,
@@ -502,12 +520,12 @@ impl ModelManager {
                     },
                 })
             }
-            LoadTarget::Part { path, range } => {
+            LoadTarget::Part { path, range, n_ctx } => {
                 self.unload_all();
                 Ok(LoadPlan {
                     key: key.to_string(),
                     path,
-                    kind: PlanKind::Part(range),
+                    kind: PlanKind::Part(range, n_ctx),
                 })
             }
         }
@@ -518,7 +536,7 @@ impl ModelManager {
         let n_ctx = match &built.loaded {
             Loaded::Whole(model) => model.info().n_ctx,
             Loaded::Embedding(model) => Some(model.max_input_tokens()),
-            Loaded::Part(_) => None,
+            Loaded::Part(slice) => Some(slice.n_ctx()),
         };
         let slice = match &built.loaded {
             Loaded::Part(slice) => Some(slice.clone()),
@@ -529,6 +547,7 @@ impl ModelManager {
             key: built.key.clone(),
             path: built.path,
             range: built.range,
+            requested_n_ctx: built.requested_n_ctx,
             kind: built.kind,
             n_ctx: AtomicU32::new(n_ctx.unwrap_or(0)),
             loaded_n_ctx: n_ctx.unwrap_or(0),
@@ -553,16 +572,19 @@ impl ModelManager {
     }
 
     /// Load layers `range` of the GGUF at `path` under `key`, as this node's
-    /// pool part: every other resident is unloaded first (R2.1).
+    /// pool part, with a context of `n_ctx` tokens (None: `POOL_CONTEXT`):
+    /// every other resident is unloaded first (R2.1).
     pub async fn load_part_as(
         &mut self,
         key: &str,
         model_path: impl AsRef<Path>,
         range: LayerRange,
+        n_ctx: Option<u32>,
     ) -> Result<(), String> {
         let target = crate::reload::LoadTarget::Part {
             path: model_path.as_ref().to_path_buf(),
             range,
+            n_ctx,
         };
         let built = self.prepare_load(key, target)?.build().await?;
         self.insert(built);
@@ -587,9 +609,10 @@ impl ModelManager {
         &mut self,
         model_path: impl AsRef<Path>,
         range: LayerRange,
+        n_ctx: Option<u32>,
     ) -> Result<(), String> {
         let path = model_path.as_ref();
-        self.load_part_as(&key_for(path), path, range).await
+        self.load_part_as(&key_for(path), path, range, n_ctx).await
     }
 
     /// The resident under `key`; with no key, the node's only whole chat

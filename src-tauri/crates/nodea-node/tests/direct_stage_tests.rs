@@ -300,6 +300,7 @@ fn chat(request_id: &str, role: PoolRole, transport: StageTransport) -> StreamEv
                     position,
                     pool_size: 2,
                     n_layer: 28,
+                    n_ctx: None,
                 }),
                 stage_transport: Some(transport as i32),
                 ..Default::default()

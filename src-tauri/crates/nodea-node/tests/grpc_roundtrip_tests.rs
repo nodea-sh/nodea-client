@@ -145,6 +145,7 @@ fn fully_populated_request() -> ChatCompletionRequest {
             position: 0,
             pool_size: 2,
             n_layer: 16,
+            n_ctx: None,
         }),
         stage_transport: Some(nodea_node::proto::StageTransport::Direct as i32),
         model_key: Some("owner/whole-GGUF:Q4_K_M".to_string()),
@@ -349,6 +350,7 @@ async fn pool_stage_messages_are_recognised_over_the_wire() {
         position: 1,
         pool_size: 2,
         n_layer: 28,
+        n_ctx: None,
     };
     let shard = LoadShard {
         model_key: "qwen3-8b".to_string(),

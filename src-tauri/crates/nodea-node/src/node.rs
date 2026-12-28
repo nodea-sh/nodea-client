@@ -661,9 +661,8 @@ impl LoadStatusReporter {
         }
     }
 
-    /// "ready", with the context the model was loaded with: the
-    /// backend lists it as the model's context_length. `n_ctx` is None for a
-    /// pool part, whose context is fixed and not reported.
+    /// "ready", with the context the model or pool part was loaded with:
+    /// the backend lists it as the model's context_length, or the pool's.
     async fn ready(&self, model_ref: Option<&str>, load_ms: Option<u32>, n_ctx: Option<u32>) {
         let Some(model_ref) = model_ref else { return };
         let message = Self::ready_message(
@@ -1033,12 +1032,20 @@ async fn handle_load_shard<E: NodeEvents>(
         }))
         .await;
 
-    if core
+    // The same part at the same requested context is already loaded: a part
+    // asked for at another context is reloaded with it.
+    let loaded = core
         .model_manager
         .lock()
         .await
-        .is_model_loaded_and_matches(&plan.file_name)
-    {
+        .residents()
+        .into_iter()
+        .find(|r| {
+            r.is_part()
+                && r.path().file_name() == Some(std::ffi::OsStr::new(&plan.file_name))
+                && r.requested_n_ctx() == plan.placement.n_ctx
+        });
+    if let Some(loaded) = loaded {
         println!(
             "Pool part {} already loaded - skipping reload",
             plan.file_name
@@ -1049,8 +1056,9 @@ async fn handle_load_shard<E: NodeEvents>(
                 load_ms: None,
             })
             .await;
-        let n_ctx = core.model_manager.lock().await.loaded_n_ctx();
-        reporter.ready(registry_key.as_deref(), None, n_ctx).await;
+        reporter
+            .ready(registry_key.as_deref(), None, loaded.n_ctx())
+            .await;
         return Ok(());
     }
 
@@ -1058,12 +1066,16 @@ async fn handle_load_shard<E: NodeEvents>(
     let cache_dir = core.model_cache_dir.clone();
     let dest = cache_dir.join(&plan.file_name);
     let range = plan.range;
+    // The context the backend planned for the pool; None from one that
+    // predates it, and the part loads with the old fixed size.
+    let n_ctx = plan.placement.n_ctx;
     let download = async {
         if dest.exists() {
             println!("Pool part found in cache: {}", plan.file_name);
             return Ok(LoadTarget::Part {
                 path: dest.clone(),
                 range,
+                n_ctx,
             });
         }
         events
@@ -1143,6 +1155,7 @@ async fn handle_load_shard<E: NodeEvents>(
         Ok(LoadTarget::Part {
             path: dest.clone(),
             range,
+            n_ctx,
         })
     };
 
@@ -1393,6 +1406,7 @@ mod tests {
             position: 0,
             pool_size: 2,
             n_layer: 28,
+            n_ctx: None,
         };
         let message = LoadStatusReporter::message(
             "qwen3-8b",
@@ -1434,6 +1448,7 @@ mod tests {
             position: 0,
             pool_size: 2,
             n_layer: 28,
+            n_ctx: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let part = PoolPart {
