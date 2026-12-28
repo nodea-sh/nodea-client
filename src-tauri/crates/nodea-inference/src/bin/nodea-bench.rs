@@ -54,6 +54,7 @@ const SCENARIOS: &[&str] = &[
     "concurrent_4",
     "concurrent_8",
     "shared_prefix_4",
+    "edit_copy",
     "pooled_prefill",
     "pooled_decode",
 ];
@@ -61,7 +62,7 @@ const SCENARIOS: &[&str] = &[
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                    [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,agent_replay,
                                 concurrent_1,concurrent_4,concurrent_8,shared_prefix_4,
-                                pooled_prefill,pooled_decode]
+                                edit_copy,pooled_prefill,pooled_decode]
                    [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N] [--kv auto|q8_0|f16]
                    [--label name] [--out file.json] [--idle-model <name|path.gguf>]
 
@@ -89,6 +90,9 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                              4 requests submitted at once with the same system
                              prompt and tools as agent_replay (about 6,000 tokens)
                              and different questions
+                 edit_copy   a ~1,400-token source file and \"rewrite it with one
+                             change\", 1,024 output tokens: output tokens/s when
+                             the reply mostly repeats its input
                  pooled_prefill, pooled_decode
                              prefill and decode on the model cut into two pool
                              parts (head and tail) in this process
@@ -259,6 +263,177 @@ const REPLIES: &[&str] = &[
     "Volunteers are hard to recruit; two of the seven seats have been empty since \
      spring 2024.",
 ];
+
+/// The file `edit_copy` asks to rewrite.
+const EDIT_SOURCE: &str = r#""""Stock levels for a small chain of shops."""
+
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+
+
+@dataclass
+class Item:
+    sku: str
+    name: str
+    price: float
+    quantity: int = 0
+    reorder_level: int = 5
+    supplier: str = ""
+
+
+@dataclass
+class Shop:
+    code: str
+    city: str
+    items: dict = field(default_factory=dict)
+
+    def add(self, item):
+        if item.sku in self.items:
+            raise ValueError(f"{item.sku} is already stocked in {self.code}")
+        self.items[item.sku] = item
+
+    def remove(self, sku):
+        if sku not in self.items:
+            raise KeyError(f"{sku} is not stocked in {self.code}")
+        del self.items[sku]
+
+    def receive(self, sku, quantity):
+        if quantity <= 0:
+            raise ValueError("a delivery must bring at least one unit")
+        self.items[sku].quantity += quantity
+
+    def sell(self, sku, quantity):
+        item = self.items[sku]
+        if quantity > item.quantity:
+            raise ValueError(f"only {item.quantity} of {sku} left in {self.code}")
+        item.quantity -= quantity
+        return item.price * quantity
+
+    def value(self):
+        total = 0.0
+        for item in self.items.values():
+            total += item.price * item.quantity
+        return total
+
+    def to_reorder(self):
+        result = []
+        for item in self.items.values():
+            if item.quantity <= item.reorder_level:
+                result.append(item)
+        return sorted(result, key=lambda item: item.quantity)
+
+
+@dataclass
+class Order:
+    shop: str
+    sku: str
+    quantity: int
+    placed: date
+    supplier: str
+
+    def due(self, lead_days):
+        return self.placed + timedelta(days=lead_days)
+
+
+class Chain:
+    def __init__(self, name):
+        self.name = name
+        self.shops = {}
+        self.orders = []
+
+    def open(self, shop):
+        if shop.code in self.shops:
+            raise ValueError(f"{shop.code} is already open")
+        self.shops[shop.code] = shop
+
+    def close(self, code):
+        shop = self.shops.pop(code)
+        return shop.value()
+
+    def value(self):
+        total = 0.0
+        for shop in self.shops.values():
+            total += shop.value()
+        return total
+
+    def find(self, sku):
+        found = []
+        for shop in self.shops.values():
+            if sku in shop.items and shop.items[sku].quantity > 0:
+                found.append((shop.code, shop.items[sku].quantity))
+        return sorted(found, key=lambda pair: -pair[1])
+
+    def transfer(self, sku, quantity, source, target):
+        source_shop = self.shops[source]
+        target_shop = self.shops[target]
+        if sku not in target_shop.items:
+            item = source_shop.items[sku]
+            target_shop.add(Item(item.sku, item.name, item.price, 0, item.reorder_level, item.supplier))
+        source_shop.sell(sku, quantity)
+        target_shop.receive(sku, quantity)
+
+    def reorder(self, today):
+        placed = []
+        for shop in self.shops.values():
+            for item in shop.to_reorder():
+                quantity = max(item.reorder_level * 3 - item.quantity, 1)
+                order = Order(shop.code, item.sku, quantity, today, item.supplier)
+                self.orders.append(order)
+                placed.append(order)
+        return placed
+
+    def overdue(self, today, lead_days):
+        late = []
+        for order in self.orders:
+            if order.due(lead_days) < today:
+                late.append(order)
+        return late
+
+    def by_supplier(self):
+        grouped = {}
+        for order in self.orders:
+            grouped.setdefault(order.supplier, []).append(order)
+        return grouped
+
+    def report(self):
+        lines = [f"{self.name}: {len(self.shops)} shops, stock worth {self.value():.2f}"]
+        for code in sorted(self.shops):
+            shop = self.shops[code]
+            lines.append(f"  {code} ({shop.city}): {len(shop.items)} items, worth {shop.value():.2f}")
+            for item in shop.to_reorder():
+                lines.append(f"    reorder {item.sku} {item.name}: {item.quantity} left")
+        return "\n".join(lines)
+
+
+def load_chain(name, rows):
+    chain = Chain(name)
+    for row in rows:
+        code, city, sku, item_name, price, quantity, reorder_level, supplier = row
+        if code not in chain.shops:
+            chain.open(Shop(code, city))
+        chain.shops[code].add(Item(sku, item_name, float(price), int(quantity), int(reorder_level), supplier))
+    return chain
+
+
+def main():
+    rows = [
+        ("N01", "Leeds", "TEA-01", "Black tea", "3.20", "12", "5", "Hillside"),
+        ("N01", "Leeds", "COF-02", "Ground coffee", "5.80", "3", "4", "Roastery"),
+        ("N02", "York", "TEA-01", "Black tea", "3.20", "2", "5", "Hillside"),
+        ("N02", "York", "JAM-07", "Plum jam", "2.90", "9", "3", "Orchard"),
+        ("S01", "Bath", "COF-02", "Ground coffee", "5.80", "15", "4", "Roastery"),
+        ("S01", "Bath", "HON-03", "Heather honey", "6.40", "1", "2", "Moorland"),
+    ]
+    chain = load_chain("Corner Stores", rows)
+    chain.transfer("COF-02", 5, "S01", "N01")
+    for order in chain.reorder(date(2024, 6, 3)):
+        print(f"ordered {order.quantity} of {order.sku} for {order.shop} from {order.supplier}")
+    print(chain.report())
+
+
+if __name__ == "__main__":
+    main()
+"#;
 
 const TOOLS: &str = r#"[
  {"type":"function","function":{"name":"get_weather","description":"Current weather for a city",
@@ -655,6 +830,14 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
                 })
                 .collect()]
         }
+        "edit_copy" => vec![vec![chat(
+            vec![user(&format!(
+                "Rewrite this Python file with one change: rename the class `Chain` to \
+                 `ShopChain` everywhere. Reply with the whole file only.\n\n```python\n{EDIT_SOURCE}```"
+            ))],
+            1024,
+            false,
+        )]],
         "concurrent_1" | "concurrent_4" | "concurrent_8" => {
             let n: usize = name["concurrent_".len()..].parse().expect("checked in parse_args");
             vec![CONCURRENT_PROMPTS[..n]
@@ -995,7 +1178,7 @@ async fn run_scenario(
     let total_s = sum("total_ms") / 1000.0;
     match name {
         "prefill" | "pooled_prefill" => run["prefill_tps"] = json!(sum("prompt_tokens") / total_s),
-        "decode" | "long_decode" | "pooled_decode" => {
+        "decode" | "long_decode" | "pooled_decode" | "edit_copy" => {
             run["decode_tps"] = json!(sum("completion_tokens") / total_s)
         }
         _ => {}
