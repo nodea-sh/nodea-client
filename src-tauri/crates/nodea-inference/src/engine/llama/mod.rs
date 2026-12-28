@@ -9,6 +9,7 @@ mod embed;
 mod generate;
 mod logits_source;
 mod logprobs;
+mod reasoning_closed;
 mod sampling;
 pub mod slice;
 mod stop;

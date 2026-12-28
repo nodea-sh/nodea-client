@@ -270,6 +270,33 @@ fn a_reasoning_budget_ends_the_reasoning_and_the_model_answers() {
     assert_eq!(cut.finish_reason(0), "stop");
 }
 
+/// A reasoning block's end tag only closes an open block: even pushed hard
+/// towards it, the model cannot write it outside one (before the block, or
+/// again in its answer), where it would reach the client as text.
+#[test]
+fn the_reasoning_end_tag_only_closes_an_open_block() {
+    let Some(model) = model("tools") else { return };
+    // The test model's end tag, a single token.
+    let end = model.tokenize("</think>").unwrap();
+    assert_eq!(end.len(), 1, "{end:?}");
+    let ask = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"What is 17 + 25?"}}],
+        "max_tokens":48,"temperature":0,"include_reasoning":true,
+        "reasoning_budget":64,"logit_bias":{{"{}":100}}}}"#,
+        end[0]
+    ));
+
+    let answer = run(&model, &ask);
+
+    assert_invariants(&ask, &answer);
+    assert!(answer.error().is_none(), "{:?}", answer.error());
+    assert!(
+        !answer.text(0).contains("</think>"),
+        "{:#?}",
+        answer.messages
+    );
+}
+
 #[test]
 fn asking_for_reasoning_leaves_a_plain_model_alone() {
     let Some(model) = model("smoke") else { return };

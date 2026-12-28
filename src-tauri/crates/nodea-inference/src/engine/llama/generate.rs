@@ -620,8 +620,9 @@ fn stop_hit(fed: &str, stops: &[String]) -> bool {
 /// The sampler that closes a reasoning block after `budget` tokens, or None
 /// when the template names no reasoning tags. The tags are the template's
 /// own, as the chat code reports them; the first end tag is what gets
-/// forced. It reads the generation prompt first, so a template that opens the
-/// reasoning block itself starts it counting.
+/// forced, and it is only sampled while a block is open
+/// (`reasoning_closed`). It reads the generation prompt first, so a template
+/// that opens the reasoning block itself starts it counting.
 fn budget_sampler(
     applied: &ChatParams,
     model: &LlamaModel,
@@ -645,15 +646,19 @@ fn budget_sampler(
     if ends.is_empty() {
         return Ok(None);
     }
-    let mut sampler = ReasoningBudget::new(
+    let forced = ReasoningBudget::new(
         model,
-        &[start],
+        std::slice::from_ref(&start),
         &ends,
         &ends[0],
         i32::try_from(budget).unwrap_or(i32::MAX),
     )
     .map_err(|e| format!("Could not set the reasoning budget: {e}"))?
     .into_sampler();
+    let mut sampler = match super::reasoning_closed::sampler(&start, &ends[0]) {
+        Some(closed) => LlamaSampler::chain_simple([forced, closed]),
+        None => forced,
+    };
     for token in generation_prompt_tokens(applied, model) {
         sampler.accept(token);
     }
