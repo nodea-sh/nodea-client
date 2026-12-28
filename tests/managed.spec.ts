@@ -158,4 +158,18 @@ test.describe('Managed device: policy', () => {
     await expect(page.getByText(/^Serving /)).toBeVisible()
     await expect(page.getByRole('button', { name: 'Restart to Update' })).toHaveCount(0)
   })
+
+  test('the host refuses to check for updates when disable_self_update is true', async ({ page }) => {
+    await goto(page, '/status', LOCKED)
+    await expect(page.getByRole('button', { name: 'Account' })).toBeVisible()
+    await page.evaluate(() => (window as unknown as { __mockHostUpdateCheck: () => void }).__mockHostUpdateCheck())
+    await expect(page.getByText('Updates are managed by your organization')).toBeVisible()
+  })
+
+  test('a managed device that may update itself checks as usual', async ({ page }) => {
+    await goto(page, '/status', ACTIVE)
+    await expect(page.getByRole('button', { name: 'Account' })).toBeVisible()
+    await page.evaluate(() => (window as unknown as { __mockHostUpdateCheck: () => void }).__mockHostUpdateCheck())
+    await expect(page.getByText("You're up to date")).toBeVisible()
+  })
 })

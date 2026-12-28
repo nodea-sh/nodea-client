@@ -111,6 +111,18 @@ impl Credential {
         matches!(self, Credential::Device(_))
     }
 
+    /// False on a managed device whose policy forbids pausing sharing, by
+    /// hand or for the battery.
+    pub fn pause_allowed(&self) -> bool {
+        self.device().is_none_or(|d| d.config.allow_pause)
+    }
+
+    /// False on a managed device whose organization updates the app: no
+    /// checks, downloads or update menu item.
+    pub fn self_update_allowed(&self) -> bool {
+        self.device().is_none_or(|d| !d.config.disable_self_update)
+    }
+
     pub fn status(&self) -> ManagedStatus {
         match self {
             Credential::User(_) => ManagedStatus {
@@ -228,6 +240,31 @@ mod tests {
         assert_eq!(device.state(), ManagedState::ConfigError);
         let credential = Credential::Device(device);
         assert_eq!(credential.status().org_name, None);
+    }
+
+    #[test]
+    fn a_user_may_pause_and_self_update() {
+        let credential = Credential::user();
+        assert!(credential.pause_allowed());
+        assert!(credential.self_update_allowed());
+    }
+
+    #[test]
+    fn a_managed_device_follows_its_policy() {
+        let locked = Credential::Device(ManagedDevice::new(config(), None));
+        assert!(!locked.pause_allowed());
+        assert!(!locked.self_update_allowed());
+
+        let open = Credential::Device(ManagedDevice::new(
+            ManagedConfig {
+                allow_pause: true,
+                disable_self_update: false,
+                ..config()
+            },
+            None,
+        ));
+        assert!(open.pause_allowed());
+        assert!(open.self_update_allowed());
     }
 
     #[test]

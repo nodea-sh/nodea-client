@@ -78,12 +78,17 @@ pub enum CheckOutcome {
     Failed {
         error: String,
     },
+    /// Self-update is off: a managed device whose organization updates it.
+    Disabled,
 }
 
 pub struct Updater<S> {
     source: S,
     state: Mutex<UpdateState>,
     report: Box<dyn Fn(&UpdateState) + Send + Sync>,
+    /// False when the organization updates the app (managed policy
+    /// `disable_self_update`): nothing is checked, downloaded or installed.
+    enabled: bool,
 }
 
 impl<S: UpdateSource> Updater<S> {
@@ -92,7 +97,18 @@ impl<S: UpdateSource> Updater<S> {
             source,
             state: Mutex::new(UpdateState::Idle),
             report: Box::new(report),
+            enabled: true,
         }
+    }
+
+    /// Never check, download or install: updates come from elsewhere.
+    pub fn disabled(mut self) -> Self {
+        self.enabled = false;
+        self
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     pub fn state(&self) -> UpdateState {
@@ -108,6 +124,9 @@ impl<S: UpdateSource> Updater<S> {
     /// update is ready, later checks return it without asking again: one
     /// download per launch is enough.
     pub async fn check(&self) -> CheckOutcome {
+        if !self.enabled {
+            return CheckOutcome::Disabled;
+        }
         {
             let mut state = self.state.lock().unwrap();
             match &*state {
@@ -243,8 +262,11 @@ impl Default for Schedule {
     }
 }
 
-/// Runs for the life of the app.
+/// Runs for the life of the app; returns at once when self-update is off.
 pub async fn run_schedule<S: UpdateSource>(updater: Arc<Updater<S>>, schedule: Schedule) {
+    if !updater.enabled {
+        return;
+    }
     tokio::time::sleep(schedule.first).await;
     loop {
         updater.check().await;
@@ -602,5 +624,58 @@ mod tests {
 
         tokio::time::sleep(schedule.every).await;
         assert_eq!(checks(), 2);
+    }
+
+    fn disabled_updater(source: Fake) -> (Arc<Updater<Fake>>, Events) {
+        let events: Events = Default::default();
+        let sink = events.clone();
+        let updater = Updater::new(source, move |state| {
+            sink.lock().unwrap().push(state.clone())
+        })
+        .disabled();
+        (Arc::new(updater), events)
+    }
+
+    #[tokio::test]
+    async fn a_disabled_updater_never_checks_or_downloads() {
+        let (updater, events) = disabled_updater(offering("2.0.0"));
+        assert_eq!(updater.check().await, CheckOutcome::Disabled);
+        assert_eq!(updater.source.checks.load(Ordering::SeqCst), 0);
+        assert_eq!(updater.state(), UpdateState::Idle);
+        assert!(events.lock().unwrap().is_empty());
+        assert!(!updater.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn a_disabled_updater_installs_nothing() {
+        let (updater, _) = disabled_updater(offering("2.0.0"));
+        let generations = Generations::new();
+        assert!(updater
+            .restart(&generations, Duration::from_secs(1))
+            .await
+            .is_err());
+        updater.install_on_exit();
+        assert_eq!(updater.source.installs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disabled_updater_has_no_schedule() {
+        let (updater, _) = disabled_updater(offering("2.0.0"));
+        // Returns straight away instead of running for the life of the app.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_schedule(updater.clone(), Schedule::default()),
+        )
+        .await
+        .expect("the schedule returns");
+        assert_eq!(updater.source.checks.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_disabled_outcome_serialises_as_the_frontend_expects() {
+        assert_eq!(
+            serde_json::to_value(CheckOutcome::Disabled).unwrap(),
+            serde_json::json!({ "outcome": "disabled" })
+        );
     }
 }

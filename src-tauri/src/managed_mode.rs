@@ -63,7 +63,8 @@ pub fn credential(
 }
 
 /// At startup on a managed device: enroll and connect when the policy says
-/// to share; otherwise only enroll, so the state is known.
+/// to share (`sharing_default`); otherwise only enroll, so the state is
+/// known.
 pub async fn start(app_handle: tauri::AppHandle) {
     let state = app_handle.state::<AppState>().inner().clone();
     let Some(device) = state.credential.device() else {
@@ -73,10 +74,24 @@ pub async fn start(app_handle: tauri::AppHandle) {
     if device.session.is_none() {
         return;
     }
-    if device.config.sharing_default {
+    // Starting on battery with Only while plugged in (when the policy allows
+    // pausing at all) waits for power, as a user's device does.
+    let hold = device.config.sharing_default && {
+        let reading = tokio::task::spawn_blocking(crate::power::read_on_battery)
+            .await
+            .ok()
+            .flatten();
+        state.power.holds_at_start(reading)
+    };
+    if device.config.sharing_default && !hold {
         crate::start_connection(state, app_handle).await;
-    } else if let Some(Err(e)) = device_token(&state, &app_handle, &CancellationToken::new()).await
-    {
+        return;
+    }
+    if hold && state.power.set_paused_for_battery(true).is_ok() {
+        crate::emit_power(&app_handle, None);
+        let _ = app_handle.emit("sharing-changed", false);
+    }
+    if let Some(Err(e)) = device_token(&state, &app_handle, &CancellationToken::new()).await {
         eprintln!("Managed device: {e}");
     }
 }

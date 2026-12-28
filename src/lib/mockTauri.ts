@@ -73,6 +73,13 @@ const emitEvent = (eventName: string, payload: any) => {
   }
 }
 
+/** A check for updates the host answers on its own, as the tray's update
+ * item does (app_updater::tray_clicked): the outcome arrives as an event.
+ * For e2e (tests/managed.spec.ts). */
+;(window as unknown as { __mockHostUpdateCheck: () => void }).__mockHostUpdateCheck = () => {
+  mockInvoke('check_for_updates').then((outcome) => emitEvent('update://check-result', outcome))
+}
+
 // Simulate connection lifecycle
 const simulateConnectionLifecycle = () => {
   // Start disconnected
@@ -264,6 +271,8 @@ export const mockInvoke = async <T>(command: string, args?: any): Promise<T> => 
       return getForcedUpdate() as unknown as T
 
     case 'check_for_updates': {
+      // As the host: a managed policy can turn self-update off.
+      if (demoManagedStatus().policy?.disable_self_update) return { outcome: 'disabled' } as unknown as T
       const update = getForcedUpdate()
       return (update.state === 'ready'
         ? { outcome: 'ready', version: update.version }

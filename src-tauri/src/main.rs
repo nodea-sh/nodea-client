@@ -32,15 +32,17 @@ const TRAY_UPDATE_ID: &str = "update";
 struct TrayItems {
     status: MenuItem<Wry>,
     toggle_sharing: CheckMenuItem<Wry>,
-    update: MenuItem<Wry>,
+    /// None when self-update is off (a managed policy).
+    update: Option<MenuItem<Wry>>,
 }
 
 /// Builds the menu-bar tray's menu: a disabled status line, a serving/pause
 /// toggle mirroring the app's own Sharing switch, and Open/Quit. The icon
 /// itself is declared in tauri.conf.json (`app.trayIcon`, id "main").
 /// Closing the main window keeps the app running behind this tray icon - see
-/// the `on_window_event` hookup in `main()`'s `.setup()`.
-fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+/// the `on_window_event` hookup in `main()`'s `.setup()`. The update item
+/// is left out when `self_update` is false.
+fn build_tray(app: &tauri::App, self_update: bool) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, TRAY_STATUS_ID, "Status: Offline", false, None::<&str>)?;
     let toggle_sharing = CheckMenuItem::with_id(
         app,
@@ -52,27 +54,33 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     )?;
     let open = MenuItem::with_id(app, "open", "Open Nodea", true, None::<&str>)?;
     let (update_label, update_enabled) = ai4all_tauri::updater::UpdateState::Idle.tray_label();
-    let update = MenuItem::with_id(
-        app,
-        TRAY_UPDATE_ID,
-        update_label,
-        update_enabled,
-        None::<&str>,
-    )?;
+    let update = self_update
+        .then(|| {
+            MenuItem::with_id(
+                app,
+                TRAY_UPDATE_ID,
+                update_label,
+                update_enabled,
+                None::<&str>,
+            )
+        })
+        .transpose()?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
-    let menu = Menu::with_items(
-        app,
-        &[
-            &status,
-            &PredefinedMenuItem::separator(app)?,
-            &toggle_sharing,
-            &PredefinedMenuItem::separator(app)?,
-            &open,
-            &update,
-            &quit,
-        ],
-    )?;
+    let separator_top = PredefinedMenuItem::separator(app)?;
+    let separator_bottom = PredefinedMenuItem::separator(app)?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![
+        &status,
+        &separator_top,
+        &toggle_sharing,
+        &separator_bottom,
+        &open,
+    ];
+    if let Some(update) = &update {
+        items.push(update);
+    }
+    items.push(&quit);
+    let menu = Menu::with_items(app, &items)?;
 
     if let Some(tray) = app.tray_by_id("main") {
         tray.set_menu(Some(menu))?;
@@ -147,10 +155,7 @@ async fn refresh_tray(state: &AppState, app_handle: &tauri::AppHandle) {
 
 /// False on a managed device whose policy forbids pausing.
 fn pause_allowed(state: &AppState) -> bool {
-    state
-        .credential
-        .device()
-        .is_none_or(|device| device.config.allow_pause)
+    state.credential.pause_allowed()
 }
 
 /// What a click on the tray's Sharing item does.
@@ -1589,6 +1594,13 @@ fn main() {
             // credential; without one, as the signed-in user.
             let credential = managed_mode::credential(&app_data_dir, &device_id, &device_key);
             let managed = credential.is_managed();
+            let self_update = credential.self_update_allowed();
+            let power = PowerSettings::new(&app_data_dir);
+            let power = if credential.pause_allowed() {
+                power
+            } else {
+                power.without_pause()
+            };
             let device_key = device_key.ok();
 
             let p2p = ai4all_tauri::p2p::P2pRuntime::new(
@@ -1637,7 +1649,7 @@ fn main() {
                 device_key,
                 p2p,
                 local_api,
-                power: Arc::new(PowerSettings::new(&app_data_dir)),
+                power: Arc::new(power),
             });
             app.manage(popover::PopoverState::default());
             if managed {
@@ -1645,21 +1657,31 @@ fn main() {
             }
             tauri::async_runtime::spawn(watch_power(app.handle().clone()));
 
-            build_tray(app)?;
+            build_tray(app, self_update)?;
 
             // Every state change goes to the frontend and the tray item.
             let handle = app.handle().clone();
-            let updater = Arc::new(app_updater::AppUpdater::new(
+            let updater = app_updater::AppUpdater::new(
                 app_updater::PluginSource::new(app.handle().clone()),
                 move |state| {
                     let _ = handle.emit("update://state", state);
-                    if let Some(items) = handle.try_state::<TrayItems>() {
+                    if let Some(update) = handle
+                        .try_state::<TrayItems>()
+                        .and_then(|items| items.update.clone())
+                    {
                         let (label, enabled) = state.tray_label();
-                        let _ = items.update.set_text(label);
-                        let _ = items.update.set_enabled(enabled);
+                        let _ = update.set_text(label);
+                        let _ = update.set_enabled(enabled);
                     }
                 },
-            ));
+            );
+            // A managed policy can leave updates to the organization: then
+            // nothing is checked or downloaded, and run_schedule returns.
+            let updater = Arc::new(if self_update {
+                updater
+            } else {
+                updater.disabled()
+            });
             app.manage(updater.clone());
             // Release builds only. A dev build reports 0.1.0, so it would
             // download the latest release and install it over itself; a
