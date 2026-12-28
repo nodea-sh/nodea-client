@@ -1,0 +1,29 @@
+# The headless Nodea node, as a managed device: it enrolls with the
+# enrollment token in /etc/nodea/managed.toml (mode 0640 root:nodea), waits
+# for approval and shares this machine's compute with its organization.
+# The backend's addresses are in /etc/nodea/nodea-node.env.
+[Unit]
+Description=Nodea node
+Documentation=https://github.com/nodea-sh/nodea-client
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/nodea/managed.toml
+
+[Service]
+Type=simple
+User=nodea
+Group=nodea
+EnvironmentFile=/etc/nodea/nodea-node.env
+Environment=HOME=/var/lib/nodea
+ExecStart=/usr/bin/nodea-node --backend ${NODEA_BACKEND} --api-url ${NODEA_API_URL} --managed-config /etc/nodea/managed.toml --data-dir /var/lib/nodea --cache-dir /var/lib/nodea/models
+StateDirectory=nodea
+StateDirectoryMode=0750
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,35 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+  if ! getent group nodea >/dev/null; then
+    addgroup --system nodea >/dev/null
+  fi
+  if ! getent passwd nodea >/dev/null; then
+    adduser --system --ingroup nodea --home /var/lib/nodea --no-create-home \
+      --shell /usr/sbin/nologin --gecos "Nodea node" nodea >/dev/null
+  fi
+  # GPUs: /dev/dri for Vulkan belongs to these groups where they exist.
+  for group in video render; do
+    if getent group "$group" >/dev/null; then
+      adduser nodea "$group" >/dev/null 2>&1 || true
+    fi
+  done
+
+  install -d -m 0750 -o nodea -g nodea /var/lib/nodea
+  install -d -m 0750 -o root -g nodea /etc/nodea
+  # The enrollment token is a secret: readable by the service, no one else.
+  if [ -f /etc/nodea/managed.toml ]; then
+    chown root:nodea /etc/nodea/managed.toml
+    chmod 0640 /etc/nodea/managed.toml
+  fi
+
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null || true
+    systemctl enable nodea-node.service >/dev/null 2>&1 || true
+    # Skipped by the unit's condition until managed.toml exists.
+    systemctl restart nodea-node.service >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

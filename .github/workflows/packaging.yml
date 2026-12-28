@@ -205,3 +205,86 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 7
+
+  headless:
+    name: headless (${{ matrix.gpu }})
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [vulkan, cuda]
+    steps:
+      - name: Install base tooling
+        run: |
+          apt-get update
+          apt-get install -y curl wget file git ca-certificates build-essential pkg-config \
+            cmake clang libclang-dev gnupg dpkg-dev
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-packaging-headless-${{ matrix.gpu }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-packaging-headless-${{ matrix.gpu }}-
+
+      # As in release.yml: LunarG's jammy packages (glslc, SPIRV-Headers).
+      - name: Install the Vulkan SDK
+        if: matrix.gpu == 'vulkan'
+        run: |
+          set -eu
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc \
+            | gpg --dearmor -o /usr/share/keyrings/lunarg.gpg
+          echo "deb [signed-by=/usr/share/keyrings/lunarg.gpg] https://packages.lunarg.com/vulkan jammy main" \
+            > /etc/apt/sources.list.d/lunarg-vulkan-jammy.list
+          apt-get update
+          apt-get install -y vulkan-sdk
+
+      # The compiler, runtime, cuBLAS and the driver stub to link against;
+      # not the whole toolkit.
+      - name: Install the CUDA toolkit
+        if: matrix.gpu == 'cuda'
+        run: |
+          set -eu
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          dpkg -i cuda-keyring_1.1-1_all.deb
+          apt-get update
+          apt-get install -y cuda-nvcc-12-6 cuda-cudart-dev-12-6 libcublas-dev-12-6 cuda-driver-dev-12-6
+          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+
+      # Placeholder backend addresses: this package is never installed
+      # anywhere but the check below.
+      - name: Build
+        shell: bash
+        run: |
+          packaging/linux/nodea-node/build_release.sh ${{ matrix.gpu }} 0.1.0 \
+            http://localhost:50051 http://localhost:8081/site out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging-headless-${{ matrix.gpu }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  # On the runner itself, which runs systemd (a container does not).
+  headless-deb:
+    needs: headless
+    # The CUDA build has no bearing on the package.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaging-headless-vulkan
+          path: out
+
+      - name: Install and check the package
+        run: sudo packaging/linux/nodea-node/check_deb.sh out/nodea-node_0.1.0_amd64.deb

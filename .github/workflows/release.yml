@@ -668,10 +668,85 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The headless node for Linux servers, from the same tag: tarballs with
+  # Vulkan and with CUDA, and a Debian package (Vulkan) that runs it under
+  # systemd as the nodea user (packaging/linux/nodea-node/).
+  headless:
+    needs: version
+    environment:
+      name: release
+      deployment: false
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [vulkan, cuda]
+    steps:
+      - name: Install base tooling
+        run: |
+          apt-get update
+          apt-get install -y curl wget file git ca-certificates build-essential pkg-config \
+            cmake clang libclang-dev gnupg dpkg-dev
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.version.outputs.version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the Vulkan SDK
+        if: matrix.gpu == 'vulkan'
+        run: |
+          set -eu
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc \
+            | gpg --dearmor -o /usr/share/keyrings/lunarg.gpg
+          echo "deb [signed-by=/usr/share/keyrings/lunarg.gpg] https://packages.lunarg.com/vulkan jammy main" \
+            > /etc/apt/sources.list.d/lunarg-vulkan-jammy.list
+          apt-get update
+          apt-get install -y vulkan-sdk
+
+      - name: Install the CUDA toolkit
+        if: matrix.gpu == 'cuda'
+        run: |
+          set -eu
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          dpkg -i cuda-keyring_1.1-1_all.deb
+          apt-get update
+          apt-get install -y cuda-nvcc-12-6 cuda-cudart-dev-12-6 libcublas-dev-12-6 cuda-driver-dev-12-6
+          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+
+      # The package's /etc/nodea/nodea-node.env points at the production
+      # backend, as the desktop build does.
+      - name: Build
+        shell: bash
+        env:
+          GRPC_SERVER: ${{ vars.GRPC_SERVER }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          packaging/linux/nodea-node/build_release.sh ${{ matrix.gpu }} "${{ needs.version.outputs.version }}" \
+            "$GRPC_SERVER" "$VITE_API_BASE_URL" out
+          mkdir -p bundles
+          cp out/nodea-node-linux-x86_64-${{ matrix.gpu }}.tar.gz bundles/
+          if [ -f "out/nodea-node_${{ needs.version.outputs.version }}_amd64.deb" ]; then
+            cp "out/nodea-node_${{ needs.version.outputs.version }}_amd64.deb" bundles/nodea-node-linux-amd64.deb
+          fi
+          ls -l bundles
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-headless-${{ matrix.gpu }}
+          path: bundles/
+          if-no-files-found: error
+          retention-days: 7
+
   # One job publishes everything, so the release never holds a partial set
   # and the platforms cannot race each other to create it.
   release:
-    needs: [version, build]
+    needs: [version, build, headless]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -707,7 +782,7 @@ jobs:
       - name: Write checksums
         working-directory: bundles
         run: |
-          sha256sum Nodea-* latest.json > SHA256SUMS
+          sha256sum Nodea-* nodea-node-* latest.json > SHA256SUMS
           cat SHA256SUMS
 
       # Lets anyone check with `gh attestation verify` that a download was
@@ -719,6 +794,7 @@ jobs:
         with:
           subject-path: |
             bundles/Nodea-*
+            bundles/nodea-node-*
             bundles/latest.json
 
       - name: Publish the release
