@@ -11,6 +11,7 @@ fn run(args: &[&str]) -> (bool, String) {
         .arg(dir.path())
         .args(args)
         .env_remove("NODEA_ACCESS_TOKEN")
+        .env_remove("NODEA_MANAGED_CONFIG")
         .output()
         .unwrap();
     (
@@ -169,7 +170,8 @@ fn run_with_env(env: &[(&str, &str)]) -> (bool, String) {
         .arg(dir.path())
         .arg("--cache-dir")
         .arg(dir.path().join("cache"))
-        .env_remove("NODEA_ACCESS_TOKEN");
+        .env_remove("NODEA_ACCESS_TOKEN")
+        .env_remove("NODEA_MANAGED_CONFIG");
     for var in [
         "NODEA_EMAIL",
         "NODEA_PASSWORD",
@@ -232,4 +234,177 @@ fn a_refused_password_sign_in_exits_instead_of_retrying() {
     ]);
     assert!(!ok);
     assert!(stderr.contains("sign-in refused"), "{stderr}");
+}
+
+// Managed mode: the enrollment token from a managed configuration.
+
+/// An HTTP server answering each path with a fixed status and JSON body.
+fn device_api(answers: &[(&'static str, u16, &'static str)]) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let answers: Vec<_> = answers.to_vec();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let (status, body) = answers
+                .iter()
+                .find(|(p, _, _)| *p == path)
+                .map(|(_, s, b)| (*s, *b))
+                .unwrap_or((404, "{}"));
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+const DEVICE: &str = "7b0c0000-0000-4000-8000-0000000000aa";
+
+fn managed(dir: &std::path::Path, args: &[&str], api: Option<&str>) -> (bool, String, String) {
+    let config = dir.join("managed.toml");
+    std::fs::write(
+        &config,
+        "enrollment_token = \"nde_cli_test_token\"\nuser_email = \"ana@example.com\"\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nodea-node"));
+    cmd.args(["--device-id", DEVICE, "--managed-config"])
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(dir)
+        .args(args)
+        .env_remove("NODEA_ACCESS_TOKEN")
+        .env_remove("NODEA_MANAGED_CONFIG")
+        .env_remove("NODEA_API_URL");
+    if let Some(api) = api {
+        cmd.args(["--api-url", api]);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+const PENDING: &str = r#"{"device_id":"7b0c0000-0000-4000-8000-0000000000aa","org_id":"o","org_name":"Acme","status":"pending"}"#;
+const ACTIVE: &str = r#"{"device_id":"7b0c0000-0000-4000-8000-0000000000aa","org_id":"o","org_name":"Acme","status":"active"}"#;
+const REVOKED: &str = r#"{"error":"device_revoked"}"#;
+
+#[test]
+fn enroll_prints_the_status_and_exits_zero_when_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = device_api(&[("/device/v1/enroll", 202, PENDING)]);
+    let (ok, stdout, stderr) = managed(dir.path(), &["--enroll"], Some(&api));
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("enrolled in Acme"), "{stdout}");
+    assert!(stdout.contains("pending"), "{stdout}");
+    assert!(!stdout.contains("nde_cli_test_token") && !stderr.contains("nde_cli_test_token"));
+    let state = std::fs::read_to_string(dir.path().join("enrollment.json")).unwrap();
+    assert!(state.contains("\"pending\""), "{state}");
+}
+
+#[test]
+fn enroll_refused_exits_non_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = device_api(&[(
+        "/device/v1/enroll",
+        401,
+        r#"{"error":"invalid_enrollment_token"}"#,
+    )]);
+    let (ok, _, stderr) = managed(dir.path(), &["--enroll"], Some(&api));
+    assert!(!ok);
+    assert!(stderr.contains("invalid_enrollment_token"), "{stderr}");
+}
+
+#[test]
+fn a_managed_configuration_needs_the_api_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, _, stderr) = managed(dir.path(), &["--enroll"], None);
+    assert!(!ok);
+    assert!(stderr.contains("--api-url"), "{stderr}");
+}
+
+#[test]
+fn a_missing_managed_configuration_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nodea-node"))
+        .args(["--enroll", "--managed-config"])
+        .arg(dir.path().join("absent.toml"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("absent.toml"));
+}
+
+#[test]
+fn a_revoked_managed_node_deletes_its_key_and_enrollment_and_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = device_api(&[
+        ("/device/v1/enroll", 201, ACTIVE),
+        ("/device/v1/token", 403, REVOKED),
+    ]);
+    let cache = dir.path().join("cache");
+    let (ok, stdout, stderr) = managed(
+        dir.path(),
+        &[
+            "--backend",
+            "http://127.0.0.1:9",
+            "--mdns",
+            "off",
+            "--cache-dir",
+            cache.to_str().unwrap(),
+        ],
+        Some(&api),
+    );
+    assert!(!ok);
+    assert!(stdout.contains("managed: enrolling"), "{stdout}");
+    assert!(stdout.contains("managed: revoked"), "{stdout}");
+    assert!(stderr.contains("removed from its organization"), "{stderr}");
+    assert!(!dir.path().join("device_key").exists());
+    assert!(!dir.path().join("enrollment.json").exists());
+}
+
+#[test]
+fn a_token_wins_over_the_managed_configuration() {
+    // With --token the managed configuration is not even read: a broken one
+    // changes nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("broken.toml");
+    std::fs::write(&config, "enrollment_token = 3").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nodea-node"))
+        .args(["--managed-config"])
+        .arg(&config)
+        .args(["--p2p-test-no-clock-offset", "--token", "t"])
+        .args(["--backend", "http://127.0.0.1:9"])
+        .arg("--data-dir")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    // It got past the configuration to the next check.
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs --p2p-test"));
 }

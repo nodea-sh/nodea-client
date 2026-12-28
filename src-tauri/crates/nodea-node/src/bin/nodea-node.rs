@@ -9,6 +9,7 @@
 //!     [--p2p-test [--p2p-test-announce-fake-key]
 //!      [--p2p-test-announce-as <device-id>] [--p2p-test-no-clock-offset]]
 //!   cargo run -p nodea-node -- --show-local-token [--data-dir <dir>] [--local-endpoint-port N]
+//!   cargo run -p nodea-node -- --enroll [--managed-config <path>] [--api-url <url>] [--data-dir <dir>]
 //!
 //! Every message from the backend goes to `node::handle_message`, the same
 //! code the app runs: LoadModel (a whole model, downloaded into the cache dir)
@@ -19,6 +20,9 @@
 //! retrying cannot help, such as refused credentials.
 //! With NODEA_EMAIL and NODEA_PASSWORD it signs in to Supabase itself and
 //! refreshes the token before each connection, so it runs unattended.
+//! With a managed configuration and no token it enrolls with the enrollment
+//! token instead, waits while the organization has not approved the device,
+//! and connects with device access tokens (managed_session.rs).
 //! The connection loop is this file's own; the app's, in grpc_client.rs, is
 //! fuller (connection status, the user pausing).
 
@@ -26,6 +30,8 @@ use futures::stream::{self, StreamExt};
 use nodea_node::catalogue;
 use nodea_node::data_dir;
 use nodea_node::local_endpoint;
+use nodea_node::managed::{self, ManagedConfig};
+use nodea_node::managed_session::{self, ManagedSession, ManagedState, StreamEnd};
 use nodea_node::model_manager::DownloadProgress;
 use nodea_node::node::{self, NodeCore, NodeEvents, PoolPart};
 use nodea_node::proto::ai4_all_service_client::Ai4AllServiceClient;
@@ -46,7 +52,9 @@ const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [-
                   [--quic-port N] [--mdns on|off] [--local-endpoint-port N]
                   [--p2p-test [--p2p-test-announce-fake-key] [--p2p-test-announce-as <id>]
                               [--p2p-test-no-clock-offset]]
+                  [--managed-config <path>] [--api-url <url>]
        nodea-node --show-local-token [--data-dir <dir>] [--local-endpoint-port N]
+       nodea-node --enroll [--managed-config <path>] [--api-url <url>] [--data-dir <dir>]
 
   --backend    the backend's gRPC endpoint, e.g. http://localhost:50051
   --cache-dir  where models and parts are downloaded or cut to (and found again)
@@ -57,6 +65,16 @@ const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [-
                $NODEA_SUPABASE_URL and $NODEA_SUPABASE_ANON_KEY: the token is
                refreshed as needed and the session kept in
                <data-dir>/supabase_session, readable by its owner only
+  --managed-config
+               the managed configuration (TOML with enrollment_token); default
+               $NODEA_MANAGED_CONFIG, else this OS's location
+               (/etc/nodea/managed.toml on Linux). Used when no token is given:
+               the node enrolls with the enrollment token, waits for approval
+               and connects with device access tokens
+  --api-url    the backend's HTTP API base URL, for enrollment and device
+               access tokens; defaults to $NODEA_API_URL
+  --enroll     enroll with the managed configuration, print the status and
+               exit (0 when active or pending)
   --memory-mb  total memory to report instead of the probed amount
   --quic-port  UDP port for P2P links (default: chosen by the OS)
   --mdns       announce and browse over mDNS when P2P is active (default on)
@@ -88,7 +106,11 @@ struct Args {
     device_id: String,
     cache_dir: PathBuf,
     data_dir: PathBuf,
-    credentials: Credentials,
+    /// None in managed mode: the device credential needs the device key,
+    /// loaded after the arguments.
+    credentials: Option<Credentials>,
+    /// The managed configuration and the API base URL, in managed mode.
+    managed: Option<(ManagedConfig, String)>,
     memory_mb: Option<u32>,
     p2p: nodea_node::p2p::P2pOptions,
     local_endpoint_port: Option<u16>,
@@ -100,15 +122,39 @@ enum Credentials {
     Token(String),
     /// NODEA_EMAIL and friends: signed in and refreshed as needed.
     Supabase(Box<SupabaseSession>),
+    /// A managed configuration: device access tokens.
+    Device(Arc<ManagedSession>),
 }
 
 impl Credentials {
-    async fn access_token(&self) -> Result<String, AuthError> {
-        match self {
+    /// The token for the next connection, or how this attempt ended.
+    async fn access_token(&self) -> Result<String, Ended> {
+        let result = match self {
             Credentials::Token(t) => Ok(t.clone()),
             Credentials::Supabase(s) => s.access_token().await,
-        }
+            Credentials::Device(session) => {
+                return session
+                    .ready_token(&|state| println!("managed: {}", state_name(state)))
+                    .await
+                    .map(|t| t.secret().to_string())
+                    .map_err(Ended::Stopped)
+            }
+        };
+        result.map_err(|e| match e {
+            AuthError::Refused(e) => Ended::Fatal(format!("sign-in refused: {e}")),
+            AuthError::Unavailable(error) => Ended::Retry {
+                error,
+                established: false,
+            },
+        })
     }
+}
+
+fn state_name(state: ManagedState) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// The password sign-in, when all four variables are set; an error when only
@@ -154,6 +200,12 @@ enum Mode {
         data_dir: PathBuf,
         port: Option<u16>,
     },
+    Enroll {
+        data_dir: PathBuf,
+        device_id: String,
+        api_url: String,
+        config: Box<ManagedConfig>,
+    },
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -164,6 +216,10 @@ fn parse_args() -> Result<Mode, String> {
     let mut p2p = nodea_node::p2p::P2pOptions::default();
     let (mut fake_key, mut announce_as) = (false, None);
     let (mut local_endpoint_port, mut show_local_token) = (None, false);
+    let (mut managed_config, mut enroll) = (None, false);
+    let mut api_url = std::env::var("NODEA_API_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
@@ -210,6 +266,9 @@ fn parse_args() -> Result<Mode, String> {
                 )
             }
             "--show-local-token" => show_local_token = true,
+            "--managed-config" => managed_config = Some(PathBuf::from(value()?)),
+            "--api-url" => api_url = Some(value()?),
+            "--enroll" => enroll = true,
             "--p2p-test" => p2p.test_mode = true,
             "--p2p-test-announce-fake-key" => fake_key = true,
             "--p2p-test-announce-as" => announce_as = Some(value()?),
@@ -235,26 +294,54 @@ fn parse_args() -> Result<Mode, String> {
         Some(id) => id,
         None => data_dir::device_id(&data_dir).map_err(|e| format!("device id: {e}"))?,
     };
+    // The managed configuration only matters without a token, so with one
+    // nothing changes.
+    let managed = if token.is_none() || enroll {
+        managed::load(managed_config.as_deref()).map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let managed_api = |config: ManagedConfig| match api_url.clone() {
+        Some(url) => Ok((config, url)),
+        None => Err("a managed configuration needs --api-url or NODEA_API_URL".to_string()),
+    };
+    if enroll {
+        let config = managed.ok_or("--enroll needs a managed configuration")?;
+        let (config, api_url) = managed_api(config)?;
+        return Ok(Mode::Enroll {
+            data_dir,
+            device_id,
+            api_url,
+            config: Box::new(config),
+        });
+    }
     if (fake_key || announce_as.is_some()) && !p2p.test_mode {
         return Err("--p2p-test-announce-* need --p2p-test".into());
     }
     if p2p.no_clock_offset && !p2p.test_mode {
         return Err("--p2p-test-no-clock-offset needs --p2p-test".into());
     }
-    // An explicit token wins over the password sign-in.
-    let credentials = match (token, password_login()?) {
-        (Some(t), _) => Credentials::Token(t),
-        (None, Some(login)) => Credentials::Supabase(Box::new(SupabaseSession::new(
-            login,
-            nodea_p2p::secret::SecretStore::File(
-                data_dir.join(nodea_node::supabase_auth::SESSION_FILE),
+    // An explicit token wins over the managed configuration, which wins
+    // over the password sign-in.
+    let password = password_login()?;
+    let (credentials, managed) = match (token, managed) {
+        (Some(t), _) => (Some(Credentials::Token(t)), None),
+        (None, Some(config)) => (None, Some(managed_api(config)?)),
+        (None, None) => match password {
+            Some(login) => (
+                Some(Credentials::Supabase(Box::new(SupabaseSession::new(
+                    login,
+                    nodea_p2p::secret::SecretStore::File(
+                        data_dir.join(nodea_node::supabase_auth::SESSION_FILE),
+                    ),
+                )))),
+                None,
             ),
-        ))),
-        (None, None) => {
-            return Err(
-                "--token, NODEA_ACCESS_TOKEN or NODEA_EMAIL/NODEA_PASSWORD is required".into(),
-            )
-        }
+            None => return Err(
+                "--token, NODEA_ACCESS_TOKEN, NODEA_EMAIL/NODEA_PASSWORD or a managed configuration is required"
+                    .into(),
+            ),
+        },
     };
     if fake_key || announce_as.is_some() {
         let fake = nodea_p2p::keystore::DeviceKey::ephemeral().spki_sha256();
@@ -266,6 +353,7 @@ fn parse_args() -> Result<Mode, String> {
         cache_dir: cache_dir.ok_or("--cache-dir is required")?,
         data_dir,
         credentials,
+        managed,
         memory_mb,
         p2p,
         local_endpoint_port,
@@ -360,6 +448,7 @@ struct IdentityArgs {
     cache_dir: PathBuf,
     memory_mb: Option<u32>,
     traversal: bool,
+    managed: bool,
 }
 
 impl IdentityArgs {
@@ -369,15 +458,22 @@ impl IdentityArgs {
             cache_dir: args.cache_dir.clone(),
             memory_mb: args.memory_mb,
             traversal: args.p2p.traversal,
+            managed: args.managed.is_some(),
         }
     }
 }
 
 #[tokio::main]
 async fn main() {
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(Mode::Run(args)) => *args,
         Ok(Mode::ShowLocalToken { data_dir, port }) => show_local_token(&data_dir, port),
+        Ok(Mode::Enroll {
+            data_dir,
+            device_id,
+            api_url,
+            config,
+        }) => enroll_and_exit(&data_dir, &device_id, &api_url, *config).await,
         Err(error) => {
             if !error.is_empty() {
                 eprintln!("{error}\n");
@@ -393,7 +489,15 @@ async fn main() {
     let device_key = match data_dir::device_key(&args.data_dir) {
         Ok(key) => key,
         Err(e) => {
-            eprintln!("nodea-node: device key in {}: {e}", args.data_dir.display());
+            let what = if args.managed.is_some() {
+                "configuration error: "
+            } else {
+                ""
+            };
+            eprintln!(
+                "nodea-node: {what}device key in {}: {e}",
+                args.data_dir.display()
+            );
             std::process::exit(1);
         }
     };
@@ -406,6 +510,19 @@ async fn main() {
         println!("P2P TEST MODE: echo/1 registered; obeying P2PTestCommand");
     }
     let device_key = std::sync::Arc::new(device_key);
+    let credentials = match (args.credentials.take(), args.managed.clone()) {
+        (Some(credentials), _) => credentials,
+        (None, Some((config, api_url))) => Credentials::Device(Arc::new(ManagedSession::new(
+            config,
+            &api_url,
+            &args.device_id,
+            device_key.clone(),
+            &args.data_dir,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        ))),
+        (None, None) => unreachable!("parse_args sets one of them"),
+    };
     let p2p = nodea_node::p2p::P2pRuntime::new(
         &args.device_id,
         Some(device_key.clone()),
@@ -435,22 +552,43 @@ async fn main() {
     // account itself is refused (removed from the org, deactivated).
     let mut signed_in_again = false;
     loop {
-        match run(&args, &core, &device_key).await {
+        let ended = match credentials.access_token().await {
+            Ok(token) => run(&args, &core, &device_key, &token).await,
+            Err(ended) => ended,
+        };
+        match ended {
             Ended::Fatal(error) => {
                 eprintln!("nodea-node: {error}");
                 std::process::exit(1);
             }
-            Ended::Refused(error) => match &args.credentials {
+            Ended::Stopped(stop) => managed_stop(&args.data_dir, stop),
+            Ended::Refused(error) => match &credentials {
                 Credentials::Supabase(session) if !signed_in_again => {
                     eprintln!("nodea-node: {error}; signing in again");
                     session.invalidate().await;
                     signed_in_again = true;
+                }
+                // The token endpoint says what changed (pending, revoked...)
+                // before the next attempt, after the usual backoff.
+                Credentials::Device(session) => {
+                    session.invalidate().await;
+                    attempt += 1;
+                    let delay = reconnect::retry_delay_secs(attempt);
+                    eprintln!("nodea-node: {error}; checking the device in {delay}s");
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
                 }
                 _ => {
                     eprintln!("nodea-node: {error}");
                     std::process::exit(1);
                 }
             },
+            Ended::DeviceLimit(error) => {
+                attempt = 0;
+                let delay = managed_session::CAPACITY_RETRY.as_secs();
+                println!("managed: {}", state_name(ManagedState::WaitingForCapacity));
+                eprintln!("nodea-node: {error}; trying again in {delay}s");
+                tokio::time::sleep(managed_session::CAPACITY_RETRY).await;
+            }
             Ended::Retry { error, established } => {
                 if established {
                     signed_in_again = false;
@@ -464,6 +602,72 @@ async fn main() {
     }
 }
 
+/// `--enroll`: enroll once, print the status, exit 0 when active or pending.
+async fn enroll_and_exit(
+    data_dir: &std::path::Path,
+    device_id: &str,
+    api_url: &str,
+    config: ManagedConfig,
+) -> ! {
+    let key = match data_dir::device_key(data_dir) {
+        Ok(key) => Arc::new(key),
+        Err(e) => {
+            eprintln!(
+                "nodea-node: configuration error: device key in {}: {e}",
+                data_dir.display()
+            );
+            std::process::exit(1);
+        }
+    };
+    let session = ManagedSession::new(
+        config,
+        api_url,
+        device_id,
+        key,
+        data_dir,
+        env!("CARGO_PKG_VERSION"),
+        None,
+    );
+    match session.enroll().await {
+        Ok(enrollment) => {
+            let status = match enrollment.status {
+                nodea_node::enroll::EnrollmentStatus::Active => "active",
+                nodea_node::enroll::EnrollmentStatus::Pending => "pending",
+            };
+            println!(
+                "enrolled in {} as {}: {status}",
+                enrollment.org_name, enrollment.device_id
+            );
+            std::process::exit(0)
+        }
+        Err(nodea_node::enroll::EnrollError::DeviceRevoked) => {
+            session.forget();
+            managed_stop(data_dir, managed_session::Stop::Revoked)
+        }
+        Err(e) => {
+            eprintln!("nodea-node: enrollment failed: {e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// A managed node that cannot go on. Revoked: the enrollment is already
+/// forgotten; the device key goes too, so the next enrollment is a new device.
+fn managed_stop(data_dir: &std::path::Path, stop: managed_session::Stop) -> ! {
+    if stop == managed_session::Stop::Revoked {
+        if let Err(e) = data_dir::remove_device_key(data_dir) {
+            eprintln!("nodea-node: could not delete the device key: {e}");
+        }
+        eprintln!(
+            "nodea-node: {stop}; its device key and enrollment were deleted. \
+             Enroll again with a new enrollment token to rejoin."
+        );
+    } else {
+        eprintln!("nodea-node: {stop}");
+    }
+    std::process::exit(1)
+}
+
 /// Why a connection ended.
 enum Ended {
     /// Worth another attempt. `established`: the stream had been up, so the
@@ -474,11 +678,23 @@ enum Ended {
     Refused(String),
     /// Retrying cannot help: refused credentials, an invalid token.
     Fatal(String),
+    /// Managed mode: at the organization's device limit; retried every
+    /// CAPACITY_RETRY.
+    DeviceLimit(String),
+    /// Managed mode: revoked, or a configuration error.
+    Stopped(managed_session::Stop),
 }
 
 impl Ended {
-    fn from_status(context: &str, status: tonic::Status, established: bool) -> Self {
+    fn from_status(context: &str, status: tonic::Status, established: bool, managed: bool) -> Self {
         let error = format!("{context}: {status}");
+        if managed {
+            return match managed_session::classify_stream_error(&status) {
+                StreamEnd::Refused(_) => Ended::Refused(error),
+                StreamEnd::DeviceLimit(_) => Ended::DeviceLimit(error),
+                StreamEnd::Retryable(_) => Ended::Retry { error, established },
+            };
+        }
         if reconnect::is_auth_error(&status) {
             Ended::Refused(error)
         } else {
@@ -514,6 +730,10 @@ async fn identity(args: &IdentityArgs, core: &NodeCore) -> DeviceIdentity {
         capabilities: nodea_node::node_capabilities()
             .into_iter()
             .filter(|c| args.traversal || c != "p2p_traversal_v1")
+            .chain(
+                args.managed
+                    .then(|| managed_session::MANAGED_CAPABILITY.to_string()),
+            )
             .collect(),
         total_memory_mb: total,
         available_memory_mb: memory.available_memory_mb.min(total),
@@ -545,17 +765,8 @@ async fn connect(backend: &str) -> Result<Channel, String> {
         .map_err(|e| format!("cannot connect to {backend}: {e}"))
 }
 
-async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
-    let token = match args.credentials.access_token().await {
-        Ok(token) => token,
-        Err(AuthError::Refused(e)) => return Ended::Fatal(format!("sign-in refused: {e}")),
-        Err(AuthError::Unavailable(error)) => {
-            return Ended::Retry {
-                error,
-                established: false,
-            }
-        }
-    };
+async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey, token: &str) -> Ended {
+    let managed = args.managed.is_some();
     let mut client = match connect(&args.backend).await {
         Ok(channel) => Ai4AllServiceClient::new(channel),
         Err(error) => {
@@ -592,7 +803,7 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
     };
     let mut inbound = match client.stream_events(request).await {
         Ok(response) => response.into_inner(),
-        Err(status) => return Ended::from_status("stream_events refused", status, false),
+        Err(status) => return Ended::from_status("stream_events refused", status, false, managed),
     };
     println!("connected to {} as {}", args.backend, args.device_id);
     core.p2p.connected(tx.clone()).await;
@@ -625,7 +836,7 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey) -> Ended {
                     established: true,
                 }
             }
-            Err(status) => break Ended::from_status("stream ended", status, true),
+            Err(status) => break Ended::from_status("stream ended", status, true, managed),
         }
     };
     heartbeat.abort();
