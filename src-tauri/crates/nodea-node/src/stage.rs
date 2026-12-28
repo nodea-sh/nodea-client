@@ -389,6 +389,15 @@ impl StageSessions {
         if sessions.contains_key(request_id) {
             return Err(format!("a stage session for {request_id} is already open"));
         }
+        // A pool part serves one request at a time (pooling spec Q1): its one
+        // context holds one request's KV cache. The backend sends a pool one
+        // request at a time, after the previous one's EndStage; one that
+        // arrives while another is open is refused, never queued.
+        if let Some(other) = sessions.keys().next() {
+            return Err(format!(
+                "this pool part is already serving request {other}; it serves one at a time"
+            ));
+        }
         let (inbox, rx) = mpsc::channel();
         let failure = LinkFailure::default();
         sessions.insert(
@@ -765,6 +774,10 @@ impl StageRouter {
     }
 }
 
+/// How long a stage waits for the previous, already ended, request to leave
+/// the pool part's context.
+const STAGE_TEARDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The real engine: the slice loaded in the model manager.
 pub struct SliceEngine {
     pub model_manager: crate::model_manager::SharedModelManager,
@@ -787,6 +800,16 @@ impl StageEngine for SliceEngine {
                 .await
                 .loaded_part()
                 .ok_or("No pool part is loaded on this node")?;
+            // Only one request's session is open at a time, so a stage still
+            // on the slice belongs to a request that has already ended and is
+            // clearing its cache: wait for it rather than refuse this one.
+            let idle = slice.clone();
+            let ready = tokio::task::spawn_blocking(move || idle.wait_idle(STAGE_TEARDOWN_WAIT))
+                .await
+                .map_err(|e| format!("Waiting for the pool part panicked: {e}"))?;
+            if !ready {
+                return Err("the pool part is still busy with an earlier request".into());
+            }
             // The context the part loaded with, which every member of the
             // pool shares.
             let n_ctx = slice.n_ctx();
@@ -1369,6 +1392,29 @@ mod tests {
     }
 
     // --- LoadShard ---
+
+    #[tokio::test]
+    async fn a_second_request_while_one_is_open_is_refused_not_queued() {
+        let mut h = harness(FakeEngine::default());
+        h.deliver(chat("r1", Some(placement(PoolRole::Tail)))).await;
+
+        h.deliver(chat("r2", Some(placement(PoolRole::Tail)))).await;
+
+        let failure = h.next_result().await;
+        assert_eq!(failure.request_id, "r2");
+        assert!(failure.error.as_deref().unwrap().contains("one at a time"));
+        assert!(!h.router.sessions.is_open("r2"));
+        assert!(
+            h.router.sessions.is_open("r1"),
+            "the first one keeps running"
+        );
+
+        // Once the first has ended, the next one gets the part.
+        h.deliver(end_stage("r1")).await;
+        h.until_closed("r1").await;
+        h.deliver(chat("r3", Some(placement(PoolRole::Tail)))).await;
+        assert!(h.router.sessions.is_open("r3"));
+    }
 
     fn shard() -> LoadShard {
         LoadShard {

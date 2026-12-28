@@ -37,9 +37,9 @@ use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use super::backend;
 use super::chat::ChatInputs;
@@ -260,6 +260,13 @@ impl ModelSlice {
     {
         self.stage.run(stage)
     }
+
+    /// Wait up to `timeout` for the stage running on this slice, if any, to
+    /// end. Returns whether the slice is idle. For a caller that knows the
+    /// request on it has already ended and is only tearing down.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        self.stage.wait_idle(timeout)
+    }
 }
 
 /// A stage to run on a slice's context, its lifetime erased (see `run`).
@@ -278,17 +285,19 @@ struct Message {
 struct StageThread {
     jobs: Option<mpsc::Sender<Message>>,
     thread: Option<JoinHandle<()>>,
-    /// Set while a stage runs.
-    busy: AtomicBool,
+    /// Set while a stage runs; notified when it is done.
+    busy: Mutex<bool>,
+    idle: Condvar,
     memory_mb: u32,
 }
 
 /// Clears `busy` when the stage that set it is done.
-struct Busy<'a>(&'a AtomicBool);
+struct Busy<'a>(&'a StageThread);
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.idle.notify_all();
     }
 }
 
@@ -332,7 +341,8 @@ impl StageThread {
             Ok(Ok(memory_mb)) => Ok(Self {
                 jobs: Some(jobs),
                 thread: Some(thread),
-                busy: AtomicBool::new(false),
+                busy: Mutex::new(false),
+                idle: Condvar::new(),
                 memory_mb,
             }),
             Ok(Err(error)) => {
@@ -353,14 +363,14 @@ impl StageThread {
         R: Send,
         F: for<'c> FnOnce(&mut StageSession<'c>) -> R + Send,
     {
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
         {
-            return Err("this pool part is already serving another request".into());
+            let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            if *busy {
+                return Err("this pool part is already serving another request".into());
+            }
+            *busy = true;
         }
-        let _busy = Busy(&self.busy);
+        let _busy = Busy(self);
 
         let (result_tx, result_rx) = mpsc::sync_channel::<R>(1);
         let job: Box<dyn for<'c> FnOnce(&mut StageSession<'c>) + Send + '_> =
@@ -382,6 +392,17 @@ impl StageThread {
         result_rx
             .try_recv()
             .map_err(|_| "the stage panicked".to_string())
+    }
+}
+
+impl StageThread {
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let (busy, _) = self
+            .idle
+            .wait_timeout_while(busy, timeout, |busy| *busy)
+            .unwrap_or_else(|e| e.into_inner());
+        !*busy
     }
 }
 
