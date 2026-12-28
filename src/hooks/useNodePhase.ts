@@ -8,6 +8,8 @@ import { modelDisplayName } from '@/lib/recommendedModels'
 import { poolLinkCopy } from '@/lib/pooling'
 import { usePower } from '@/hooks/usePower'
 import { demoSearch } from '@/lib/demoSearch'
+import { initialSharing, isManaged } from '@/lib/managed'
+import { useDeviceSelf } from '@/hooks/useDeviceSelf'
 
 /* Existing backend shapes — see src-tauri/src/status.rs */
 export interface ConnectionStatus {
@@ -202,9 +204,14 @@ export function derivePhase(
 export function useNodePhase({ passive = false }: { passive?: boolean } = {}): NodeState {
   const demo = isDemoMode()
   const power = usePower()
-  const { accountInactive, organization } = useAuth()
+  const { accountInactive, organization, managedStatus } = useAuth()
+  // A managed device reads its organization's models with its own token
+  // (GET /device/v1/self), and the host opens its connection.
+  const managed = isManaged(managedStatus)
+  const deviceSelf = useDeviceSelf(managed && managedStatus?.state === 'active')
   const organizationKey = organization ? (organization.uuid ?? String(organization.id)) : null
-  const orgModels = useOrgModels(organization !== null)
+  const userModels = useOrgModels(organization !== null && !managed)
+  const orgModels = managed ? deviceSelf?.models ?? null : userModels
   const enabledModel = orgModels?.find((m) => m.enabled) ?? null
   const orgHasModels = orgModels === null ? null : enabledModel !== null
   const [snapshot, setSnapshot] = useState<StatusSnapshot | null>(null)
@@ -214,6 +221,8 @@ export function useNodePhase({ passive = false }: { passive?: boolean } = {}): N
   const [pauseRequests, setPauseRequests] = useState(0)
   const [now, setNow] = useState(() => Date.now())
   const [sharing, setSharingState] = useState(() => {
+    // The policy's default: the host connected, or not, by it at start.
+    if (managed) return initialSharing(managedStatus, null)
     if (demo) {
       // ?phase=paused|serving (see mockTauri.ts) pins sharing before the
       // mock lifecycle even starts - reading localStorage here would be too
@@ -283,7 +292,7 @@ export function useNodePhase({ passive = false }: { passive?: boolean } = {}): N
   // changes under an open connection (see sessionOrganization).
   const statusKnown = snapshot !== null
   useEffect(() => {
-    if (passive || !statusKnown || !power.known || !organizationKey || !sharing || accountInactive) return
+    if (managed || passive || !statusKnown || !power.known || !organizationKey || !sharing || accountInactive) return
     const inv = demo ? mockInvoke : invoke
     const disconnected = snapshot?.connection.type === 'Disconnected'
     if (!disconnected && sessionOrganization === organizationKey) return

@@ -1,12 +1,17 @@
 // API client for backend REST API
-import { mockApiClient } from './mockApi'
+import { mockApiClient, mockDeviceApiClient } from './mockApi'
 import { isDemoMode } from './demoMode'
 import { invoke } from '@tauri-apps/api/core'
+import { deviceAccessToken } from './managed'
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080/site'
 
 // The OpenAI-compatible API, a sibling of /site (same as the web console).
 export const OPENAI_API_BASE_URL = `${API_BASE_URL.replace(/\/site\/?$/, '')}/openai/v1`
+
+// The device API a managed device reads with its device access token, also a
+// sibling of /site.
+export const DEVICE_API_BASE_URL = `${API_BASE_URL.replace(/\/site\/?$/, '')}/device/v1`
 
 // GET /v1/api-keys masks `value` (abc...wxyz); POST returns it in full, once.
 interface ApiKeyResponse {
@@ -700,6 +705,69 @@ class ApiClient {
 }
 
 
+// One served-tokens bucket, as /v1/generated-tokens-ts reports it.
+interface DeviceTokenPoint extends TokenStatsResponse {
+  chat?: number
+  embedding?: number
+}
+
+// A managed device as the backend knows it (GET /device/v1/self).
+interface DeviceSelf {
+  device: {
+    id: string
+    name: string
+    hostname: string | null
+    status: string
+    waiting_for_capacity: boolean
+    connected: boolean | null
+    serving_model_ref: string | null
+    tokens_last_day: number
+    tokens_last_week: number
+  }
+  organization: { id: string; name: string }
+  member: { name: string | null; email: string | null } | null
+  /** Shaped like GET /site/v1/models. */
+  models: OrgModel[]
+  available_models: string[]
+}
+
+/**
+ * The device API, for a managed device: read only, authenticated with the
+ * device access token the host holds (`device_access_token`), never a user's.
+ * Errors carry the backend's `error_code` (invalid_token, device_pending,
+ * device_revoked, ...); 404 means the organization has it switched off.
+ */
+class DeviceApiClient {
+  private async fetch<T>(endpoint: string): Promise<T> {
+    const token = await deviceAccessToken()
+    if (!token) throw new ApiError('No device access token', 401, 'device_token_required')
+    const response = await fetch(`${DEVICE_API_BASE_URL}${endpoint}`, {
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    })
+    const text = await response.text().catch(() => '')
+    if (!response.ok) {
+      let data: { error?: string; message?: string; error_code?: string; code?: string } | undefined
+      try {
+        data = text ? JSON.parse(text) : undefined
+      } catch {
+        data = undefined
+      }
+      const code = data?.error_code ?? data?.code ?? null
+      throw new ApiError(data?.error || data?.message || `API Error: ${response.statusText}`, response.status, code)
+    }
+    return JSON.parse(text) as T
+  }
+
+  async getSelf(): Promise<DeviceSelf> {
+    return this.fetch<DeviceSelf>('/self')
+  }
+
+  /** Tokens this device served. */
+  async getTokens(range: TokenStatsRange = '1h'): Promise<DeviceTokenPoint[]> {
+    return this.fetch<DeviceTokenPoint[]>(`/self/tokens-ts?range=${range}`)
+  }
+}
+
 // Create API client - use mock in demo mode
 const createApiClient = (): ApiClient => {
   // The DEV check is repeated here so a production build drops mockApi entirely.
@@ -713,8 +781,13 @@ const createApiClient = (): ApiClient => {
 // Export a singleton instance
 const apiClient = createApiClient()
 
-export { apiClient, ApiError }
+const deviceApiClient: DeviceApiClient =
+  import.meta.env.DEV && isDemoMode() ? (mockDeviceApiClient as unknown as DeviceApiClient) : new DeviceApiClient()
+
+export { apiClient, deviceApiClient, ApiError, DeviceApiClient }
 export type {
+  DeviceSelf,
+  DeviceTokenPoint,
   Me,
   ApiKeyResponse,
   OrgModel,

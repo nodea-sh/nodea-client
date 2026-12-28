@@ -16,6 +16,8 @@ import type {
   InvitationCheckResponse,
   SignupResponse,
   ConfirmEmailResponse,
+  DeviceSelf,
+  DeviceTokenPoint,
 } from './api'
 import { demoPool } from './mockTauri'
 import { demoSearch } from '@/lib/demoSearch'
@@ -911,3 +913,35 @@ class MockEventSource {
 }
 
 export const mockApiClient = new MockApiClient()
+
+/* The device API of a managed device (?managed=active, see src/lib/managed.ts):
+ * this device, its organization's models and what it served. */
+export const mockDeviceApiClient = {
+  async getSelf(): Promise<DeviceSelf> {
+    await delay(150)
+    const models = await mockApiClient.getOrgModels()
+    return {
+      device: {
+        id: 'device-001',
+        name: 'Ana’s MacBook Pro',
+        hostname: 'ana-mbp',
+        status: 'active',
+        waiting_for_capacity: false,
+        connected: true,
+        serving_model_ref: models.find((m) => m.enabled)?.ref ?? null,
+        tokens_last_day: 18_400,
+        tokens_last_week: 96_000,
+      },
+      organization: { id: 'org-acme', name: 'Acme Corp' },
+      member: { name: 'Ana', email: 'ana@acme.example' },
+      models,
+      available_models: models.filter((m) => m.enabled).map((m) => m.ref).slice(0, 1),
+    }
+  },
+
+  async getTokens(range: TokenStatsRange = '1h'): Promise<DeviceTokenPoint[]> {
+    await delay(200)
+    // Smaller than the user's own figures, so a spec can tell them apart.
+    return generateTimeSeriesData(range, 700).map((p) => ({ ...p, chat: p.value, embedding: 0 }))
+  },
+}
