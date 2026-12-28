@@ -17,12 +17,13 @@
 mod support;
 
 use nodea_inference::slice::{
-    run_head, LayerRange, ModelSlice, SliceError, StageEmit, StageInput, StageLink, StageRole,
+    run_head, run_middle, LayerRange, ModelSlice, SliceError, StageEmit, StageInput, StageLink,
+    StageRole,
 };
 use nodea_inference::{ContextSize, LoadOptions};
 use support::{
-    assert_invariants, even_cuts, model, model_path, n_layer, pooled_run, relayed_run,
-    relayed_run_limited, req, rt, run, split_run, FIXTURE_LOAD,
+    assert_invariants, even_cuts, load_slices, model, model_path, n_layer, pooled_run, relayed_run,
+    relayed_run_limited, relayed_run_on, req, rt, run, split_run, FIXTURE_LOAD,
 };
 
 /// The models the suite can split, with the arch each reports. `smoke` (llama),
@@ -489,4 +490,109 @@ fn the_head_rejects_a_prompt_too_long_before_prefilling() {
     assert_eq!(error.code, Some("context_length_exceeded"), "{error}");
     assert!(error.message.contains("512"), "{error}");
     assert!(error.prompt_tokens.is_some_and(|n| n > 512), "{error:?}");
+}
+
+/// Pool parts loaded at a requested context, larger than the fixture's, hold a
+/// context of that size and run request after request on it: each one starts
+/// from an empty KV cache, so a later request is token-exact with the whole
+/// model however long the one before it was.
+#[test]
+fn a_pool_reuses_its_parts_contexts_at_a_requested_size() {
+    const REQUESTED: u32 = 8192;
+    let name = "tools";
+    let Some(whole) = model(name) else { return };
+    let Some(n_layer) = n_layer(name) else { return };
+    let bounds = even_cuts(n_layer, 2);
+    let (long, short) = (long_request(), short_request());
+    let whole_long = run(&whole, &long);
+    let whole_short = run(&whole, &short);
+
+    let _serialised = support::generation_lock();
+    let slices = load_slices(
+        name,
+        &bounds,
+        LoadOptions {
+            n_ctx: ContextSize::Fixed(REQUESTED),
+            ..FIXTURE_LOAD
+        },
+    );
+    for slice in &slices {
+        assert_eq!(slice.n_ctx(), REQUESTED);
+    }
+
+    for (request, whole_run) in [
+        (&long, &whole_long),
+        (&short, &whole_short),
+        (&long, &whole_long),
+    ] {
+        let pooled = relayed_run_on(&slices, request, None);
+        assert_invariants(request, &pooled);
+        assert_eq!(
+            pooled.text(0),
+            whole_run.text(0),
+            "a request on reused parts diverged from the whole model"
+        );
+        assert_eq!(pooled.finish_reason(0), whole_run.finish_reason(0));
+    }
+}
+
+/// A middle's link that blocks until the test lets it go, saying when it is
+/// first waited on.
+struct HeldLink {
+    waiting: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl StageLink for HeldLink {
+    fn recv(&mut self) -> Result<Option<StageInput>, String> {
+        let _ = self.waiting.send(());
+        let _ = self.release.recv();
+        Ok(None)
+    }
+    fn send(&mut self, _: StageEmit) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A part's one context serves one request at a time: a second stage while
+/// one runs is refused before it touches the link, not queued; once the first
+/// ends, the part serves again.
+#[test]
+fn a_pool_part_serves_one_request_at_a_time() {
+    let Some(n_layer) = n_layer("smoke") else {
+        return;
+    };
+    let slices = load_slices("smoke", &even_cuts(n_layer, 3), FIXTURE_LOAD);
+    let middle = slices[1].clone();
+    assert_eq!(middle.info().role, StageRole::Middle);
+
+    let (waiting, entered) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let first = std::thread::spawn({
+        let middle = middle.clone();
+        move || {
+            let mut link = HeldLink {
+                waiting,
+                release: held,
+            };
+            run_middle(&middle, 0, &mut link)
+        }
+    });
+    entered.recv().unwrap();
+
+    let error = run_middle(&middle, 0, &mut UnusedLink).unwrap_err();
+    assert!(error.contains("already serving"), "{error}");
+
+    drop(release);
+    first.join().unwrap().unwrap();
+    struct Ended;
+    impl StageLink for Ended {
+        fn recv(&mut self) -> Result<Option<StageInput>, String> {
+            Ok(None)
+        }
+        fn send(&mut self, _: StageEmit) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    run_middle(&middle, 0, &mut Ended).unwrap();
 }

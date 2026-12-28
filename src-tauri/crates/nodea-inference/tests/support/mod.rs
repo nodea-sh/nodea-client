@@ -121,7 +121,7 @@ fn free_models_at_exit() {
 
 /// Generations run one at a time, so CPU contention between parallel tests
 /// cannot make the timing-sensitive ones flaky.
-fn generation_lock() -> MutexGuard<'static, ()> {
+pub fn generation_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -443,12 +443,15 @@ pub fn relayed_run_limited(
     req: &ChatCompletionRequest,
     max_bytes: Option<usize>,
 ) -> Run {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
-
     let _serialised = generation_lock();
-    let path = model_path(name).expect("relayed_run on an unfetched model");
-    let slices: Vec<Arc<ModelSlice>> = bounds
+    let slices = load_slices(name, bounds, FIXTURE_LOAD);
+    relayed_run_on(&slices, req, max_bytes)
+}
+
+/// Load `name` cut at `bounds` as pool parts, each with `options`.
+pub fn load_slices(name: &str, bounds: &[u32], options: LoadOptions) -> Vec<Arc<ModelSlice>> {
+    let path = model_path(name).expect("load_slices on an unfetched model");
+    bounds
         .windows(2)
         .map(|w| {
             let range = LayerRange {
@@ -456,12 +459,27 @@ pub fn relayed_run_limited(
                 end: w[1],
             };
             Arc::new(
-                rt().block_on(ModelSlice::load(&path, range, FIXTURE_LOAD))
+                rt().block_on(ModelSlice::load(&path, range, options))
                     .unwrap_or_else(|e| panic!("could not load {name} [{}, {}): {e}", w[0], w[1])),
             )
         })
-        .collect();
+        .collect()
+}
+
+/// `relayed_run` on parts already loaded, so several requests can run on the
+/// same parts one after another, each on the part's own context. The caller
+/// serialises (`generation_lock`).
+pub fn relayed_run_on(
+    slices: &[Arc<ModelSlice>],
+    req: &ChatCompletionRequest,
+    max_bytes: Option<usize>,
+) -> Run {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
     let n = slices.len();
+    // The parts' own context, which every member shares.
+    let n_ctx = slices[0].n_ctx();
     assert!(n >= 2, "a relayed run needs at least a head and a tail");
 
     let turns = request::chat_turns(req);
@@ -537,9 +555,9 @@ pub fn relayed_run_limited(
         let (turns, options) = (turns.clone(), options.clone());
         stages.push(std::thread::spawn(move || {
             if position == 0 {
-                run_head(&slice, &turns, &options, FIXTURE_CTX, &mut link)
+                run_head(&slice, &turns, &options, n_ctx, &mut link)
             } else {
-                run_middle(&slice, FIXTURE_CTX, &mut link).map_err(GenerationError::from)
+                run_middle(&slice, n_ctx, &mut link).map_err(GenerationError::from)
             }
         }));
     }
@@ -551,7 +569,7 @@ pub fn relayed_run_limited(
         slices[n - 1].clone(),
         &turns,
         &options,
-        FIXTURE_CTX,
+        n_ctx,
         &cancel,
         tail_link,
         |update| {
@@ -567,7 +585,7 @@ pub fn relayed_run_limited(
         stage
             .join()
             .unwrap()
-            .unwrap_or_else(|e| panic!("a {name} stage failed: {e}"));
+            .unwrap_or_else(|e| panic!("a stage failed: {e}"));
     }
 
     if let Err(error) = &outcome {
@@ -898,6 +916,18 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_slice::the_relayed_pool_matches_the_whole_model",
             "contract_slice::the_relayed_pool_matches_on_a_long_prompt_with_a_middle",
             "contract_slice::the_relayed_tail_runs_the_same_sampler_chain",
+        ],
+    ),
+    // A part holds one context of the size it was asked for and reuses it,
+    // request after request; the node loads it with the placement's context
+    // and reports it.
+    (
+        "pool_context_v1",
+        &[
+            "contract_slice::a_pool_reuses_its_parts_contexts_at_a_requested_size",
+            "contract_slice::a_pool_part_serves_one_request_at_a_time",
+            "crates/nodea-node/tests/model_manager_tests.rs (context)",
+            "crates/nodea-node/tests/pool_context_tests.rs",
         ],
     ),
     // Not an engine capability: the P2P link lives in crates/nodea-p2p and
