@@ -109,7 +109,9 @@ pub struct Resident {
     pub n_ctx: Option<u32>,
     /// `loaded_models`: every resident, oldest first. A pool part is listed
     /// with kind "part", its context and its memory: it serves only its pool
-    /// and is never routed a request whole.
+    /// and is never routed a request whole. Only a part whose placement asked
+    /// for a context is listed: a backend that plans none predates kind "part"
+    /// and would read the entry as a whole model it can route to.
     pub models: Vec<LoadedModel>,
 }
 
@@ -128,6 +130,7 @@ pub fn resident(manager: &crate::model_manager::ModelManager, cache_dir: &Path) 
     let residents = manager.residents();
     let models = residents
         .iter()
+        .filter(|r| !r.is_part() || r.requested_n_ctx().is_some())
         .filter_map(|r| {
             Some(LoadedModel {
                 model_key: key_of(r)?,

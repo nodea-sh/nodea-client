@@ -871,6 +871,11 @@ async fn a_load_shard_loads_and_reports_its_placements_context() {
     let ready = statuses.last().unwrap();
     assert_eq!(ready.status, "ready", "{statuses:?}");
     assert_eq!(ready.n_ctx, Some(nodea_inference::POOL_CONTEXT));
+    // A backend that plans no context predates kind "part": the part is not
+    // listed, so it is never read as a whole model.
+    let resident =
+        nodea_node::catalogue::resident(&*core.model_manager.lock().await, &core.model_cache_dir);
+    assert!(resident.models.is_empty(), "{:?}", resident.models);
 
     core.model_manager.lock().await.unload();
 }
