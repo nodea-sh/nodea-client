@@ -13,6 +13,7 @@ mod logprobs;
 mod reasoning_closed;
 mod sampling;
 pub mod slice;
+mod speculate;
 mod stop;
 mod tool_deltas;
 mod utf8;
@@ -29,7 +30,7 @@ use llama_cpp_4::model::params::LlamaModelParams;
 use llama_cpp_4::model::{AddBos, LlamaModel};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
 
@@ -142,6 +143,12 @@ pub(super) struct Inner {
     /// Requests running and waiting for a lane, as the decoder last saw them.
     running: AtomicU32,
     queued: AtomicU32,
+    /// Whether replies draft tokens to check several per step (on by
+    /// default; `Model::set_speculation`).
+    speculate: AtomicBool,
+    /// Draft tokens proposed and kept since the model loaded.
+    drafted: AtomicU64,
+    accepted: AtomicU64,
 }
 
 impl Model {
@@ -173,6 +180,21 @@ impl Model {
     /// that the cache already held is not run, so it does not count.
     pub fn prefilled_tokens(&self) -> u64 {
         self.inner.prefilled.load(Ordering::Relaxed)
+    }
+
+    /// Turn drafting on or off for the steps that follow. On by default; a
+    /// model whose cache cannot be cut back never drafts.
+    pub fn set_speculation(&self, on: bool) {
+        self.inner.speculate.store(on, Ordering::Relaxed);
+    }
+
+    /// Draft tokens proposed, and of those the ones kept, since the model
+    /// loaded.
+    pub fn draft_tokens(&self) -> (u64, u64) {
+        (
+            self.inner.drafted.load(Ordering::Relaxed),
+            self.inner.accepted.load(Ordering::Relaxed),
+        )
     }
 
     /// Requests this model runs at once.
@@ -463,6 +485,9 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         lanes: AtomicU32::new(0),
         running: AtomicU32::new(0),
         queued: AtomicU32::new(0),
+        speculate: AtomicBool::new(true),
+        drafted: AtomicU64::new(0),
+        accepted: AtomicU64::new(0),
     };
     inner.lanes = AtomicU32::new(inner.lanes_for(n_ctx));
     inner.info = describe(&inner);

@@ -31,6 +31,7 @@
 use super::generate::{ChoiceRun, Plan, Step, Tally};
 use super::logits_source::{context_params, prefix_reusable, reusable_prefix, Logits};
 use super::slice::N_BATCH;
+use super::speculate::{Drafter, MAX_DRAFT};
 use super::{backend, Inner};
 use crate::types::{GenerationError, GenerationOutcome, TokenUpdate};
 use llama_cpp_4::context::LlamaContext;
@@ -153,6 +154,7 @@ struct Active {
     /// Cells this request may hold.
     reserved: usize,
     state: State,
+    drafter: Drafter,
 }
 
 enum State {
@@ -395,6 +397,7 @@ impl<'m> Scheduler<'m> {
                         started: Instant::now(),
                         reserved: need,
                         state: State::Prefill(keep),
+                        drafter: Drafter::default(),
                     });
                 }
                 Err(error) => {
@@ -653,10 +656,13 @@ impl<'m> Scheduler<'m> {
         }
     }
 
-    /// Decode one token for each of `lanes` in one batch.
+    /// Decode the next token of each of `lanes` in one batch, each followed
+    /// by its draft, if any.
     fn decode(&mut self, lanes: &[usize]) {
         let started = Instant::now();
-        let mut batch = LlamaBatch::new(lanes.len(), self.lanes.len() as i32);
+        let mut batch = LlamaBatch::new(lanes.len() * (1 + MAX_DRAFT), self.lanes.len() as i32);
+        // (lane, its first row, the tokens it feeds: its pending token, then
+        // its draft)
         let mut rows = Vec::with_capacity(lanes.len());
         for &lane in lanes {
             if !self.room_for_one(lane) {
@@ -665,21 +671,28 @@ impl<'m> Scheduler<'m> {
                 self.finish_choice(lane);
                 continue;
             }
-            let state = &self.lanes[lane];
-            let State::Pending(token) = state.active.as_ref().expect("decoding").state else {
+            let State::Pending(token) = self.lanes[lane].active.as_ref().expect("decoding").state
+            else {
                 continue;
             };
-            if let Err(e) = batch.add(token, state.cached.len() as i32, &[state.seq], true) {
+            let mut fed = vec![token];
+            fed.extend(self.draft(lane, token));
+            let state = &self.lanes[lane];
+            let first = batch.n_tokens();
+            let added = fed.iter().enumerate().try_for_each(|(i, &token)| {
+                batch.add(token, (state.cached.len() + i) as i32, &[state.seq], true)
+            });
+            if let Err(e) = added {
                 self.end(lane, Err(format!("Could not batch a token: {e}").into()));
                 continue;
             }
-            rows.push((lane, token));
+            rows.push((lane, first, fed));
         }
         if rows.is_empty() {
             return;
         }
         if let Err(e) = self.ctx.decode(&mut batch) {
-            for &(lane, _) in &rows {
+            for &(lane, _, _) in &rows {
                 self.end(lane, Err(format!("Decode failed: {e}").into()));
             }
             return;
@@ -688,9 +701,74 @@ impl<'m> Scheduler<'m> {
         if seconds > 0.0 {
             self.steps_per_s = 1.0 / seconds;
         }
-        for (row, &(lane, token)) in rows.iter().enumerate() {
+        for (lane, first, fed) in rows {
+            self.check(lane, first, &fed);
+        }
+    }
+
+    /// A draft for `lane` to check after `pending`: none for a model whose
+    /// cache cannot be cut back, and never past the cells its reservation
+    /// holds.
+    fn draft(&mut self, lane: usize, pending: LlamaToken) -> Vec<LlamaToken> {
+        if !self.reusable || !self.inner.speculate.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Lane { cached, active, .. } = &mut self.lanes[lane];
+        let active = active.as_mut().expect("decoding");
+        let room = active
+            .reserved
+            .min(self.n_ctx)
+            .saturating_sub(cached.len() + 1);
+        active.drafter.draft(cached, pending, room)
+    }
+
+    /// Read `lane`'s rows from `first`: the logits after each of `fed`, its
+    /// pending token and then its draft. A draft token is kept while it is
+    /// the token the lane samples; the cells of the rest are dropped.
+    fn check(&mut self, lane: usize, first: i32, fed: &[LlamaToken]) {
+        let from = self.lanes[lane].cached.len();
+        let mut kept = 0;
+        for (i, &token) in fed.iter().enumerate() {
             self.lanes[lane].cached.push(token);
-            self.sample(lane, row as i32);
+            kept += 1;
+            self.sample(lane, first + i as i32);
+            let sampled = match self.lanes[lane].active.as_ref().map(|a| &a.state) {
+                Some(State::Pending(sampled)) => Some(*sampled),
+                _ => None,
+            };
+            if sampled.is_none() || sampled != fed.get(i + 1).copied() {
+                break;
+            }
+        }
+        let drafted = fed.len() - 1;
+        if drafted == 0 {
+            return;
+        }
+        let accepted = kept - 1;
+        self.inner
+            .drafted
+            .fetch_add(drafted as u64, Ordering::Relaxed);
+        self.inner
+            .accepted
+            .fetch_add(accepted as u64, Ordering::Relaxed);
+        if let Some(active) = self.lanes[lane].active.as_mut() {
+            active.drafter.record(drafted, accepted);
+        }
+        // The rejected tokens' cells, if the choice that fed them still
+        // holds them.
+        if kept < fed.len() && self.lanes[lane].cached.len() == from + kept {
+            let seq = self.lanes[lane].seq as u32;
+            let cut = self
+                .ctx
+                .clear_kv_cache_seq(Some(seq), Some((from + kept) as u32), None)
+                .unwrap_or(false);
+            if !cut {
+                self.end(
+                    lane,
+                    Err("Could not drop a rejected draft".to_string().into()),
+                );
+                self.forget(lane);
+            }
         }
     }
 
@@ -775,9 +853,17 @@ impl<'m> Scheduler<'m> {
             return;
         };
         match &outcome {
-            Ok(GenerationOutcome::Completed) => active
-                .tally
-                .log(active.req.plan.prompt().len(), active.started),
+            Ok(GenerationOutcome::Completed) => {
+                active
+                    .tally
+                    .log(active.req.plan.prompt().len(), active.started);
+                if active.drafter.drafted > 0 {
+                    eprintln!(
+                        "Speculation: kept {} of {} drafted tokens",
+                        active.drafter.accepted, active.drafter.drafted
+                    );
+                }
+            }
             Ok(_) => self.forget(lane),
             Err(error) => {
                 eprintln!("{}", error.message);
