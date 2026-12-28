@@ -279,7 +279,7 @@ struct Message {
     done: mpsc::SyncSender<()>,
 }
 
-/// The thread that owns a slice's one context. llama.cpp contexts are not
+/// The thread that owns a slice's one context. Inference contexts are not
 /// `Send` and borrow their model, so the context lives on its own thread,
 /// which runs stages one after another.
 struct StageThread {
