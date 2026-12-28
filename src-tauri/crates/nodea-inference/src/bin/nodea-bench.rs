@@ -17,13 +17,19 @@
 //! sends identical prompts in every build while no run can reuse another's
 //! prompt from a cache.
 //!
+//! The `pooled_*` scenarios run the same requests on the model cut into two
+//! pool parts in this process, a head and a tail talking only through stage
+//! messages, as two pool members do.
+//!
 //! This file uses only the crate's public API and nothing else in `src/bin`:
 //! `bench_compare.py` copies it into the base checkout so both sides of a
 //! comparison are measured by the same harness.
 
 use nodea_inference::proto::GeneratedText;
+use nodea_inference::slice::{self, LayerRange, ModelSlice, StageEmit, StageInput, StageLink};
 use nodea_inference::{
     request, test_models, wire, ChatTurn, ContextSize, GenerationOptions, LoadOptions, Model,
+    TokenUpdate,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -43,10 +49,13 @@ const SCENARIOS: &[&str] = &[
     "multi_turn",
     "tool_loop",
     "concurrent",
+    "pooled_prefill",
+    "pooled_decode",
 ];
 
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
-                   [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,concurrent]
+                   [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,concurrent,
+                                pooled_prefill,pooled_decode]
                    [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N]
                    [--label name] [--out file.json] [--idle-model <name|path.gguf>]
 
@@ -61,6 +70,9 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                  multi_turn  a 10-turn chat; the history grows every turn
                  tool_loop   5 agent steps with tools and growing tool results
                  concurrent  4 requests submitted at once
+                 pooled_prefill, pooled_decode
+                             prefill and decode on the model cut into two pool
+                             parts (head and tail) in this process
   --repeats    measured runs per scenario (default 3)
   --warmup     unmeasured runs per scenario first (default 1)
   --n-ctx      context size (default 8192, what a node loads today)
@@ -286,7 +298,7 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
     let user = |content: &str| user(&format!("{session}\n{content}"));
     match name {
         // Four distinct prompts in a row: one is too short to time steadily.
-        "prefill" => (0..4)
+        "prefill" | "pooled_prefill" => (0..4)
             .map(|part| {
                 vec![chat(
                     vec![user(&format!(
@@ -297,7 +309,7 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
                 )]
             })
             .collect(),
-        "decode" => vec![vec![chat(
+        "decode" | "pooled_decode" => vec![vec![chat(
             vec![user("Write a long story about a lighthouse keeper.")],
             256,
             false,
@@ -426,7 +438,185 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-async fn run_request(model: &Model, request: &Value) -> (RequestRecord, Duration) {
+/// What a scenario runs on: the whole model, or the model cut into a pool.
+#[derive(Clone, Copy)]
+enum Engine<'a> {
+    Whole(&'a Model),
+    Pool(&'a Pool),
+}
+
+/// The model cut into a head and a tail at its middle layer, each with its
+/// own context of `n_ctx` tokens.
+struct Pool {
+    head: Arc<ModelSlice>,
+    tail: Arc<ModelSlice>,
+    n_ctx: u32,
+}
+
+impl Pool {
+    async fn load(path: &std::path::Path, load: LoadOptions) -> Result<Self, String> {
+        let header = nodea_inference::partial::gguf::read_header(path)
+            .map_err(|e| format!("reading the GGUF header: {e}"))?;
+        let n_layer = header.block_count().ok_or("the GGUF has no block_count")?;
+        let cut = n_layer / 2;
+        let part = |start, end| ModelSlice::load(path, LayerRange { start, end }, load);
+        Ok(Self {
+            head: Arc::new(part(0, cut).await.map_err(|e| e.to_string())?),
+            tail: Arc::new(part(cut, n_layer).await.map_err(|e| e.to_string())?),
+            n_ctx: load.n_ctx.floor(),
+        })
+    }
+}
+
+/// The head's end of the in-process pool: its hidden states go to the tail
+/// at the next rows, the tail's tokens come back.
+struct HeadLink {
+    inbox: std::sync::mpsc::Receiver<StageInput>,
+    to_tail: std::sync::mpsc::Sender<StageInput>,
+    rows: u32,
+}
+
+impl StageLink for HeadLink {
+    fn recv(&mut self) -> Result<Option<StageInput>, String> {
+        // The tail dropping its end is the request ending.
+        Ok(self.inbox.recv().ok())
+    }
+    fn send(&mut self, out: StageEmit) -> Result<(), String> {
+        let StageEmit::Hidden {
+            step,
+            chunk,
+            last_chunk,
+            hidden,
+            ..
+        } = out
+        else {
+            return Err("a head sends hidden states".into());
+        };
+        let pos = self.rows;
+        self.rows += hidden.n_tokens;
+        self.to_tail
+            .send(StageInput::Hidden {
+                step,
+                chunk,
+                last_chunk,
+                pos,
+                hidden,
+            })
+            .map_err(|_| "the tail is gone".to_string())
+    }
+}
+
+/// The tail's end: hidden states in, each sampled token back to the head at
+/// the row after the last one it sent.
+struct TailLink {
+    inbox: std::sync::mpsc::Receiver<StageInput>,
+    to_head: std::sync::mpsc::Sender<StageInput>,
+    rows: u32,
+}
+
+impl StageLink for TailLink {
+    fn recv(&mut self) -> Result<Option<StageInput>, String> {
+        let input = self.inbox.recv().ok();
+        if let Some(StageInput::Hidden { hidden, .. }) = &input {
+            self.rows += hidden.n_tokens;
+        }
+        Ok(input)
+    }
+    fn send(&mut self, out: StageEmit) -> Result<(), String> {
+        let StageEmit::Token { step, token } = out else {
+            return Err("a tail sends tokens".into());
+        };
+        self.to_head
+            .send(StageInput::Token {
+                step: step + 1,
+                pos: self.rows,
+                token,
+            })
+            .map_err(|_| "the head is gone".to_string())
+    }
+}
+
+/// Collects a request's streamed updates into its record.
+fn record_update(record: &mut RequestRecord, start: Instant, update: &TokenUpdate) {
+    let message: GeneratedText = wire::generated_text("nodea-bench", update);
+    record.first_update.get_or_insert_with(|| start.elapsed());
+    record.output.push_str(&message.text);
+    if let Some(calls) = &message.tool_calls {
+        record.output.push_str(calls);
+    }
+    if message.finish_reason.is_some() {
+        record.finish_reason = message.finish_reason.clone();
+    }
+    if let Some(usage) = message.usage {
+        record.prompt_tokens = usage.prompt_tokens;
+        record.completion_tokens = usage.completion_tokens;
+    }
+}
+
+async fn run_request(engine: Engine<'_>, request: &Value) -> (RequestRecord, Duration) {
+    match engine {
+        Engine::Whole(model) => run_whole(model, request).await,
+        Engine::Pool(pool) => run_pooled(pool, request).await,
+    }
+}
+
+async fn run_pooled(pool: &Pool, request: &Value) -> (RequestRecord, Duration) {
+    let mut record = RequestRecord::default();
+    let parsed = match request::from_json(&request.to_string()) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            record.error = Some(error);
+            return (record, Duration::ZERO);
+        }
+    };
+    let turns: Vec<ChatTurn> = request::chat_turns(&parsed);
+    let options: GenerationOptions = request::generation_options(&parsed);
+    let (to_tail, tail_inbox) = std::sync::mpsc::channel();
+    let (to_head, head_inbox) = std::sync::mpsc::channel();
+    let mut head_link = HeadLink {
+        inbox: head_inbox,
+        to_tail,
+        rows: 0,
+    };
+    let tail_link = TailLink {
+        inbox: tail_inbox,
+        to_head,
+        rows: 0,
+    };
+
+    let start = Instant::now();
+    let head = {
+        let (head, turns, options, n_ctx) = (
+            pool.head.clone(),
+            turns.clone(),
+            options.clone(),
+            pool.n_ctx,
+        );
+        std::thread::spawn(move || slice::run_head(&head, &turns, &options, n_ctx, &mut head_link))
+    };
+    let outcome = slice::generate_tail_streaming(
+        pool.tail.clone(),
+        &turns,
+        &options,
+        pool.n_ctx,
+        &CancellationToken::new(),
+        tail_link,
+        |update| {
+            record_update(&mut record, start, &update);
+            Ok(())
+        },
+    )
+    .await;
+    let head = head
+        .join()
+        .unwrap_or_else(|_| Err("the head panicked".into()));
+    if let Err(error) = outcome.map(|_| ()).and(head) {
+        record.error = Some(error.message);
+    }
+    (record, start.elapsed())
+}
+
+async fn run_whole(model: &Model, request: &Value) -> (RequestRecord, Duration) {
     let mut record = RequestRecord::default();
     let parsed = match request::from_json(&request.to_string()) {
         Ok(parsed) => parsed,
@@ -441,19 +631,7 @@ async fn run_request(model: &Model, request: &Value) -> (RequestRecord, Duration
     let start = Instant::now();
     let outcome = model
         .generate_streaming(&turns, &options, &CancellationToken::new(), |update| {
-            let message: GeneratedText = wire::generated_text("nodea-bench", &update);
-            record.first_update.get_or_insert_with(|| start.elapsed());
-            record.output.push_str(&message.text);
-            if let Some(calls) = &message.tool_calls {
-                record.output.push_str(calls);
-            }
-            if message.finish_reason.is_some() {
-                record.finish_reason = message.finish_reason.clone();
-            }
-            if let Some(usage) = message.usage {
-                record.prompt_tokens = usage.prompt_tokens;
-                record.completion_tokens = usage.completion_tokens;
-            }
+            record_update(&mut record, start, &update);
             Ok(())
         })
         .await;
@@ -483,7 +661,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// One run of a scenario: its steps in order, each step's requests at once.
 async fn run_scenario(
-    model: &Model,
+    engine: Engine<'_>,
     name: &str,
     steps: &[Vec<Value>],
     memory: &MemorySampler,
@@ -492,7 +670,7 @@ async fn run_scenario(
     let start = Instant::now();
     let mut requests = Vec::new();
     for step in steps {
-        let results = futures::future::join_all(step.iter().map(|r| run_request(model, r))).await;
+        let results = futures::future::join_all(step.iter().map(|r| run_request(engine, r))).await;
         requests.extend(
             results
                 .iter()
@@ -513,8 +691,10 @@ async fn run_scenario(
     // nearly all decode.
     let total_s = sum("total_ms") / 1000.0;
     match name {
-        "prefill" => run["prefill_tps"] = json!(sum("prompt_tokens") / total_s),
-        "decode" | "long_decode" => run["decode_tps"] = json!(sum("completion_tokens") / total_s),
+        "prefill" | "pooled_prefill" => run["prefill_tps"] = json!(sum("prompt_tokens") / total_s),
+        "decode" | "long_decode" | "pooled_decode" => {
+            run["decode_tps"] = json!(sum("completion_tokens") / total_s)
+        }
         _ => {}
     }
     run["requests"] = json!(requests);
@@ -568,20 +748,28 @@ async fn run(args: Args) -> Result<(), String> {
     let model = Model::load(&path, args.load).await?;
     let load_s = load_start.elapsed().as_secs_f64();
     let info = serde_json::to_value(model.info()).unwrap_or(Value::Null);
+    let pool = match args.scenarios.iter().any(|s| s.starts_with("pooled_")) {
+        true => Some(Pool::load(&path, args.load).await?),
+        false => None,
+    };
 
     let mut scenarios = Vec::new();
     for name in &args.scenarios {
+        let engine = match &pool {
+            Some(pool) if name.starts_with("pooled_") => Engine::Pool(pool),
+            _ => Engine::Whole(&model),
+        };
         // Warmups use their own sessions, so they cannot prime a measured run.
         for i in 0..args.warmup {
             eprintln!("[nodea-bench] {name}: warmup {}/{}", i + 1, args.warmup);
             let steps = scenario_steps(name, 1000 + i);
-            run_scenario(&model, name, &steps, &memory).await;
+            run_scenario(engine, name, &steps, &memory).await;
         }
         let mut runs = Vec::new();
         for i in 0..args.repeats {
             eprintln!("[nodea-bench] {name}: run {}/{}", i + 1, args.repeats);
             let steps = scenario_steps(name, i);
-            runs.push(run_scenario(&model, name, &steps, &memory).await);
+            runs.push(run_scenario(engine, name, &steps, &memory).await);
         }
         scenarios.push(json!({"name": name, "runs": runs}));
     }
