@@ -13,6 +13,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from update_engine import failed_models
+
 SCRIPT = Path(__file__).resolve().parents[1] / "update_engine.py"
 SUBMODULE = "llama-cpp-sys-4/llama.cpp"
 ENV = {
@@ -117,7 +120,8 @@ def test_replay_moves_our_commits_and_the_pins(world: World) -> None:
     engine, bindings = world.tmp / "work/engine", world.tmp / "work/bindings"
     assert (engine / "model.cpp").read_text() == "one\ntwo, with ranges\n"
     assert (engine / "other.cpp").exists()
-    assert git(bindings, "ls-tree", "nodea-v0.13.0-2", SUBMODULE).split()[2] == out["engine_head"]
+    assert git(bindings, "ls-tree", "nodea-v0.13.0-2", SUBMODULE).split()[2] == git(engine, "rev-parse", "HEAD")
+    assert out["heads"] == ",".join(git(repo, "rev-parse", "HEAD") for repo in (engine, bindings))
     assert world.toml.read_text().count('tag = "nodea-v0.13.0-2"') == 2
     assert world.lock.read_text().count(f"?tag=nodea-v0.13.0-2#{git(bindings, 'rev-parse', 'HEAD')}") == 2
 
@@ -146,16 +150,43 @@ def test_a_change_that_is_now_official_is_dropped(world: World) -> None:
     world.release("v1.1.0", "model.cpp", "one\ntwo, with ranges\n")
     done = world.run("replay", "--version", "v1.1.0")
     assert done.returncode == 0, done.stderr
-    assert values(done)["engine_head"] == git(world.official, "rev-parse", "v1.1.0")
+    assert values(done)["heads"].split(",")[0] == git(world.official, "rev-parse", "v1.1.0")
 
 
 def test_push_publishes_only_what_was_tested(world: World) -> None:
     world.release("v1.1.0")
-    head = values(world.run("replay", "--version", "v1.1.0"))["engine_head"]
-    assert "was tested" in world.run("push", "--expect", world.ours).stderr
+    heads = values(world.run("replay", "--version", "v1.1.0"))["heads"]
+    head = heads.split(",")[0]
+    assert "were tested" in world.run("push", "--expect", world.ours).stderr
     assert git(world.engine, "tag", "--list", "nodea-v1.1.0-*") == ""
 
-    done = world.run("push", "--expect", head)
+    done = world.run("push", "--expect", heads)
     assert done.returncode == 0, done.stderr
     assert git(world.engine, "rev-parse", "nodea-v1.1.0-1", "nodea/v1.1.0") == f"{head}\n{head}"
     assert git(world.bindings, "tag", "--list") == "nodea-v0.13.0-1\nnodea-v0.13.0-2"
+
+
+def test_an_update_that_was_not_merged_blocks_no_later_run(world: World) -> None:
+    pins = world.toml.read_text(), world.lock.read_text()
+
+    def update(version: str, work: str) -> dict[str, str]:
+        world.toml.write_text(pins[0])
+        world.lock.write_text(pins[1])
+        out = values(world.run("replay", "--version", version, work=work))
+        done = world.run("push", "--expect", out["heads"], work=work)
+        assert done.returncode == 0, done.stderr
+        return out
+
+    world.release("v1.1.0")
+    first = update("v1.1.0", "a")
+    assert update("v1.1.0", "b") == first, "the same release again gets no new tag"
+
+    world.release("v1.2.0", text="newer\n")
+    second = update("v1.2.0", "c")
+    assert (second["engine_tag"], second["bindings_tag"]) == ("nodea-v1.2.0-1", "nodea-v0.13.0-3")
+
+
+def test_the_error_names_the_models_that_no_longer_split() -> None:
+    log = "OK    /b//falcon.gguf: 6 cuts\nFAIL  /b//glm-dsa-moe.gguf: cut at 1: cannot load\n35 - test (Failed)\n"
+    assert failed_models(log) == "glm-dsa-moe (cut at 1: cannot load)"
+    assert failed_models("") == "no model named"

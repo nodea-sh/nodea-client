@@ -4,7 +4,7 @@
     scripts/update_engine.py check   --work DIR [--version v1.3.0]
     scripts/update_engine.py replay  --work DIR --version v1.3.0
     scripts/update_engine.py test    --work DIR
-    scripts/update_engine.py push    --work DIR [--expect SHA]
+    scripts/update_engine.py push    --work DIR [--expect HEADS]
 
 `check` prints the newest stable release (vX.Y.Z) that contains the official
 revision we are on, or nothing. `replay` puts our commits on that release,
@@ -110,9 +110,14 @@ class Sources:
         return None
 
 
-def next_tag(repo: Path, version: str) -> str:
+def tag_head(repo: Path, version: str) -> str:
+    """Tags HEAD nodea-<version>-<n>, or finds the tag an earlier run gave the same commit."""
+    if done := git(repo, "tag", "--points-at", "HEAD", "--list", f"nodea-{version}-*").split():
+        return done[-1]
     taken = [int(t.rsplit("-", 1)[1]) for t in git(repo, "tag", "--list", f"nodea-{version}-*").split()]
-    return f"nodea-{version}-{max(taken, default=0) + 1}"
+    tag = f"nodea-{version}-{max(taken, default=0) + 1}"
+    git(repo, "tag", tag)
+    return tag
 
 
 def replay_engine(src: Sources, version: str) -> str:
@@ -134,17 +139,16 @@ def replay_engine(src: Sources, version: str) -> str:
     return git(src.engine, "rev-parse", "HEAD")
 
 
-def replay_bindings(src: Sources, engine_head: str, engine_tag: str) -> str:
+def replay_bindings(src: Sources, version: str, engine_head: str, engine_tag: str) -> str:
     """Points the bindings at the new engine and returns the new tag."""
     crate = src.bindings_tag.removeprefix("nodea-").rsplit("-", 1)[0]
-    git(src.bindings, "checkout", "-q", "-f", "-B", f"nodea/{crate}", src.bindings_tag)
+    # a branch per engine version: an update that was never merged does not stop the next one
+    git(src.bindings, "checkout", "-q", "-f", "-B", f"nodea/{crate}-{version}", src.bindings_tag)
     git(src.bindings, "update-index", "--cacheinfo", f"160000,{engine_head},{SUBMODULE}")
     date = git(src.engine, "log", "-1", "--format=%cI", engine_head)
     git(src.bindings, "commit", "-q", "-m", f"sys: move llama.cpp to {engine_tag}",
         env={"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date})
-    tag = next_tag(src.bindings, crate)
-    git(src.bindings, "tag", tag)
-    return tag
+    return tag_head(src.bindings, crate)
 
 
 def edit_pins(root: Path, tag: str, commit: str) -> None:
@@ -173,12 +177,12 @@ def cmd_replay(args: argparse.Namespace) -> None:
     if args.version == "master":
         print("our commits apply on official master")
         return
-    tag = next_tag(src.engine, args.version)
-    git(src.engine, "tag", tag, head)
-    bindings_tag = replay_bindings(src, head, tag)
-    edit_pins(args.root, bindings_tag, git(src.bindings, "rev-parse", "HEAD"))
+    tag = tag_head(src.engine, args.version)
+    bindings_tag = replay_bindings(src, args.version, head, tag)
+    bindings_head = git(src.bindings, "rev-parse", "HEAD")
+    edit_pins(args.root, bindings_tag, bindings_head)
     count = git(src.engine, "rev-list", "--count", f"{src.base}..refs/tags/{args.version}")
-    output(engine_head=head, engine_tag=tag, bindings_tag=bindings_tag, commits=count, base=src.base[:9])
+    output(heads=f"{head},{bindings_head}", engine_tag=tag, bindings_tag=bindings_tag, commits=count, base=src.base[:9])
 
 
 def run(step: str, cwd: Path, *cmd: str) -> None:
@@ -189,12 +193,22 @@ def run(step: str, cwd: Path, *cmd: str) -> None:
         raise UpdateError(f"{step} failed")
 
 
+def failed_models(log: str) -> str:
+    """The models that no longer split, from the layer-range test's output."""
+    found = re.findall(r"^FAIL\s+(?:.*/)?([^/\s]+)\.gguf: (.*)$", log, re.M)
+    return "; ".join(f"{model} ({reason})" for model, reason in found) or "no model named"
+
+
 def cmd_test(args: argparse.Namespace) -> None:
     engine, bindings = args.work / "engine", args.work / "bindings"
     jobs = str(os.cpu_count() or 4)
     run("engine configure", engine, "cmake", "-B", "build", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=OFF")
     run("engine build", engine, "cmake", "--build", "build", "-j", jobs)
-    run("layer-range test", engine, "ctest", "--test-dir", "build", "-R", "layer-range", "--output-on-failure")
+    try:
+        run("layer-range test", engine, "ctest", "--test-dir", "build", "-R", "layer-range", "--output-on-failure")
+    except UpdateError as err:
+        log = engine / "build/Testing/Temporary/LastTest.log"
+        raise UpdateError(f"{err}: {failed_models(log.read_text())}") from err
     run("official tests", engine, "ctest", "--test-dir", "build", "-L", "main", "--output-on-failure", "--timeout", "900")
 
     # generated models the list does not name: a new architecture that splits can be added to it
@@ -221,9 +235,9 @@ def cmd_test(args: argparse.Namespace) -> None:
 
 def cmd_push(args: argparse.Namespace) -> None:
     engine, bindings = args.work / "engine", args.work / "bindings"
-    head = git(engine, "rev-parse", "HEAD")
-    if args.expect and head != args.expect:
-        raise UpdateError(f"the engine is at {head}, but {args.expect} was tested")
+    heads = ",".join(git(repo, "rev-parse", "HEAD") for repo in (engine, bindings))
+    if args.expect and heads != args.expect:
+        raise UpdateError(f"the commits are {heads}, but {args.expect} were tested")
     for repo, url in ((engine, ENGINE_PUSH), (bindings, BINDINGS_PUSH)):
         branch = git(repo, "symbolic-ref", "--short", "HEAD")
         tag = git(repo, "tag", "--points-at", "HEAD", "--list", "nodea-*").split()[-1]
@@ -244,7 +258,7 @@ def main() -> int:
         if name == "test":
             sub.add_argument("--report", type=Path, default=Path("engine-update-report.md"))
         if name == "push":
-            sub.add_argument("--expect", help="the engine commit that was tested")
+            sub.add_argument("--expect", help="the commits that were tested, as `heads` from replay")
     args = parser.parse_args()
     args.work = args.work.resolve()
     try:

@@ -48,15 +48,16 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: python3 scripts/update_engine.py check --work "$RUNNER_TEMP/engine" ${VERSION:+--version "$VERSION"}
 
-      # A release is done once it has a pull request, open or closed.
+      # A release is done once it has a pull request from this repo, open or closed.
       - id: new
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.check.outputs.version }}
         run: |
-          if [ -n "$VERSION" ] && [ "$(gh pr list --repo "$GITHUB_REPOSITORY" --state all --head "engine/$VERSION" --json number --jq length)" = 0 ]; then
-            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          fi
+          [ -n "$VERSION" ] || exit 0
+          done=$(gh pr list --repo "$GITHUB_REPOSITORY" --state all --head "engine/$VERSION" \
+            --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')
+          [ "$done" != 0 ] || echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       # Only a warning: the next release will conflict.
       - id: master
@@ -71,7 +72,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      engine_head: ${{ steps.replay.outputs.engine_head }}
+      heads: ${{ steps.replay.outputs.heads }}
       error: ${{ steps.replay.outputs.error || steps.test.outputs.error }}
     steps:
       - uses: actions/checkout@v4
@@ -127,7 +128,7 @@ jobs:
         env:
           ENGINE_KEY: ${{ secrets.ENGINE_FORK_DEPLOY_KEY }}
           BINDINGS_KEY: ${{ secrets.BINDINGS_FORK_DEPLOY_KEY }}
-          EXPECT: ${{ needs.test.outputs.engine_head }}
+          EXPECT: ${{ needs.test.outputs.heads }}
           ENGINE_PUSH_URL: git@engine-fork:nodea-sh/llama.cpp.git
           BINDINGS_PUSH_URL: git@bindings-fork:nodea-sh/llama-cpp-rs.git
         run: |
@@ -161,7 +162,8 @@ jobs:
           git switch -c "engine/$VERSION"
           git commit -m "$title" -- src-tauri/Cargo.toml src-tauri/Cargo.lock
           gh auth setup-git
-          git push origin "engine/$VERSION"
+          # a branch without a pull request is left from a run that failed here
+          git push --force origin "engine/$VERSION"
           {
             echo "Moves the engine to its stable release $VERSION: $COMMITS commits after $BASE."
             echo
@@ -192,7 +194,8 @@ jobs:
   # One issue per kind of problem, updated in place.
   report:
     needs: [check, test, publish]
-    if: always() && (contains(needs.*.result, 'failure') || needs.check.outputs.master_error != '')
+    # a job that runs out of time counts as cancelled
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || needs.check.outputs.master_error != '')
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -202,7 +205,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           VERSION: ${{ needs.check.outputs.version }}
-          FAILED: ${{ contains(needs.*.result, 'failure') }}
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
           ERROR: ${{ needs.check.outputs.error || needs.test.outputs.error || needs.publish.outputs.error || 'See the run.' }}
           MASTER_ERROR: ${{ needs.check.outputs.master_error }}
         run: |
