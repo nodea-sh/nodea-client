@@ -623,6 +623,9 @@ pub fn copy_tensor_bytes<R: Read + Seek>(
     Ok(())
 }
 
+/// Version 2 keeps the `rope_*` tensors in every part, not only in the tail.
+pub const FORMAT_VERSION: u32 = 2;
+
 /// The `nodea.*` KVs a partial carries (§9.1). `file_sha256` is the whole
 /// file's sha256 (the HF LFS ETag, §9.4 Q10); empty when unknown.
 pub struct NodeaKeys {
@@ -652,7 +655,10 @@ impl NodeaKeys {
         push("nodea.source.filename", &self.source_filename);
         push("nodea.source.header_sha256", &self.source_header_sha256);
         push("nodea.source.file_sha256", &self.source_file_sha256);
-        kv.push(("nodea.format_version".to_string(), Value::U32(1)));
+        kv.push((
+            "nodea.format_version".to_string(),
+            Value::U32(FORMAT_VERSION),
+        ));
         kv
     }
 }
@@ -790,7 +796,7 @@ mod tests {
         fill_tensor_sizes(&mut header, image.len() as u64);
 
         assert_eq!(nodea_layer_range(&header), Some((2, 6)));
-        assert_eq!(header.get_u32("nodea.format_version"), Some(1));
+        assert_eq!(header.get_u32("nodea.format_version"), Some(FORMAT_VERSION));
         let src = nodea_source(&header);
         assert_eq!(src["nodea.source.repo"], "owner/Model-GGUF");
         assert_eq!(src["nodea.source.revision"], "abc123");

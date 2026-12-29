@@ -15,6 +15,8 @@
 //!   `output.weight`), the tail also keeps `token_embd.weight`, which the loader
 //!   duplicates for the output projection. Created only under `is_tail`.
 //! - A middle keeps nothing but its layers — the physical disk win (G3).
+//! - Every member keeps the small `rope_*` tensors: each layer reads them for
+//!   its positions.
 //!
 //! §9.1 is explicit that *"which non-`blk` tensors belong to the head or the
 //! tail is decided per architecture, following the fork's loader."* Almost every
@@ -44,6 +46,8 @@ enum Side {
     /// Output-side: created by the loader only on the tail
     /// (`output*`, and lfm2's final norm `token_embd_norm`).
     Output,
+    /// Read by every layer, so kept by every part (`rope_*`).
+    Every,
 }
 
 /// Classify a non-`blk` tensor as input-side (head) or output-side (tail),
@@ -53,6 +57,9 @@ enum Side {
 /// for the final norm (tail), every other arch for an input norm (head).
 fn side_of(name: &str, arch: Option<&str>) -> Side {
     let base = name.strip_suffix(".weight").unwrap_or(name);
+    if base.starts_with("rope_") {
+        return Side::Every;
+    }
     if base == "token_embd_norm" {
         // lfm2's `token_embd_norm` is the final norm (LLM_TENSOR_OUTPUT_NORM_LFM2).
         return if arch == Some("lfm2") {
@@ -78,6 +85,7 @@ fn side_of(name: &str, arch: Option<&str>) -> Side {
 /// - A tied-output tail (no `output.weight`) also keeps `token_embd.weight`,
 ///   which the loader duplicates for the output projection.
 /// - A middle keeps neither global set.
+/// - Every part keeps the `rope_*` tensors.
 pub fn role_tensors(
     tensors: &[TensorInfo],
     start: u32,
@@ -103,6 +111,7 @@ pub fn role_tensors(
                     keeps_input || (tied_tail_needs_embd && t.name == "token_embd.weight")
                 }
                 Side::Output => keeps_output,
+                Side::Every => true,
             },
         };
         if keep {
@@ -327,6 +336,25 @@ mod tests {
         assert_eq!(side_of("token_embd.weight", Some("lfm2")), Side::Input);
         assert_eq!(side_of("output_norm.weight", Some("llama")), Side::Output);
         assert_eq!(side_of("output.weight", Some("llama")), Side::Output);
+    }
+
+    /// Every layer reads the scaled rope frequencies, and the engine computes
+    /// positions without them, and says nothing, when they are missing.
+    #[test]
+    fn every_part_keeps_the_rope_tensors() {
+        for name in [
+            "rope_freqs.weight",
+            "rope_factors_long.weight",
+            "rope_factors_short.weight",
+        ] {
+            let mut m = tied_model(8);
+            m.insert(1, t(name));
+            for (start, end) in [(0, 8), (0, 4), (2, 6), (4, 8)] {
+                let role = role_of(start, end, 8);
+                let kept = role_tensors(&m, start, end, role, false, Some("llama"));
+                assert!(kept.contains(&name.to_string()), "{role:?} lost {name}");
+            }
+        }
     }
 
     #[test]
