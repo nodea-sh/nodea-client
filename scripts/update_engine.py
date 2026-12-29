@@ -223,7 +223,10 @@ def cmd_test(args: argparse.Namespace) -> None:
     submodule = bindings / SUBMODULE
     if not (submodule / "CMakeLists.txt").exists():
         git(bindings, "clone", "-q", "--shared", str(engine), str(submodule))
-    run("bindings tests", bindings, "cargo", "test", "-p", "llama-cpp-4", "--lib")
+    try:
+        run("bindings tests", bindings, "cargo", "test", "-p", "llama-cpp-4", "--lib")
+    except UpdateError as err:
+        raise UpdateError(f"{err}: if they no longer compile, move our fork to a newer crate, or fix the call") from err
 
     args.report.write_text(
         f"- Layer-range test: {len(supported)} model configurations pass at every cut.\n"
