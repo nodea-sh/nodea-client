@@ -6,7 +6,7 @@
 //! GGUF: the original header KVs unchanged (nothing renumbered), the kept
 //! tensors under their original names, plus `nodea.*` keys recording the range
 //! and source. Loading `[start, end)` from such a file with the fork's
-//! `with_layer_range` finds exactly the tensors it kept.
+//! `layer_range` override finds exactly the tensors it kept.
 
 pub mod cache;
 pub mod download;

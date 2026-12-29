@@ -7395,7 +7395,7 @@ Used by:
 - fnv 1.0.7 (https://github.com/servo/rust-fnv)
 - form_urlencoded 1.2.2 (https://github.com/servo/rust-url)
 - futures-lite 2.6.1 (https://github.com/smol-rs/futures-lite)
-- glob 0.3.3 (https://github.com/rust-lang/glob)
+- glob 0.3.4 (https://github.com/rust-lang/glob)
 - hashbrown 0.12.3 (https://github.com/rust-lang/hashbrown)
 - hashbrown 0.14.5 (https://github.com/rust-lang/hashbrown)
 - hashbrown 0.17.2 (https://github.com/rust-lang/hashbrown)
@@ -10590,8 +10590,8 @@ limitations under the License.
 
 Used by:
 
-- llama-cpp-4 0.12.0 (https://github.com/eugenehp/llama-cpp-rs)
-- llama-cpp-sys-4 0.12.0 (https://github.com/eugenehp/llama-cpp-rs)
+- llama-cpp-4 0.13.0 (https://github.com/eugenehp/llama-cpp-rs)
+- llama-cpp-sys-4 0.13.0 (https://github.com/eugenehp/llama-cpp-rs)
 - ai4all-tauri 0.1.0 (https://github.com/ai4all-io/nodea-client)
 - nodea-inference 0.1.0
 - nodea-node 0.1.0
@@ -10672,9 +10672,9 @@ Used by:
 - tauri-utils 2.10.2 (https://github.com/tauri-apps/tauri)
 - tauri 2.12.5 (https://github.com/tauri-apps/tauri)
 - thiserror-impl 1.0.69 (https://github.com/dtolnay/thiserror)
-- thiserror-impl 2.0.18 (https://github.com/dtolnay/thiserror)
+- thiserror-impl 2.0.27 (https://github.com/dtolnay/thiserror)
 - thiserror 1.0.69 (https://github.com/dtolnay/thiserror)
-- thiserror 2.0.18 (https://github.com/dtolnay/thiserror)
+- thiserror 2.0.27 (https://github.com/dtolnay/thiserror)
 - time-core 0.1.9 (https://github.com/time-rs/time)
 - time-macros 0.2.32 (https://github.com/time-rs/time)
 - time 0.3.55 (https://github.com/time-rs/time)

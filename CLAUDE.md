@@ -49,7 +49,7 @@ must keep is encoded in its contract suite (`tests/contract_*.rs`, checked by
   `crates/nodea-inference/tests/contract_*.rs` that calls
   `support::assert_invariants`, and a new capability needs a row in
   `support::CAPABILITY_TESTS`.
-- **`llama-cpp-4` is pinned exactly** (`=0.11.0`) because its API breaks between
+- **`llama-cpp-4` is pinned exactly** (`=0.13.0`) because its API breaks between
   minor versions. Bump it deliberately, behind the contract suite, together
   with `llama-cpp-sys-4`. Never enable its `prebuilt` (downloads binaries at
   build time) or `native` (bakes the build CPU into the binary) features.

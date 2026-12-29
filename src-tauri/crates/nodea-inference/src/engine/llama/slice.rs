@@ -2,13 +2,15 @@
 //!
 //! Ported from `nodea-pipeline/src/stage.rs` (PR #42), with its GGUF rewrite
 //! replaced by the fork's range load: a `ModelSlice` loads only `[start, end)`
-//! of a whole or partial GGUF through `LlamaModelParams::with_layer_range`,
+//! of a whole or partial GGUF through the `layer_range` metadata override,
 //! instead of writing a sliced file to disk and loading that.
 //!
-//! The fork renumbers a loaded range to `0..(end-start)` (so `model.n_layer()`
-//! on a slice is the *range size*, and the last layer's captured output tensor
-//! is `l_out-{n_layer()-1}`), while keeping each layer's original behaviour —
-//! which is why layer-index-sensitive models such as gemma3 stay token-exact.
+//! The fork renumbers a loaded range from 0, with one empty layer in front when
+//! the range does not start the model. `model.n_layer()` counts that layer, so
+//! it is only used to name the captured output tensor (`l_out-{n_layer()-1}`);
+//! `SliceInfo::n_layer` is the range size. Each layer keeps its original
+//! behaviour, which is why layer-index-sensitive models such as gemma3 stay
+//! token-exact.
 //!
 //! - The head takes tokens; every other stage takes the previous stage's
 //!   hidden states as input embeddings.
@@ -29,6 +31,7 @@ use llama_cpp_4::context::tensor_capture::TensorCapture;
 use llama_cpp_4::context::LlamaContext;
 use llama_cpp_4::llama_batch::LlamaBatch;
 use llama_cpp_4::llama_batch_ext::{EmbeddingRows, LlamaBatchExt, LlamaProcessType};
+use llama_cpp_4::model::params::kv_overrides::ParamOverrideValue;
 use llama_cpp_4::model::params::LlamaModelParams;
 use llama_cpp_4::model::{AddBos, LlamaModel};
 use llama_cpp_4::sampling::LlamaSampler;
@@ -37,6 +40,7 @@ use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::pin::pin;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -59,7 +63,7 @@ pub const N_BATCH: u32 = 512;
 /// `LoadShard` for an arch outside this set, and `ModelSlice::load` refuses one
 /// before it touches llama.cpp, so the error is ours and specific.
 ///
-/// Kept in step with the fork's `llm_arch_supports_layer_range` allowlist; a
+/// A subset of the architectures the fork's layer-range test covers; a
 /// checked-in fixture shared with the backend guards against drift (§8.1).
 pub const SPLITTABLE_ARCHS: &[&str] = &[
     "llama", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "gemma3", "lfm2", "phi3",
@@ -453,11 +457,32 @@ fn load_blocking(
     }
 
     super::take_last_error();
-    let params = LlamaModelParams::default()
-        .with_n_gpu_layers(opts.n_gpu_layers)
-        .with_layer_range(range.start as i32, range.end as i32);
+    let mut value = [0; 128];
+    for (to, from) in value
+        .iter_mut()
+        .zip(format!("{}:{end}", range.start).bytes())
+    {
+        *to = from as std::ffi::c_char;
+    }
+    let mut params = pin!(LlamaModelParams::default().with_n_gpu_layers(opts.n_gpu_layers));
+    params
+        .as_mut()
+        .append_kv_override(c"layer_range", ParamOverrideValue::Str(value));
     let model = LlamaModel::load_from_file(backend, path, &params)
         .map_err(|e| load_error(e.to_string()))?;
+
+    // An engine without layer ranges ignores the override and loads the whole
+    // model. With them, a range that does not start the model has one empty
+    // layer in front.
+    let n_layer = end - range.start;
+    let expected = n_layer + u32::from(range.start > 0);
+    if model.n_layer() as u32 != expected {
+        return Err(SliceError::Load(format!(
+            "asked for layers [{}, {end}), but the engine loaded {} layers instead of {expected}",
+            range.start,
+            model.n_layer()
+        )));
+    }
 
     // A slice is not fitted (the backend plans a pool's context): a `Fit`
     // loads at its floor.
@@ -466,7 +491,7 @@ fn load_blocking(
     let role = role_of(range.start, end, n_layer_all);
     let info = SliceInfo {
         arch,
-        n_layer: model.n_layer() as u32,
+        n_layer,
         n_embd: model.n_embd() as u32,
         n_vocab: model.n_vocab() as u32,
         range,
@@ -538,7 +563,7 @@ impl<'s> StageSession<'s> {
         let is_tail = matches!(slice.info.role, StageRole::Tail | StageRole::Whole);
         // The tensor to capture is this slice's last layer, which the fork
         // renumbers to `n_layer() - 1`.
-        let last_layer = slice.info.n_layer as usize - 1;
+        let last_layer = slice.model.n_layer() as usize - 1;
         let capture = if is_tail {
             None
         } else {
@@ -761,7 +786,7 @@ impl<'s> StageSession<'s> {
             ));
         }
 
-        let layer = self.slice.info.n_layer as usize - 1;
+        let layer = self.slice.model.n_layer() as usize - 1;
         // SAFETY: the forward has finished, so llama.cpp is not writing to it.
         let capture = unsafe { &*self.capture.unwrap() };
         let t = capture
