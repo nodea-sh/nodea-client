@@ -1030,7 +1030,12 @@ struct Endpoint {
 impl Endpoint {
     fn new(base: &str, model: &str, api_key: Option<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            // A new connection each time: a server may close a kept one just as
+            // the next request goes out, and fail a request it never saw.
+            client: reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .expect("an HTTP client"),
             url: format!("{base}/chat/completions"),
             model: model.to_string(),
             api_key,
@@ -1720,6 +1725,36 @@ mod tests {
         assert!(asked.starts_with("POST /v1/chat/completions "), "{asked}");
         assert!(asked.contains("Bearer secret"), "{asked}");
         assert!(asked.contains("\"model\":\"served\""), "{asked}");
+    }
+
+    /// A server may close a connection it kept open just as the next request
+    /// goes out on it, which would fail a request it never saw.
+    #[tokio::test]
+    async fn each_request_opens_its_own_connection() {
+        let body = format!("data: {}\n\ndata: [DONE]\n\n", usage());
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut open = Vec::new(); // kept, as a server with keep-alive does
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 4096]).unwrap();
+                socket.write_all(reply.as_bytes()).unwrap();
+                open.push(socket);
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let endpoint = Endpoint::new(&base, "served", None);
+        let request = chat(vec![user("hi")], 8, false);
+        for _ in 0..2 {
+            let reply = tokio::time::timeout(Duration::from_secs(2), run_http(&endpoint, &request));
+            let (record, _) = reply.await.expect("a new connection");
+            assert_eq!(record.error, None);
+        }
     }
 
     #[test]
