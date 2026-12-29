@@ -457,11 +457,9 @@ fn load_blocking(
     }
 
     super::take_last_error();
+    let layers = format!("{}:{end}", range.start);
     let mut value = [0; 128];
-    for (to, from) in value
-        .iter_mut()
-        .zip(format!("{}:{end}", range.start).bytes())
-    {
+    for (to, from) in value.iter_mut().zip(layers.bytes()) {
         *to = from as std::ffi::c_char;
     }
     let mut params = pin!(LlamaModelParams::default().with_n_gpu_layers(opts.n_gpu_layers));
@@ -472,15 +470,10 @@ fn load_blocking(
         .map_err(|e| load_error(e.to_string()))?;
 
     // An engine without layer ranges ignores the override and loads the whole
-    // model. With them, a range that does not start the model has one empty
-    // layer in front.
-    let n_layer = end - range.start;
-    let expected = n_layer + u32::from(range.start > 0);
-    if model.n_layer() as u32 != expected {
+    // model. One with them reports the range it loaded.
+    if model.meta_val_str("layer_range", 32).ok().as_ref() != Some(&layers) {
         return Err(SliceError::Load(format!(
-            "asked for layers [{}, {end}), but the engine loaded {} layers instead of {expected}",
-            range.start,
-            model.n_layer()
+            "asked for layers {layers}, but this engine loads only whole models"
         )));
     }
 
@@ -491,7 +484,7 @@ fn load_blocking(
     let role = role_of(range.start, end, n_layer_all);
     let info = SliceInfo {
         arch,
-        n_layer,
+        n_layer: end - range.start,
         n_embd: model.n_embd() as u32,
         n_vocab: model.n_vocab() as u32,
         range,
@@ -585,6 +578,7 @@ impl<'s> StageSession<'s> {
             None => params,
         };
 
+        super::take_last_error();
         let ctx = match slice.model.new_context(backend(), params) {
             Ok(ctx) => ctx,
             Err(e) => {
@@ -592,7 +586,7 @@ impl<'s> StageSession<'s> {
                 if let Some(capture) = capture {
                     drop(unsafe { Box::from_raw(capture) });
                 }
-                return Err(SliceError::Load(format!(
+                return Err(load_error(format!(
                     "could not create a llama.cpp context: {e}"
                 )));
             }
