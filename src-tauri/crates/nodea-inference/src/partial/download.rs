@@ -154,7 +154,7 @@ pub fn fetch_header(
 /// source file's *absolute* byte offsets.
 pub fn plan_slice(header: &Header, start: u32, end: u32) -> Result<Vec<ByteRange>, DownloadError> {
     let n_layer = header
-        .block_count()
+        .n_layer()
         .ok_or_else(|| DownloadError::Plan("no block_count".into()))?;
     if start >= end || end > n_layer {
         return Err(DownloadError::Plan(format!(
@@ -246,7 +246,7 @@ fn build_plan(
     nodea: &NodeaKeys,
 ) -> Result<PartLayout, DownloadError> {
     let n_layer = header
-        .block_count()
+        .n_layer()
         .ok_or_else(|| DownloadError::Plan("no block_count".into()))?;
     let role = role_of(start, end, n_layer);
     let names = role_tensors(
@@ -384,7 +384,7 @@ fn plan_reuse(
         };
         // Only reuse a file of the same model: same block_count and the tensor
         // bytes must be interchangeable (same names, same sizes).
-        if local_header.block_count() != header.block_count() {
+        if local_header.n_layer() != header.n_layer() {
             continue;
         }
         for (i, k) in plan.kept.iter().enumerate() {

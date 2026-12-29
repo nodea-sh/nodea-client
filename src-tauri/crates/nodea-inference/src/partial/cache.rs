@@ -150,7 +150,7 @@ fn classify_file(path: &Path, file_name: &str) -> Classified {
         } => match gguf::read_header(path) {
             Ok(header) => {
                 let header_range = nodea_layer_range(&header);
-                let header_n = header.block_count();
+                let header_n = header.n_layer();
                 // The header's nodea.layer_range and block_count must agree with
                 // the name, or the file is corrupt (§9.2, §9.5).
                 if header_range == Some((start, end))

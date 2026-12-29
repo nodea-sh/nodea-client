@@ -43,9 +43,7 @@ pub fn plan_partial(
     end: u32,
     nodea: &NodeaKeys,
 ) -> Result<PartialPlan, String> {
-    let n_layer = source
-        .block_count()
-        .ok_or("source header has no block_count")?;
+    let n_layer = source.n_layer().ok_or("source header has no block_count")?;
     if start >= end || end > n_layer {
         return Err(format!(
             "[{start}, {end}) for a model with {n_layer} layers"

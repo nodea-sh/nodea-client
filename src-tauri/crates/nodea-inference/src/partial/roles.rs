@@ -62,13 +62,17 @@ fn side_of(name: &str, arch: Option<&str>) -> Side {
     }
     if base == "token_embd_norm" {
         // lfm2's `token_embd_norm` is the final norm (LLM_TENSOR_OUTPUT_NORM_LFM2).
-        return if arch == Some("lfm2") {
+        return if matches!(arch, Some("lfm2" | "lfm2moe")) {
             Side::Output
         } else {
             Side::Input
         };
     }
-    if base == "token_embd" || base.starts_with("token_embd.") || base.starts_with("token_embd_") {
+    if base == "position_embd"
+        || base == "token_embd"
+        || base.starts_with("token_embd.")
+        || base.starts_with("token_embd_")
+    {
         Side::Input
     } else {
         // output, output_norm, and any other final-stage global.
@@ -333,6 +337,11 @@ mod tests {
             side_of("token_embd_norm.weight", Some("lfm2")),
             Side::Output
         );
+        assert_eq!(
+            side_of("token_embd_norm.weight", Some("lfm2moe")),
+            Side::Output
+        );
+        assert_eq!(side_of("position_embd.weight", Some("gpt2")), Side::Input);
         assert_eq!(side_of("token_embd.weight", Some("lfm2")), Side::Input);
         assert_eq!(side_of("output_norm.weight", Some("llama")), Side::Output);
         assert_eq!(side_of("output.weight", Some("llama")), Side::Output);

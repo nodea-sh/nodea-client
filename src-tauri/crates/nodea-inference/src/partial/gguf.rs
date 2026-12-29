@@ -147,6 +147,17 @@ impl Header {
         self.get_u32(&format!("{arch}.block_count"))
     }
 
+    /// The layers a chain of parts runs, numbered from 0. Some models end in
+    /// extra prediction layers (`nextn_predict_layers`, counted in
+    /// `block_count`): plain generation does not use them and no part holds them.
+    pub fn n_layer(&self) -> Option<u32> {
+        let arch = self.arch()?;
+        let extra = self
+            .get_u32(&format!("{arch}.nextn_predict_layers"))
+            .unwrap_or(0);
+        Some(self.block_count()?.saturating_sub(extra))
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }
@@ -761,6 +772,20 @@ mod tests {
         assert_eq!(header.tensors.len(), 2);
         assert_eq!(header.tensor("token_embd.weight").unwrap().n_bytes, 64);
         assert_eq!(header.tensor("blk.0.x").unwrap().n_bytes, 96);
+    }
+
+    /// A chain of parts runs the layers before the extra prediction ones.
+    #[test]
+    fn prediction_layers_are_not_part_of_a_split() {
+        let mut kv = roundtrip_kv();
+        let count = |kv: &[(String, Value)]| {
+            let image = build_image(kv, &[t("blk.0.x", 32)], 32);
+            let header = read_header_from(&image[..]).unwrap();
+            (header.block_count(), header.n_layer())
+        };
+        assert_eq!(count(&kv), (Some(8), Some(8)));
+        kv.push(("llama.nextn_predict_layers".to_string(), Value::U32(1)));
+        assert_eq!(count(&kv), (Some(8), Some(7)));
     }
 
     #[test]

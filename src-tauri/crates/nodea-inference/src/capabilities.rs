@@ -40,6 +40,11 @@ pub fn node_capabilities() -> Vec<String> {
         // StageForward/EndStage, and reports holdings (spec §11.3). The
         // backend never sends a LoadShard to a node without it.
         "layer_split_v1".to_string(),
+        // Splits every architecture in fixtures/splittable_archs.json, and
+        // models with extra prediction layers, which no part holds. The
+        // backend gives a node without it only parts of the eight
+        // architectures that layer_split_v1 started with.
+        "layer_split_v2".to_string(),
         // Loads a pool part with the context its PoolPlacement.n_ctx asks for
         // (at most the model's trained context), allocates that context's KV
         // cache once at load and clears it between requests, and reports the
@@ -138,6 +143,7 @@ mod tests {
             "scheduler_v1",
             "llama_cpp_engine",
             "layer_split_v1",
+            "layer_split_v2",
             "pool_context_v1",
             "p2p_link_v1",
             "p2p_cert_v1",
