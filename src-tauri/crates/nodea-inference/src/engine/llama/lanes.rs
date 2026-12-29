@@ -10,8 +10,8 @@
 //! itself, and a recurrent or hybrid model never mixes the two.
 //!
 //! Each lane keeps its last conversation's KV cache, as one lane did before:
-//! a new request goes to the idle lane whose cache shares the longest start
-//! with its prompt, and reads only the rest. While other requests run, a cache
+//! a request that continues one goes to its lane and reads only what is new;
+//! any other starts on an emptied lane. While other requests run, a cache
 //! unused for `IDLE_CACHE` is emptied: decoding reads past every cached
 //! conversation's cells.
 //! When a running lane holds a longer whole-batch start, the new lane
@@ -100,7 +100,9 @@ fn reserve(prompt: usize, max_tokens: usize, set: bool, n_ctx: usize, lanes: usi
 /// `shared`, the tokens a prompt shares with a lane's cache, or 0 when that
 /// is too little to be the lane's conversation: under a prefill batch and
 /// under half of its last prompt. Every prompt shares the template's first
-/// tokens, and taking the lane drops the rest of its cache.
+/// tokens. Taking a lane for them drops the rest of its cache, and keeping
+/// them pins cells that may be far into the pool, which every step then reads
+/// up to.
 fn same_conversation(shared: usize, last_prompt: usize) -> usize {
     if shared >= N_BATCH as usize || 2 * shared >= last_prompt {
         shared
@@ -421,19 +423,15 @@ impl<'m> Scheduler<'m> {
     }
 
     /// Where `prompt` starts: the idle lane whose cache shares the longest
-    /// start with it, if long enough to be the same conversation (otherwise,
-    /// and on ties, the one used least recently), or,
-    /// when a running lane shares a longer one, an idle lane to share it
-    /// on (an empty one first, then the one used least recently).
+    /// start with it, if long enough to be the same conversation; otherwise
+    /// the one used least recently, emptied. Or, when a running lane shares a
+    /// longer one, an idle lane to share it on (an empty one first, then the
+    /// one used least recently).
     fn pick_lane(&self, prompt: &[LlamaToken]) -> Option<Start> {
         let idle = || (0..self.lanes.len()).filter(move |&i| self.lanes[i].active.is_none());
-        let lane = idle().max_by_key(|&i| {
-            (
-                same_conversation(self.keepable(i, prompt), self.lanes[i].prompt_len),
-                std::cmp::Reverse(self.lanes[i].used_at),
-            )
-        })?;
-        let keep = self.keepable(lane, prompt);
+        let kept = |i: usize| same_conversation(self.keepable(i, prompt), self.lanes[i].prompt_len);
+        let lane = idle().max_by_key(|&i| (kept(i), std::cmp::Reverse(self.lanes[i].used_at)))?;
+        let keep = kept(lane);
         let running = (0..self.lanes.len())
             .filter(|&i| self.lanes[i].active.is_some())
             .map(|i| (i, self.shareable(i, prompt)))

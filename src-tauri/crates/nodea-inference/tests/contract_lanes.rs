@@ -356,6 +356,9 @@ fn a_new_conversation_leaves_the_others_their_caches() {
         cached(&a2),
         a1.usage().prompt_tokens
     );
+    // Nor does one that takes a used lane keep those tokens: their cells may
+    // be far into the pool, which every step reads up to.
+    assert_eq!(cached(&run(&model, &question("the moon", 4))), 0);
 }
 
 /// Nor may it make a request wait for, or share, another one's prompt.
