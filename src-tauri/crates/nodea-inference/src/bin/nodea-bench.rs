@@ -4,6 +4,7 @@
 //!     --model smoke|tools|/path/to/file.gguf [--scenarios prefill,decode,single,...]
 //!     [--repeats 3] [--warmup 1] [--n-ctx 8192] [--gpu-layers N] [--kv auto|q8_0|f16]
 //!     [--label name] [--out file.json]
+//!   ... nodea-bench --endpoint http://127.0.0.1:8080/v1 --served-model NAME [--pid N]
 //!
 //! Every request is greedy with a fixed seed and a scripted history (the
 //! assistant turns are canned, not generated), so two builds see the same
@@ -21,6 +22,9 @@
 //! The `pooled_*` scenarios run the same requests on the model cut into two
 //! pool parts in this process, a head and a tail talking only through stage
 //! messages, as two pool members do.
+//!
+//! With `--endpoint` the same requests go to a server speaking the OpenAI chat
+//! API instead, streamed over HTTP, and no model is loaded here.
 //!
 //! This file uses only the crate's public API and nothing else in `src/bin`:
 //! `bench_compare.py` copies it into the base checkout so both sides of a
@@ -58,6 +62,16 @@ const SCENARIOS: &[&str] = &[
     "pooled_prefill",
     "pooled_decode",
 ];
+/// Run only when named: far longer than the others.
+const EXTRA_SCENARIOS: &[&str] = &["decode_drop"];
+
+/// `decode_drop` times these tokens of its reply: `(from, to)`.
+const DROP_EARLY: (usize, usize) = (50, 150);
+const DROP_LATE: (usize, usize) = (7_900, 8_100);
+const DROP_TOKENS: usize = 8_192;
+
+/// The endpoint's API key, never a flag: arguments show in the process list.
+const API_KEY_ENV: &str = "NODEA_BENCH_API_KEY";
 
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                    [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,agent_replay,
@@ -65,7 +79,20 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                                 edit_copy,pooled_prefill,pooled_decode]
                    [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N] [--kv auto|q8_0|f16]
                    [--label name] [--out file.json] [--idle-model <name|path.gguf>]
+                   [--speculation on|off] [--reasoning] [--end-tokens ID,ID]
+       nodea-bench --endpoint URL --served-model NAME [--pid N] [--n-ctx N]
+                   [--scenarios ...] [--repeats N] [--warmup N] [--end-tokens ID,ID]
+                   [--label name] [--out file.json]
 
+  --endpoint   send the requests to URL/chat/completions and load no model;
+               the API key, if any, comes from NODEA_BENCH_API_KEY
+  --served-model
+               the model those requests name
+  --pid        with --endpoint, the server process whose memory is reported
+  --speculation
+               drafting in the whole model, default on
+  --reasoning  stream the model's reasoning, as an endpoint does, so the first
+               update is the first token thought rather than the first answered
   --kv         the whole model's KV cache type, default auto as a node loads it
                (f16 unless only q8_0 holds the trained context; the report shows
                the type chosen);
@@ -96,6 +123,12 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                  pooled_prefill, pooled_decode
                              prefill and decode on the model cut into two pool
                              parts (head and tail) in this process
+                 decode_drop only when named: one reply of 8,192 tokens, its speed
+                             around token 100 and around token 8,000. Needs
+                             --n-ctx above 8,192 and a server that streams
+                             token by token
+  --end-tokens the model's end tokens, comma-separated ids, which decode_drop
+               bans so that no reply ends early
   --repeats    measured runs per scenario (default 3)
   --warmup     unmeasured runs per scenario first (default 1)
   --n-ctx      context size (default 8192, what a node loads today)
@@ -113,6 +146,12 @@ struct Args {
     label: String,
     out: Option<PathBuf>,
     idle_model: Option<String>,
+    endpoint: Option<String>,
+    served_model: String,
+    pid: Option<u32>,
+    speculation: bool,
+    reasoning: bool,
+    end_tokens: Vec<u32>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -129,7 +168,14 @@ fn parse_args() -> Result<Args, String> {
         label: String::new(),
         out: None,
         idle_model: None,
+        endpoint: None,
+        served_model: String::new(),
+        pid: None,
+        speculation: true,
+        reasoning: false,
+        end_tokens: Vec::new(),
     };
+    let mut named_scenarios = false;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
@@ -137,6 +183,7 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "--model" => args.model = value()?,
             "--scenarios" => {
+                named_scenarios = true;
                 args.scenarios = value()?.split(',').map(|s| s.trim().to_string()).collect()
             }
             "--repeats" => args.repeats = number(value()?)?,
@@ -154,12 +201,49 @@ fn parse_args() -> Result<Args, String> {
             "--label" => args.label = value()?,
             "--out" => args.out = Some(PathBuf::from(value()?)),
             "--idle-model" => args.idle_model = Some(value()?),
+            "--endpoint" => args.endpoint = Some(value()?.trim_end_matches('/').to_string()),
+            "--served-model" => args.served_model = value()?,
+            "--pid" => args.pid = Some(number(value()?)? as u32),
+            "--speculation" => {
+                args.speculation = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--speculation: {other} is not on or off")),
+                }
+            }
+            "--reasoning" => args.reasoning = true,
+            "--end-tokens" => {
+                args.end_tokens = value()?
+                    .split(',')
+                    .map(|id| id.trim().parse().map_err(|e| format!("{flag}: {id}: {e}")))
+                    .collect::<Result<_, _>>()?
+            }
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    if args.model.is_empty() {
+    if args.endpoint.is_some() {
+        if !args.model.is_empty() || args.idle_model.is_some() {
+            return Err("--endpoint loads no model: use --served-model".to_string());
+        }
+        if args.served_model.is_empty() {
+            return Err("--endpoint needs --served-model".to_string());
+        }
+        if !args.speculation || args.reasoning {
+            return Err(
+                "--speculation and --reasoning set up the engine, not a server".to_string(),
+            );
+        }
+        if !named_scenarios {
+            args.scenarios.retain(|s| !s.starts_with("pooled_"));
+        }
+        if args.scenarios.iter().any(|s| s.starts_with("pooled_")) {
+            return Err("the pooled scenarios run in this process, not on an endpoint".to_string());
+        }
+    } else if args.model.is_empty() {
         return Err("--model is required".to_string());
+    } else if args.pid.is_some() || !args.served_model.is_empty() {
+        return Err("--pid and --served-model go with --endpoint".to_string());
     }
     if args.repeats == 0 {
         return Err("--repeats must be at least 1".to_string());
@@ -167,7 +251,7 @@ fn parse_args() -> Result<Args, String> {
     if let Some(unknown) = args
         .scenarios
         .iter()
-        .find(|s| !SCENARIOS.contains(&s.as_str()))
+        .find(|s| !SCENARIOS.contains(&s.as_str()) && !EXTRA_SCENARIOS.contains(&s.as_str()))
     {
         return Err(format!("unknown scenario {unknown:?}"));
     }
@@ -745,11 +829,11 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
             256,
             false,
         )]],
-        "long_decode" => vec![vec![chat(
+        "long_decode" | "decode_drop" => vec![vec![chat(
             vec![user(
                 "Count from 1 to 5000, one number per line, with no other text.",
             )],
-            4096,
+            if name == "decode_drop" { DROP_TOKENS } else { 4096 },
             false,
         )]],
         "single" => vec![vec![chat(
@@ -851,8 +935,9 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
 
 // --- Measurement -----------------------------------------------------------
 
-/// Peak resident memory of this process, sampled every 20 ms.
+/// Peak resident memory of one process, sampled every 20 ms.
 struct MemorySampler {
+    pid: sysinfo::Pid,
     peak: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -868,12 +953,11 @@ fn resident_bytes(system: &mut sysinfo::System, pid: sysinfo::Pid) -> u64 {
 }
 
 impl MemorySampler {
-    fn start() -> Self {
+    fn start(pid: sysinfo::Pid) -> Self {
         let peak = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_peak, thread_stop) = (peak.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
-            let pid = sysinfo::get_current_pid().expect("own pid");
             let mut system = sysinfo::System::new();
             while !thread_stop.load(Ordering::Relaxed) {
                 thread_peak.fetch_max(resident_bytes(&mut system, pid), Ordering::Relaxed);
@@ -881,6 +965,7 @@ impl MemorySampler {
             }
         });
         Self {
+            pid,
             peak,
             stop,
             thread: Some(thread),
@@ -889,8 +974,7 @@ impl MemorySampler {
 
     /// Start a new window: the peak is reset to the current footprint.
     fn reset(&self) {
-        let pid = sysinfo::get_current_pid().expect("own pid");
-        let now = resident_bytes(&mut sysinfo::System::new(), pid);
+        let now = resident_bytes(&mut sysinfo::System::new(), self.pid);
         self.peak.store(now, Ordering::Relaxed);
     }
 
@@ -913,6 +997,8 @@ impl Drop for MemorySampler {
 #[derive(Default)]
 struct RequestRecord {
     first_update: Option<Duration>,
+    /// Each update carrying text or reasoning: when it arrived, and what it added.
+    updates: Vec<(Duration, String)>,
     output: String,
     finish_reason: Option<String>,
     prompt_tokens: u32,
@@ -924,11 +1010,138 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// What a scenario runs on: the whole model, or the model cut into a pool.
+/// What a scenario runs on: the whole model, the model cut into a pool, or a
+/// server.
 #[derive(Clone, Copy)]
 enum Engine<'a> {
     Whole(&'a Model),
     Pool(&'a Pool),
+    Http(&'a Endpoint),
+}
+
+/// A server speaking the OpenAI chat API.
+struct Endpoint {
+    client: reqwest::Client,
+    url: String,
+    model: String,
+    api_key: Option<String>,
+}
+
+impl Endpoint {
+    fn new(base: &str, model: &str, api_key: Option<String>) -> Self {
+        Self {
+            // A new connection each time: a server may close a kept one just as
+            // the next request goes out, and fail a request it never saw.
+            client: reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .expect("an HTTP client"),
+            url: format!("{base}/chat/completions"),
+            model: model.to_string(),
+            api_key,
+        }
+    }
+
+    /// Stream one request into `record`. Any reply that is not a complete
+    /// stream ending in its token counts is an error, never a fast request.
+    async fn stream(
+        &self,
+        request: &Value,
+        start: Instant,
+        record: &mut RequestRecord,
+    ) -> Result<(), String> {
+        let mut body = request.clone();
+        body["model"] = json!(self.model);
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        let mut call = self.client.post(&self.url).json(&body);
+        if let Some(key) = &self.api_key {
+            call = call.bearer_auth(key);
+        }
+        let mut response = call.send().await.map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!("HTTP {status}: {text}"));
+        }
+
+        let mut pending = Vec::new();
+        let mut has_usage = false;
+        while let Some(bytes) = response.chunk().await.map_err(|e| e.to_string())? {
+            let arrived = start.elapsed();
+            pending.extend_from_slice(&bytes);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                let line = std::str::from_utf8(&line).map_err(|e| e.to_string())?;
+                let Some(data) = line.trim().strip_prefix("data:") else {
+                    continue; // blank separators, comments and event names
+                };
+                if data.trim() == "[DONE]" {
+                    return match (has_usage, record.completion_tokens) {
+                        (false, _) => Err("the stream reported no usage".to_string()),
+                        // Its end would otherwise count as a fast first update.
+                        (true, 0) => Err("the reply has no tokens".to_string()),
+                        (true, _) => Ok(()),
+                    };
+                }
+                let chunk: Value = serde_json::from_str(data)
+                    .map_err(|e| format!("a stream chunk is not JSON: {e}"))?;
+                has_usage |= record_chunk(record, arrived, &chunk)?;
+            }
+        }
+        Err("the stream ended before [DONE]".to_string())
+    }
+}
+
+/// Collects one streamed chunk into its request's record; true when it
+/// carried the token counts.
+fn record_chunk(
+    record: &mut RequestRecord,
+    arrived: Duration,
+    chunk: &Value,
+) -> Result<bool, String> {
+    if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+        return Err(format!("the stream reported an error: {error}"));
+    }
+    let choice = &chunk["choices"][0];
+    let delta = &choice["delta"];
+    let text = delta["content"].as_str().unwrap_or_default();
+    let reasoning = delta["reasoning_content"].as_str().unwrap_or_default();
+    let calls = delta["tool_calls"].as_array().filter(|c| !c.is_empty());
+    record.output.push_str(text);
+    if let Some(calls) = calls {
+        record
+            .output
+            .push_str(&Value::from(calls.clone()).to_string());
+    }
+    // A chunk with only a role is sent before the model has read the prompt.
+    if !text.is_empty() || !reasoning.is_empty() {
+        record.updates.push((arrived, format!("{reasoning}{text}")));
+    }
+    if !text.is_empty() || !reasoning.is_empty() || calls.is_some() {
+        record.first_update.get_or_insert(arrived);
+    }
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        record.finish_reason = Some(reason.to_string());
+    }
+    let count = |key: &str| chunk["usage"][key].as_u64().map(|n| n as u32);
+    match (count("prompt_tokens"), count("completion_tokens")) {
+        (Some(prompt), Some(completion)) => {
+            record.prompt_tokens = prompt;
+            record.completion_tokens = completion;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+async fn run_http(endpoint: &Endpoint, request: &Value) -> (RequestRecord, Duration) {
+    let mut record = RequestRecord::default();
+    let start = Instant::now();
+    if let Err(error) = endpoint.stream(request, start, &mut record).await {
+        record.error = Some(error);
+    }
+    (record, start.elapsed())
 }
 
 /// The model cut into a head and a tail at its middle layer, each with its
@@ -1025,7 +1238,12 @@ impl StageLink for TailLink {
 /// Collects a request's streamed updates into its record.
 fn record_update(record: &mut RequestRecord, start: Instant, update: &TokenUpdate) {
     let message: GeneratedText = wire::generated_text("nodea-bench", update);
-    record.first_update.get_or_insert_with(|| start.elapsed());
+    let arrived = start.elapsed();
+    record.first_update.get_or_insert(arrived);
+    let added = message.reasoning.clone().unwrap_or_default() + &message.text;
+    if !added.is_empty() {
+        record.updates.push((arrived, added));
+    }
     record.output.push_str(&message.text);
     if let Some(calls) = &message.tool_calls {
         record.output.push_str(calls);
@@ -1043,6 +1261,7 @@ async fn run_request(engine: Engine<'_>, request: &Value) -> (RequestRecord, Dur
     match engine {
         Engine::Whole(model) => run_whole(model, request).await,
         Engine::Pool(pool) => run_pooled(pool, request).await,
+        Engine::Http(endpoint) => run_http(endpoint, request).await,
     }
 }
 
@@ -1145,18 +1364,76 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `decode_drop`'s speeds: around token 100 and around token 8,000.
+/// `tokens_by(i)` is how many tokens the first `i + 1` updates hold: an update
+/// may carry several.
+fn decode_drop(
+    record: &RequestRecord,
+    tokens_by: impl Fn(usize) -> usize,
+) -> Result<(f64, f64), String> {
+    let tokens = record.completion_tokens as usize;
+    if tokens < DROP_TOKENS {
+        return Err(format!(
+            "the reply ended after {tokens} of {DROP_TOKENS} tokens (see --end-tokens)"
+        ));
+    }
+    // A few tokens show nothing, such as reasoning tags.
+    let last = record.updates.len().checked_sub(1).ok_or("no updates")?;
+    let seen = tokens_by(last);
+    if seen.abs_diff(tokens) > tokens / 100 {
+        return Err(format!(
+            "{tokens} tokens were generated but {seen} counted in the stream, so they cannot be timed"
+        ));
+    }
+    // The first update that reaches token `n`: its token count and time.
+    let reach = |n: usize| {
+        let (mut low, mut high) = (0, last);
+        while low < high {
+            let middle = (low + high) / 2;
+            match tokens_by(middle) < n {
+                true => low = middle + 1,
+                false => high = middle,
+            }
+        }
+        (tokens_by(low), record.updates[low].0)
+    };
+    let speed = |(from, to)| {
+        let ((from, start), (to, end)) = (reach(from), reach(to));
+        (to - from) as f64 / (end - start).as_secs_f64()
+    };
+    Ok((speed(DROP_EARLY), speed(DROP_LATE)))
+}
+
 /// One run of a scenario: its steps in order, each step's requests at once.
 async fn run_scenario(
     engine: Engine<'_>,
     name: &str,
     steps: &[Vec<Value>],
-    memory: &MemorySampler,
+    memory: Option<&MemorySampler>,
 ) -> Value {
-    memory.reset();
+    if let Some(memory) = memory {
+        memory.reset();
+    }
     let start = Instant::now();
     let mut requests = Vec::new();
+    let mut drop = None;
     for step in steps {
         let results = futures::future::join_all(step.iter().map(|r| run_request(engine, r))).await;
+        if let ("decode_drop", [(record, _)]) = (name, results.as_slice()) {
+            if record.error.is_none() {
+                drop = Some(decode_drop(record, |i| match engine {
+                    // The engine gathers what it generates in some 20 ms.
+                    Engine::Whole(model) => {
+                        let text: String =
+                            record.updates[..=i].iter().map(|u| u.1.as_str()).collect();
+                        model.tokenize(&text).map_or(0, |t| t.len())
+                    }
+                    // A server is taken to stream token by token, and
+                    // `decode_drop` refuses one that does not.
+                    _ => i + 1,
+                }));
+            }
+        }
         requests.extend(
             results
                 .iter()
@@ -1170,7 +1447,7 @@ async fn run_scenario(
         "wall_s": wall.as_secs_f64(),
         "ttft_ms": sum("ttft_ms") / requests.len() as f64,
         "throughput_tps": sum("completion_tokens") / wall.as_secs_f64(),
-        "peak_rss_mb": memory.peak_mb(),
+        "peak_rss_mb": memory.map(MemorySampler::peak_mb),
         "errors": requests.iter().filter(|r| !r["error"].is_null()).count(),
     });
     // One output token makes a request all prefill; a short prompt makes it
@@ -1182,6 +1459,17 @@ async fn run_scenario(
             run["decode_tps"] = json!(sum("completion_tokens") / total_s)
         }
         _ => {}
+    }
+    match drop {
+        Some(Ok((early, late))) => {
+            run["decode_tps_100"] = json!(early);
+            run["decode_tps_8000"] = json!(late);
+        }
+        Some(Err(error)) => {
+            requests[0]["error"] = json!(error);
+            run["errors"] = json!(1);
+        }
+        None => {}
     }
     run["requests"] = json!(requests);
     run
@@ -1220,8 +1508,11 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
+    if let Some(url) = args.endpoint.clone() {
+        return run_endpoint(args, &url).await;
+    }
     let path = model_path(&args.model)?;
-    let memory = MemorySampler::start();
+    let memory = MemorySampler::start(sysinfo::get_current_pid().expect("own pid"));
     let (n_ctx, n_gpu_layers) = (args.load.n_ctx.floor(), args.load.n_gpu_layers);
 
     // Loaded first, as a node's resident model would be, and never used.
@@ -1233,6 +1524,9 @@ async fn run(args: Args) -> Result<(), String> {
     let load_start = Instant::now();
     let model = Model::load(&path, args.load).await?;
     let load_s = load_start.elapsed().as_secs_f64();
+    if !args.speculation {
+        model.set_speculation(false);
+    }
     let kv_cache = model.info().kv_cache;
     let info = serde_json::to_value(model.info()).unwrap_or(Value::Null);
 
@@ -1256,46 +1550,294 @@ async fn run(args: Args) -> Result<(), String> {
             Some(pool) => Engine::Pool(pool),
             None => Engine::Whole(&model),
         };
-        // Warmups use their own sessions, so they cannot prime a measured run.
-        for i in 0..args.warmup {
-            eprintln!("[nodea-bench] {name}: warmup {}/{}", i + 1, args.warmup);
-            let steps = scenario_steps(name, 1000 + i);
-            run_scenario(engine, name, &steps, &memory).await;
-        }
-        let mut runs = Vec::new();
-        for i in 0..args.repeats {
-            eprintln!("[nodea-bench] {name}: run {}/{}", i + 1, args.repeats);
-            let steps = scenario_steps(name, i);
-            runs.push(run_scenario(engine, name, &steps, &memory).await);
-        }
-        scenarios.push(json!({"name": name, "runs": runs}));
+        scenarios.push(measure(engine, name, &args, Some(&memory)).await);
     }
 
-    let report = json!({
+    let mut report = report(&args, scenarios);
+    report["model"] = json!({
+        "name": args.model,
+        "file": path.file_name().map(|f| f.to_string_lossy().to_string()),
+        "size_bytes": std::fs::metadata(&path).map(|m| m.len()).ok(),
+        "info": info,
+    });
+    report["load"] = json!({
+        "n_ctx": n_ctx,
+        "n_gpu_layers": n_gpu_layers,
+        "kv_cache": kv_cache,
+        "load_s": load_s,
+    });
+    report["idle_model"] = json!(args.idle_model);
+    report["speculation"] = json!(args.speculation);
+    write_report(&args, &report)
+}
+
+/// The scenarios against a server: how it loaded its model is its own
+/// business, so the report has no load time, and `n_ctx` is what `--n-ctx` says.
+async fn run_endpoint(args: Args, url: &str) -> Result<(), String> {
+    let endpoint = Endpoint::new(url, &args.served_model, std::env::var(API_KEY_ENV).ok());
+    let memory = match args.pid.map(sysinfo::Pid::from_u32) {
+        Some(pid) if resident_bytes(&mut sysinfo::System::new(), pid) == 0 => {
+            return Err(format!("--pid {pid}: no such process"));
+        }
+        Some(pid) => Some(MemorySampler::start(pid)),
+        None => None,
+    };
+    let mut scenarios = Vec::new();
+    for name in &args.scenarios {
+        scenarios.push(measure(Engine::Http(&endpoint), name, &args, memory.as_ref()).await);
+    }
+    let mut report = report(&args, scenarios);
+    report["model"] = json!({"name": args.served_model});
+    report["load"] = json!({"n_ctx": args.load.n_ctx.floor()});
+    report["endpoint"] = json!(url);
+    write_report(&args, &report)
+}
+
+/// A scenario's warmups and measured runs.
+async fn measure(
+    engine: Engine<'_>,
+    name: &str,
+    args: &Args,
+    memory: Option<&MemorySampler>,
+) -> Value {
+    let steps = |run| {
+        let mut steps = scenario_steps(name, run);
+        if name == "decode_drop" && !args.end_tokens.is_empty() {
+            let banned = args
+                .end_tokens
+                .iter()
+                .map(|id| (id.to_string(), json!(-100)));
+            steps[0][0]["logit_bias"] = Value::Object(banned.collect());
+        }
+        // `decode_drop` times every token, the ones thought included. A server
+        // is not asked: it streams reasoning by itself, and may refuse a field
+        // that is not OpenAI's.
+        if matches!(engine, Engine::Whole(_)) && (args.reasoning || name == "decode_drop") {
+            for request in steps.iter_mut().flatten() {
+                request["include_reasoning"] = json!(true);
+                request["tool_call_deltas"] = json!(true);
+            }
+        }
+        steps
+    };
+    // Warmups use their own sessions, so they cannot prime a measured run.
+    for i in 0..args.warmup {
+        eprintln!("[nodea-bench] {name}: warmup {}/{}", i + 1, args.warmup);
+        run_scenario(engine, name, &steps(1000 + i), memory).await;
+    }
+    let mut runs = Vec::new();
+    for i in 0..args.repeats {
+        eprintln!("[nodea-bench] {name}: run {}/{}", i + 1, args.repeats);
+        runs.push(run_scenario(engine, name, &steps(i), memory).await);
+    }
+    json!({"name": name, "runs": runs})
+}
+
+/// What every report has; the caller adds the model and how it was loaded.
+fn report(args: &Args, scenarios: Vec<Value>) -> Value {
+    json!({
         "schema": SCHEMA,
         "label": args.label,
-        "model": {
-            "name": args.model,
-            "file": path.file_name().map(|f| f.to_string_lossy().to_string()),
-            "size_bytes": std::fs::metadata(&path).map(|m| m.len()).ok(),
-            "info": info,
-        },
-        "load": {
-            "n_ctx": n_ctx,
-            "n_gpu_layers": n_gpu_layers,
-            "kv_cache": kv_cache,
-            "load_s": load_s,
-        },
-        "idle_model": args.idle_model,
         "machine": machine(),
         "repeats": args.repeats,
         "warmup": args.warmup,
         "scenarios": scenarios,
-    });
-    let text = serde_json::to_string_pretty(&report).unwrap();
+    })
+}
+
+fn write_report(args: &Args, report: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(report).unwrap();
     match &args.out {
         Some(out) => std::fs::write(out, text).map_err(|e| format!("{}: {e}", out.display()))?,
         None => println!("{text}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Serves one request with `response` and returns what was asked.
+    fn serve(response: String) -> (Endpoint, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut asked = Vec::new();
+            let mut buffer = [0; 4096];
+            while !String::from_utf8_lossy(&asked).contains("\"stream_options\"") {
+                let n = socket.read(&mut buffer).unwrap();
+                assert!(n > 0, "the request ended early");
+                asked.extend_from_slice(&buffer[..n]);
+            }
+            socket.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(asked).unwrap()
+        });
+        (
+            Endpoint::new(&base, "served", Some("secret".into())),
+            served,
+        )
+    }
+
+    fn sse(chunks: &[Value], end: &str) -> String {
+        let events: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{events}{end}"
+        )
+    }
+
+    fn delta(delta: Value) -> Value {
+        json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]})
+    }
+
+    fn usage() -> Value {
+        json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}})
+    }
+
+    async fn ask(response: String) -> (RequestRecord, String) {
+        let (endpoint, served) = serve(response);
+        let request = chat(vec![user("hi")], 8, false);
+        let (record, _) = run_http(&endpoint, &request).await;
+        (record, served.join().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_recorded_like_an_in_process_reply() {
+        let (record, asked) = ask(sse(
+            &[
+                delta(json!({"role": "assistant", "content": null})),
+                delta(json!({"reasoning_content": "hm"})),
+                delta(json!({"content": "Hé"})),
+                json!({"choices": [{"index": 0, "delta": {"content": "llo"}, "finish_reason": "stop"}]}),
+                usage(),
+            ],
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        assert_eq!(record.error, None);
+        assert_eq!(record.output, "Héllo");
+        assert_eq!(record.updates.len(), 3);
+        assert_eq!(record.first_update, Some(record.updates[0].0));
+        assert_eq!(record.finish_reason.as_deref(), Some("stop"));
+        assert_eq!((record.prompt_tokens, record.completion_tokens), (7, 3));
+        assert!(asked.starts_with("POST /v1/chat/completions "), "{asked}");
+        assert!(asked.contains("Bearer secret"), "{asked}");
+        assert!(asked.contains("\"model\":\"served\""), "{asked}");
+    }
+
+    /// A server may close a connection it kept open just as the next request
+    /// goes out on it, which would fail a request it never saw.
+    #[tokio::test]
+    async fn each_request_opens_its_own_connection() {
+        let body = format!("data: {}\n\ndata: [DONE]\n\n", usage());
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut open = Vec::new(); // kept, as a server with keep-alive does
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 4096]).unwrap();
+                socket.write_all(reply.as_bytes()).unwrap();
+                open.push(socket);
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let endpoint = Endpoint::new(&base, "served", None);
+        let request = chat(vec![user("hi")], 8, false);
+        for _ in 0..2 {
+            let reply = tokio::time::timeout(Duration::from_secs(2), run_http(&endpoint, &request));
+            let (record, _) = reply.await.expect("a new connection");
+            assert_eq!(record.error, None);
+        }
+    }
+
+    #[test]
+    fn a_role_alone_is_not_the_first_update() {
+        let mut record = RequestRecord::default();
+        let at = Duration::from_millis;
+        for role in [
+            json!({"role": "assistant", "content": null}),
+            json!({"role": "assistant", "content": ""}),
+        ] {
+            record_chunk(&mut record, at(1), &delta(role)).unwrap();
+        }
+        assert_eq!(record.first_update, None);
+        let call = json!({"tool_calls": [{"index": 0, "function": {"name": "find"}}]});
+        record_chunk(&mut record, at(2), &delta(call)).unwrap();
+        assert_eq!(record.first_update, Some(at(2)));
+        assert!(record.output.contains("find"));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_reply_is_an_error() {
+        let text = delta(json!({"content": "Hi"}));
+        for (response, expected) in [
+            (sse(&[text.clone(), usage()], ""), "before [DONE]"),
+            (
+                sse(std::slice::from_ref(&text), "data: [DONE]\n\n"),
+                "no usage",
+            ),
+            (
+                sse(
+                    &[
+                        json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 0}}),
+                    ],
+                    "data: [DONE]\n\n",
+                ),
+                "no tokens",
+            ),
+            (
+                sse(&[text, json!({"error": {"message": "boom"}})], ""),
+                "boom",
+            ),
+            (
+                "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nfull".to_string(),
+                "HTTP 503",
+            ),
+        ] {
+            let (record, _) = ask(response).await;
+            let error = record.error.expect("an error");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// 100 tokens a second for the first half of the reply, 50 for the rest,
+    /// `per_update` tokens in each update.
+    fn slowing(tokens: usize, per_update: usize) -> RequestRecord {
+        let mut now = Duration::ZERO;
+        RequestRecord {
+            updates: (1..=tokens)
+                .filter_map(|n| {
+                    now += Duration::from_millis(if n <= tokens / 2 { 10 } else { 20 });
+                    (n % per_update == 0 || n == tokens).then(|| (now, "x".repeat(per_update)))
+                })
+                .collect(),
+            completion_tokens: tokens as u32,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn decode_drop_compares_the_start_with_the_end() {
+        for per_update in [1, 4] {
+            let record = slowing(DROP_TOKENS, per_update);
+            let (early, late) = decode_drop(&record, |i| (i + 1) * per_update).unwrap();
+            assert!((early - 100.0).abs() < 0.01, "{early}");
+            assert!((late - 50.0).abs() < 0.01, "{late}");
+        }
+    }
+
+    #[test]
+    fn decode_drop_refuses_what_it_cannot_time() {
+        let error = decode_drop(&slowing(DROP_TOKENS - 1, 1), |i| i + 1).unwrap_err();
+        assert!(error.contains("ended after 8191"), "{error}");
+        let error = decode_drop(&slowing(DROP_TOKENS, 4), |i| i + 1).unwrap_err();
+        assert!(error.contains("2048 counted"), "{error}");
+    }
 }

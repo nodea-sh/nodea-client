@@ -40,6 +40,8 @@ HARNESS = Path("src-tauri/crates/nodea-inference/src/bin/nodea-bench.rs")
 METRICS = {
     "prefill_tps": ("prefill tok/s", True, 0.05),
     "decode_tps": ("decode tok/s", True, 0.05),
+    "decode_tps_100": ("decode tok/s at token 100", True, 0.05),
+    "decode_tps_8000": ("decode tok/s at token 8,000", True, 0.05),
     "throughput_tps": ("output tok/s", True, 0.05),
     "ttft_ms": ("first update ms", False, 0.05),
     "wall_s": ("wall s", False, 0.05),
