@@ -3019,6 +3019,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures",
+ "hostname",
  "libc",
  "nodea-inference",
  "nodea-p2p",

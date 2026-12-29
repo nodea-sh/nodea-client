@@ -150,6 +150,12 @@ impl Credentials {
     }
 }
 
+/// The machine's hostname, sent at enrollment so an administrator can tell
+/// a pending device apart. `None` if it can't be read or isn't UTF-8.
+fn host_name() -> Option<String> {
+    hostname::get().ok().and_then(|h| h.into_string().ok())
+}
+
 fn state_name(state: ManagedState) -> String {
     serde_json::to_value(state)
         .ok()
@@ -519,7 +525,7 @@ async fn main() {
             device_key.clone(),
             &args.data_dir,
             env!("CARGO_PKG_VERSION"),
-            None,
+            host_name(),
         ))),
         (None, None) => unreachable!("parse_args sets one of them"),
     };
@@ -626,7 +632,7 @@ async fn enroll_and_exit(
         key,
         data_dir,
         env!("CARGO_PKG_VERSION"),
-        None,
+        host_name(),
     );
     match session.enroll().await {
         Ok(enrollment) => {
@@ -842,4 +848,16 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey, token: &str) 
     heartbeat.abort();
     core.p2p.disconnected();
     ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_name_is_the_machine_hostname() {
+        let expected = hostname::get().unwrap().into_string().unwrap();
+        assert_eq!(host_name().as_deref(), Some(expected.as_str()));
+        assert!(!expected.is_empty());
+    }
 }
