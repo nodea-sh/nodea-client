@@ -38,6 +38,7 @@ check /etc/nodea '750 root:nodea'
 check /var/lib/nodea '750 nodea:nodea'
 test -x /usr/bin/nodea-node
 systemctl is-enabled nodea-node.service
+grep -qx 'RestartPreventExitStatus=10' /lib/systemd/system/nodea-node.service
 
 # It runs as the unit says (the backend here is a placeholder, so it does
 # not get far).

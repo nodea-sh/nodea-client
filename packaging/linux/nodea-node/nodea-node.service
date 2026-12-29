@@ -20,6 +20,9 @@ StateDirectory=nodea
 StateDirectoryMode=0750
 Restart=on-failure
 RestartSec=10
+# 10: an administrator removed this device; it waits for a new enrollment.
+# (Not 3-7: systemd names those after LSB codes, such as NOTIMPLEMENTED.)
+RestartPreventExitStatus=10
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

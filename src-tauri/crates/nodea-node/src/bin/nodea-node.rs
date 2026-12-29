@@ -671,7 +671,19 @@ fn managed_stop(data_dir: &std::path::Path, stop: managed_session::Stop) -> ! {
     } else {
         eprintln!("nodea-node: {stop}");
     }
-    std::process::exit(1)
+    std::process::exit(exit_status(&stop))
+}
+
+/// The exit status when an administrator removed this device. Restarting
+/// cannot help, so the systemd unit lists it in RestartPreventExitStatus.
+const EXIT_REMOVED: i32 = 10;
+
+fn exit_status(stop: &managed_session::Stop) -> i32 {
+    match stop {
+        managed_session::Stop::Revoked => EXIT_REMOVED,
+        // The managed configuration can be fixed in place: try again.
+        managed_session::Stop::ConfigError(_) => 1,
+    }
 }
 
 /// Why a connection ended.
@@ -853,6 +865,21 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey, token: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_device_exits_with_the_status_the_unit_does_not_restart() {
+        assert_eq!(exit_status(&managed_session::Stop::Revoked), EXIT_REMOVED);
+        assert_eq!(
+            exit_status(&managed_session::Stop::ConfigError("x".into())),
+            1
+        );
+        let unit = include_str!("../../../../../packaging/linux/nodea-node/nodea-node.service");
+        assert!(
+            unit.lines()
+                .any(|l| l == format!("RestartPreventExitStatus={EXIT_REMOVED}")),
+            "nodea-node.service must not restart a removed device"
+        );
+    }
 
     #[test]
     fn host_name_is_the_machine_hostname() {
