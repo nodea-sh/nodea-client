@@ -9,6 +9,7 @@ use super::chat::ChatInputs;
 use super::logits_source::reusable_prefix;
 use super::slice::N_BATCH;
 use super::Inner;
+use crate::memory::available_bytes;
 use llama_cpp_4::chat::ChatParams;
 use llama_cpp_4::context::LlamaContext;
 use llama_cpp_4::model::AddBos;
@@ -123,11 +124,7 @@ impl Checkpoints {
         let size = ctx.state_seq_get_size_ext(seq, PARTIAL_ONLY);
         let mut memory = System::new();
         memory.refresh_memory();
-        // Not `available_memory()`: on macOS it leaves out as many pages again
-        // as the memory compressor holds, down to nothing on a Mac in use.
-        let total = memory.total_memory();
-        let free = total.saturating_sub(memory.used_memory());
-        if size == 0 || !fits(size, free, total) {
+        if size == 0 || !fits(size, available_bytes(&memory), memory.total_memory()) {
             return;
         }
         self.make_room(size);
