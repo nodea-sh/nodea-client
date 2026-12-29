@@ -9,21 +9,15 @@
 
 use super::context::ContextSettings;
 use super::slice::{ModelSlice, StageOutput, StageRole, StageSession, N_BATCH};
-use super::{backend, Inner};
 use llama_cpp_4::context::params::LlamaContextParams;
 use llama_cpp_4::context::LlamaContext;
-use llama_cpp_4::llama_batch::LlamaBatch;
 use llama_cpp_4::sampling::LlamaSampler;
 use llama_cpp_4::token::LlamaToken;
 use std::num::NonZeroU32;
 
-/// A source of logits for the decode loop: a whole model, or a chain of
-/// stages whose tail ends in logits. `prefill` consumes the prompt; `advance`
-/// feeds one sampled token back for the next step; `logits_ctx`/`logits_at`
-/// expose where the most recent logits live.
-pub(super) trait LogitsSource {
-    fn prefill(&mut self, prompt: &[LlamaToken]) -> Result<(), String>;
-    fn advance(&mut self, token: LlamaToken) -> Result<(), String>;
+/// Where one choice's next logits are: `logits_ctx`/`logits_at` expose the
+/// row, and `sample` draws the next token from it.
+pub(super) trait Logits {
     fn logits_ctx(&self) -> &LlamaContext<'_>;
     fn logits_at(&self) -> i32;
 
@@ -35,6 +29,21 @@ pub(super) trait LogitsSource {
         sampler
             .try_sample(self.logits_ctx(), self.logits_at())
             .map_err(|e| format!("Sampling failed: {e}"))
+    }
+}
+
+/// A source of logits for the decode loop: a whole model, or a chain of
+/// stages whose tail ends in logits. `prefill` consumes the prompt; `advance`
+/// feeds one sampled token back for the next step.
+pub(super) trait LogitsSource: Logits {
+    fn prefill(&mut self, prompt: &[LlamaToken]) -> Result<(), String>;
+    fn advance(&mut self, token: LlamaToken) -> Result<(), String>;
+
+    /// Prompt tokens the last `prefill` took from what the cache already
+    /// held, instead of running them. Only a whole model keeps its cache
+    /// between requests.
+    fn reused(&self) -> usize {
+        0
     }
 }
 
@@ -50,75 +59,32 @@ pub(super) fn context_params(n_ctx: Option<u32>, settings: &ContextSettings) -> 
     )
 }
 
-/// One llama context over the whole model. The decoder allocates it at load,
-/// and again only when the context is resized; every request runs on it in
-/// turn.
-pub(super) struct WholeModel<'m> {
-    ctx: LlamaContext<'m>,
-    pos: i32,
-    logits_at: i32,
-    /// The one-token batch `advance` refills every step.
-    step: LlamaBatch,
+/// Whether a model's cache can be cut back to an arbitrary position. A
+/// recurrent or hybrid model keeps a running state instead of one entry per
+/// token, so it can't.
+pub(super) fn prefix_reusable(model: &llama_cpp_4::model::LlamaModel) -> bool {
+    !model.is_recurrent() && !model.is_hybrid()
 }
 
-impl<'m> WholeModel<'m> {
-    pub(super) fn new(inner: &'m Inner, n_ctx: u32) -> Result<Self, String> {
-        let ctx = inner
-            .model
-            .new_context(backend(), context_params(Some(n_ctx), &inner.context))
-            .map_err(|e| format!("Could not create a llama.cpp context: {e}"))?;
-        Ok(Self {
-            ctx,
-            pos: 0,
-            logits_at: 0,
-            step: LlamaBatch::new(1, 1),
-        })
-    }
-}
-
-impl LogitsSource for WholeModel<'_> {
-    fn prefill(&mut self, prompt: &[LlamaToken]) -> Result<(), String> {
-        // The context outlives the request: start from an empty cache.
-        self.ctx.clear_kv_cache();
-        self.pos = 0;
-        let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
-        for chunk in prompt.chunks(N_BATCH as usize) {
-            batch.clear();
-            for (i, token) in chunk.iter().enumerate() {
-                let last = self.pos as usize + i + 1 == prompt.len();
-                batch
-                    .add(*token, self.pos + i as i32, &[0], last)
-                    .map_err(|e| format!("Could not batch the prompt: {e}"))?;
-            }
-            self.ctx
-                .decode(&mut batch)
-                .map_err(|e| format!("Could not decode the prompt: {e}"))?;
-            self.pos += chunk.len() as i32;
-        }
-        self.logits_at = batch.n_tokens() - 1;
-        Ok(())
-    }
-
-    fn advance(&mut self, token: LlamaToken) -> Result<(), String> {
-        self.step.clear();
-        self.step
-            .add(token, self.pos, &[0], true)
-            .map_err(|e| format!("Could not batch a token: {e}"))?;
-        self.ctx
-            .decode(&mut self.step)
-            .map_err(|e| format!("Decode failed: {e}"))?;
-        self.pos += 1;
-        self.logits_at = 0;
-        Ok(())
-    }
-
-    fn logits_ctx(&self) -> &LlamaContext<'_> {
-        &self.ctx
-    }
-
-    fn logits_at(&self) -> i32 {
-        self.logits_at
-    }
+/// How much of `cached` `prompt` can reuse: their common start, short of the
+/// prompt's last token and within the first `whole_batches` tokens, cut down
+/// to whole batches.
+pub(super) fn reusable_prefix(
+    cached: &[LlamaToken],
+    whole_batches: usize,
+    prompt: &[LlamaToken],
+) -> usize {
+    let common = cached
+        .iter()
+        .zip(prompt)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let batch = N_BATCH as usize;
+    common
+        .min(prompt.len().saturating_sub(1))
+        .min(whole_batches)
+        / batch
+        * batch
 }
 
 /// A head, zero or more middles, and a tail: the stage chain behind a pooled
@@ -201,7 +167,9 @@ impl LogitsSource for SplitModel<'_> {
     fn advance(&mut self, token: LlamaToken) -> Result<(), String> {
         self.forward(&[token])
     }
+}
 
+impl Logits for SplitModel<'_> {
     fn logits_ctx(&self) -> &LlamaContext<'_> {
         self.stages.last().unwrap().ctx()
     }
@@ -219,5 +187,77 @@ impl LogitsSource for SplitModel<'_> {
             .sample(sampler)
             .map(|s| LlamaToken(s.token as i32))
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prefix_reusable, reusable_prefix, N_BATCH};
+    use llama_cpp_4::model::params::LlamaModelParams;
+    use llama_cpp_4::model::LlamaModel;
+    use llama_cpp_4::token::LlamaToken;
+
+    fn tokens(ids: &[i32]) -> Vec<LlamaToken> {
+        ids.iter().copied().map(LlamaToken).collect()
+    }
+
+    #[test]
+    fn only_whole_batches_of_the_shared_start_are_kept() {
+        let b = N_BATCH as i32;
+        let cached: Vec<i32> = (0..3 * b + 100).collect();
+        let whole = 3 * b as usize;
+        let prompt = |ids: std::ops::Range<i32>, then: &[i32]| {
+            let mut ids: Vec<i32> = ids.collect();
+            ids.extend_from_slice(then);
+            tokens(&ids)
+        };
+        let cached = tokens(&cached);
+        // Diverging after 2.5 batches keeps 2.
+        assert_eq!(
+            reusable_prefix(&cached, whole, &prompt(0..5 * b / 2, &[-1])),
+            2 * b as usize
+        );
+        // Longer than the cache: as much as was prefilled in whole batches.
+        assert_eq!(
+            reusable_prefix(&cached, whole, &prompt(0..4 * b, &[])),
+            whole
+        );
+        // Not past what a prefill computed in whole batches.
+        assert_eq!(
+            reusable_prefix(&cached, b as usize, &prompt(0..4 * b, &[])),
+            b as usize
+        );
+        // The same prompt, ending on a batch boundary: its last token runs
+        // again, so the last batch does too.
+        assert_eq!(
+            reusable_prefix(&cached, whole, &prompt(0..3 * b, &[])),
+            2 * b as usize
+        );
+        // Less than one batch in common keeps nothing.
+        assert_eq!(reusable_prefix(&cached, whole, &prompt(0..b - 1, &[-1])), 0);
+        assert_eq!(reusable_prefix(&[], 0, &tokens(&[1])), 0);
+    }
+
+    // The detection itself, apart from the fallback when a partial removal
+    // fails: a hybrid model must not even try to reuse.
+    #[test]
+    fn only_a_model_whose_cache_can_be_cut_reuses_prefixes() {
+        let require = std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1");
+        for (name, reusable) in [("smoke", true), ("tools", true), ("lfm2", false)] {
+            let path = crate::test_models::get(name).unwrap().path();
+            if !path.exists() {
+                assert!(
+                    !require,
+                    "test model {name} is missing at {}",
+                    path.display()
+                );
+                eprintln!("SKIP {name}: not fetched");
+                continue;
+            }
+            let params = LlamaModelParams::default().with_vocab_only(true);
+            let model =
+                LlamaModel::load_from_file(super::super::backend(), &path, &params).unwrap();
+            assert_eq!(prefix_reusable(&model), reusable, "{name}");
+        }
     }
 }

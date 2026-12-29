@@ -12,6 +12,10 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful AI assistant.";
 pub struct GenerationOptions {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    /// Keep only the k most likely tokens; None or 0 means no limit.
+    pub top_k: Option<u32>,
+    /// Drop tokens less likely than `min_p` times the most likely one.
+    pub min_p: Option<f64>,
     pub max_tokens: Option<usize>,
     /// From the proto's int64 seed. Engines that cannot seed per request
     /// ignore it.
@@ -39,6 +43,14 @@ pub struct GenerationOptions {
     /// OpenAI's reasoning_effort, already narrowed by the backend to what the
     /// engine can express (low, medium, high).
     pub reasoning_effort: Option<String>,
+    /// Send the model's reasoning as `TokenUpdate::reasoning` instead of
+    /// dropping it.
+    pub include_reasoning: bool,
+    /// The most tokens a reasoning model may think for; None means
+    /// `DEFAULT_REASONING_BUDGET`.
+    pub reasoning_budget: Option<u32>,
+    /// Stream tool calls as `TokenUpdate::tool_call_deltas`.
+    pub tool_call_deltas: bool,
 }
 
 impl GenerationOptions {
@@ -97,6 +109,9 @@ pub const ERROR_CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 /// Something in the request the node cannot serve, e.g. a `logit_bias` id
 /// outside this model's vocabulary.
 pub const ERROR_INVALID_REQUEST: &str = "invalid_request";
+/// Every lane of the model is busy and the request could not wait for one:
+/// try again after `retry_after_ms`, or on another node.
+pub const ERROR_OVERLOADED: &str = "overloaded";
 
 /// Why a generation failed.
 ///
@@ -110,14 +125,26 @@ pub struct GenerationError {
     /// The prompt's size in tokens, set with `context_length_exceeded` so the
     /// backend can retry on a node whose context holds it.
     pub prompt_tokens: Option<u32>,
+    /// With `overloaded`: when a lane is likely to be free.
+    pub retry_after_ms: Option<u32>,
 }
 
 impl GenerationError {
+    pub fn overloaded(message: impl Into<String>, retry_after: std::time::Duration) -> Self {
+        Self {
+            code: Some(ERROR_OVERLOADED),
+            message: message.into(),
+            prompt_tokens: None,
+            retry_after_ms: Some(u32::try_from(retry_after.as_millis()).unwrap_or(u32::MAX)),
+        }
+    }
+
     pub fn context_length_exceeded(prompt_tokens: usize, message: impl Into<String>) -> Self {
         Self {
             code: Some(ERROR_CONTEXT_LENGTH_EXCEEDED),
             message: message.into(),
             prompt_tokens: Some(u32::try_from(prompt_tokens).unwrap_or(u32::MAX)),
+            retry_after_ms: None,
         }
     }
 
@@ -126,6 +153,7 @@ impl GenerationError {
             code: Some(ERROR_INVALID_REQUEST),
             message: message.into(),
             prompt_tokens: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -137,6 +165,7 @@ impl From<String> for GenerationError {
             code: None,
             message,
             prompt_tokens: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -169,6 +198,13 @@ pub enum GenerationOutcome {
 pub struct GenerationUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// Of `prompt_tokens`, how many came from the prefix cache instead of
+    /// being read again. None when the engine does not say.
+    pub cached_tokens: Option<u32>,
+    /// Milliseconds from when the request started running to its first
+    /// token, and from there to its end. None when the engine does not say.
+    pub prompt_ms: Option<u32>,
+    pub decode_ms: Option<u32>,
 }
 
 /// One callback invocation: a piece of text, and on the terminal one, the
@@ -196,7 +232,16 @@ pub struct TokenUpdate {
     /// This chunk's log probabilities, as one OpenAI ChatCompletionTokenLogprob
     /// object in JSON.
     pub logprobs: Option<String>,
+    /// Reasoning this chunk adds, kept out of `text`. Empty unless the request
+    /// asked for reasoning.
+    pub reasoning: String,
+    /// What this chunk adds to the tool calls, as OpenAI's delta.tool_calls
+    /// array in JSON. None unless the request asked for tool call deltas.
+    pub tool_call_deltas: Option<String>,
 }
+
+/// How long a reasoning model may think when the request sets no budget.
+pub const DEFAULT_REASONING_BUDGET: u32 = 8192;
 
 /// The smallest context a node serves a model with: what
 /// every node had before contexts were fitted, and the floor the backend's
@@ -240,6 +285,9 @@ pub struct LoadOptions {
     pub n_gpu_layers: u32,
     /// How the KV cache stores keys and values.
     pub kv_cache: KvCacheType,
+    /// Requests a whole model runs at once. None: one per 8,192 tokens of
+    /// the context it fits, up to 4.
+    pub lanes: Option<u32>,
 }
 
 /// The KV cache's element type. `Q8_0` takes about half the memory of `F16`
@@ -251,6 +299,21 @@ pub enum KvCacheType {
     #[default]
     F16,
     Q8_0,
+    /// `F16`, the faster of the two, unless it cannot hold the model's
+    /// trained context and `Q8_0` holds more. Chosen at load; a loaded model
+    /// always reports the type it chose.
+    Auto,
+}
+
+impl KvCacheType {
+    /// As the node reports it (`LoadedModel.kv_cache`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 impl Default for LoadOptions {
@@ -262,6 +325,7 @@ impl Default for LoadOptions {
             },
             n_gpu_layers: u32::MAX,
             kv_cache: KvCacheType::F16,
+            lanes: None,
         }
     }
 }
@@ -316,6 +380,11 @@ pub struct ModelInfo {
     pub n_embd_out: Option<u32>,
     /// An embedding model's pooling: "mean", "cls", "last" or "none".
     pub pooling: Option<String>,
+    /// How a chat model's KV cache stores keys and values; None for an
+    /// embedding model, which keeps no cache between inputs.
+    pub kv_cache: Option<&'static str>,
+    /// Requests a whole chat model runs at once; None for an embedding model.
+    pub lanes: Option<u32>,
 }
 
 /// Why an embeddings request failed. `code` is the wire's

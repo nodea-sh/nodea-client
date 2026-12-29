@@ -14,6 +14,8 @@ pub fn generation_options(chat_request: &ChatCompletionRequest) -> GenerationOpt
     GenerationOptions {
         temperature: chat_request.temperature.map(f64::from),
         top_p: chat_request.top_p.map(f64::from),
+        top_k: chat_request.top_k,
+        min_p: chat_request.min_p.map(f64::from),
         max_tokens: chat_request.max_tokens.map(|n| n as usize),
         seed: chat_request.seed,
         stop: chat_request.stop.clone(),
@@ -28,6 +30,9 @@ pub fn generation_options(chat_request: &ChatCompletionRequest) -> GenerationOpt
         logit_bias: chat_request.logit_bias.clone(),
         web_search_options: chat_request.web_search_options.clone(),
         reasoning_effort: chat_request.reasoning_effort.clone(),
+        include_reasoning: chat_request.include_reasoning.unwrap_or(false),
+        reasoning_budget: chat_request.reasoning_budget,
+        tool_call_deltas: chat_request.tool_call_deltas.unwrap_or(false),
     }
 }
 

@@ -26,6 +26,9 @@ pub fn embedding_result(
             usage: Some(Usage {
                 prompt_tokens: embeddings.prompt_tokens,
                 completion_tokens: 0,
+                cached_tokens: None,
+                prompt_ms: None,
+                decode_ms: None,
             }),
             ..Default::default()
         },
@@ -53,12 +56,18 @@ pub fn generated_text(request_id: &str, update: &TokenUpdate) -> GeneratedText {
         usage: update.usage.map(|usage| Usage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
+            cached_tokens: usage.cached_tokens,
+            prompt_ms: usage.prompt_ms,
+            decode_ms: usage.decode_ms,
         }),
         finish_reason: update.finish_reason.clone(),
         error: None,
         error_code: None,
         tool_calls: update.tool_calls.clone(),
         logprobs: update.logprobs.clone(),
+        reasoning: (!update.reasoning.is_empty()).then(|| update.reasoning.clone()),
+        tool_call_deltas: update.tool_call_deltas.clone(),
+        retry_after_ms: None,
     }
 }
 
@@ -78,6 +87,9 @@ pub fn generation_error(request_id: &str, error: &GenerationError) -> GeneratedT
         usage: error.prompt_tokens.map(|prompt_tokens| Usage {
             prompt_tokens,
             completion_tokens: 0,
+            cached_tokens: None,
+            prompt_ms: None,
+            decode_ms: None,
         }),
         finish_reason: None,
         error: Some(error.message.clone()),
@@ -85,6 +97,9 @@ pub fn generation_error(request_id: &str, error: &GenerationError) -> GeneratedT
         tool_calls: None,
         logprobs: None,
         choice_index: None,
+        reasoning: None,
+        tool_call_deltas: None,
+        retry_after_ms: error.retry_after_ms,
     }
 }
 
@@ -122,9 +137,14 @@ mod tests {
             usage: Some(GenerationUsage {
                 prompt_tokens: 11,
                 completion_tokens: 7,
+                cached_tokens: Some(5),
+                prompt_ms: None,
+                decode_ms: None,
             }),
             tool_calls: Some("[]".to_string()),
             logprobs: Some("{}".to_string()),
+            reasoning: "hm".to_string(),
+            tool_call_deltas: Some("[]".to_string()),
         };
 
         let message = generated_text("req-1", &update);
@@ -133,9 +153,12 @@ mod tests {
         assert_eq!(message.text, "hi");
         assert!(message.last);
         assert_eq!(message.choice_index, Some(2));
-        assert_eq!(message.usage.unwrap().prompt_tokens, 11);
+        assert_eq!(message.usage.as_ref().unwrap().prompt_tokens, 11);
+        assert_eq!(message.usage.unwrap().cached_tokens, Some(5));
         assert_eq!(message.tool_calls.as_deref(), Some("[]"));
         assert_eq!(message.logprobs.as_deref(), Some("{}"));
+        assert_eq!(message.reasoning.as_deref(), Some("hm"));
+        assert_eq!(message.tool_call_deltas.as_deref(), Some("[]"));
         assert_eq!(message.error, None);
     }
 
@@ -168,7 +191,10 @@ mod tests {
             message.usage,
             Some(Usage {
                 prompt_tokens: 9000,
-                completion_tokens: 0
+                completion_tokens: 0,
+                cached_tokens: None,
+                prompt_ms: None,
+                decode_ms: None,
             })
         );
 

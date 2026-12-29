@@ -7,11 +7,15 @@ mod decoder;
 mod distributed;
 mod embed;
 mod generate;
+mod lanes;
 mod logits_source;
 mod logprobs;
+mod reasoning_closed;
 mod sampling;
 pub mod slice;
+mod speculate;
 mod stop;
+mod tool_deltas;
 mod utf8;
 
 use crate::types::{
@@ -26,15 +30,28 @@ use llama_cpp_4::model::params::LlamaModelParams;
 use llama_cpp_4::model::{AddBos, LlamaModel};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
+
+/// The engine's switch for its per-sequence attention over a shared pool.
+const KV_ROWS_DISABLE: &str = "LLAMA_KV_ROWS_DISABLE";
 
 /// llama.cpp must be initialised exactly once per process, test binaries
 /// included.
 fn backend() -> &'static LlamaBackend {
     static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
     BACKEND.get_or_init(|| {
+        // Lanes share one KV pool. The engine's attention over each
+        // sequence's own rows of a shared pool decodes a request running alone
+        // about 8% slower than attending to the pool's used cells with a mask
+        // (measured with 4 lanes on Metal), and a fast first token matters more
+        // than the 5% it gains with several long requests at once. The engine
+        // reads this when it creates a context; it is set once, here, before
+        // any context exists, unless the environment already sets it.
+        if std::env::var_os(KV_ROWS_DISABLE).is_none() {
+            std::env::set_var(KV_ROWS_DISABLE, "1");
+        }
         install_log_callback();
         LlamaBackend::init().expect("llama.cpp backend was initialised outside nodea-inference")
     })
@@ -116,6 +133,22 @@ pub(super) struct Inner {
     memory_mb: AtomicU32,
     path: PathBuf,
     n_gpu_layers: u32,
+    /// Prompt tokens run through the model since it loaded; tokens a prompt
+    /// reused from the cache are not counted.
+    prefilled: AtomicU64,
+    /// The lanes the load asked for; None: one per `LANE_CONTEXT` tokens.
+    asked_lanes: Option<u32>,
+    /// Requests the context runs at once now; it follows a resize.
+    lanes: AtomicU32,
+    /// Requests running and waiting for a lane, as the decoder last saw them.
+    running: AtomicU32,
+    queued: AtomicU32,
+    /// Whether replies draft tokens to check several per step (on by
+    /// default; `Model::set_speculation`).
+    speculate: AtomicBool,
+    /// Draft tokens proposed and kept since the model loaded.
+    drafted: AtomicU64,
+    accepted: AtomicU64,
 }
 
 impl Model {
@@ -133,6 +166,7 @@ impl Model {
     pub fn info(&self) -> ModelInfo {
         ModelInfo {
             n_ctx: Some(self.inner.n_ctx()),
+            lanes: Some(self.inner.lanes()),
             ..self.inner.info.clone()
         }
     }
@@ -140,6 +174,39 @@ impl Model {
     /// The context window the model runs with now.
     pub fn n_ctx(&self) -> u32 {
         self.inner.n_ctx()
+    }
+
+    /// Prompt tokens this model has run since it loaded. A prompt's start
+    /// that the cache already held is not run, so it does not count.
+    pub fn prefilled_tokens(&self) -> u64 {
+        self.inner.prefilled.load(Ordering::Relaxed)
+    }
+
+    /// Turn drafting on or off for the steps that follow. On by default; a
+    /// model whose cache cannot be cut back never drafts.
+    pub fn set_speculation(&self, on: bool) {
+        self.inner.speculate.store(on, Ordering::Relaxed);
+    }
+
+    /// Draft tokens proposed, and of those the ones kept, since the model
+    /// loaded.
+    pub fn draft_tokens(&self) -> (u64, u64) {
+        (
+            self.inner.drafted.load(Ordering::Relaxed),
+            self.inner.accepted.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Requests this model runs at once.
+    pub fn lanes(&self) -> u32 {
+        self.inner.lanes()
+    }
+
+    /// Whether a request now would wait: every lane is running, or others
+    /// already wait.
+    pub fn busy(&self) -> bool {
+        self.inner.queued.load(Ordering::Relaxed) > 0
+            || self.inner.running.load(Ordering::Relaxed) >= self.inner.lanes()
     }
 
     /// The memory this load takes - weights, KV cache and compute buffers at
@@ -254,11 +321,14 @@ impl Model {
         );
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let inner = self.inner.clone();
-        let cancel = cancel.clone();
-        let task = self
-            .decoder
-            .submit(move |whole| generate::run(&inner, whole, &plan, &cancel, &tx))?;
+        let (reply, task) = tokio::sync::oneshot::channel();
+        self.decoder.generate(lanes::Request {
+            plan,
+            cancel: cancel.clone(),
+            tx,
+            reply,
+            queued: std::time::Instant::now(),
+        })?;
 
         while let Some(update) = rx.recv().await {
             if let Err(error) = callback(update) {
@@ -267,9 +337,7 @@ impl Model {
                 return Err(error.into());
             }
         }
-        task.await
-            .map_err(|_| "Generation panicked".to_string())?
-            .map_err(GenerationError::from)
+        task.await.map_err(|_| "Generation panicked".to_string())?
     }
 
     /// Generate a response by running `slices` as a stage chain in process,
@@ -328,7 +396,20 @@ impl Inner {
         self.n_ctx.load(Ordering::Relaxed)
     }
 
+    /// Requests the context runs at once.
+    fn lanes(&self) -> u32 {
+        self.lanes.load(Ordering::Relaxed).max(1)
+    }
+
+    /// The lanes a context of `n_ctx` tokens gets.
+    fn lanes_for(&self, n_ctx: u32) -> u32 {
+        self.asked_lanes
+            .unwrap_or_else(|| lanes::lane_count(n_ctx))
+            .clamp(1, lanes::MAX_LANES)
+    }
+
     fn set_n_ctx(&self, n_ctx: u32) {
+        self.lanes.store(self.lanes_for(n_ctx), Ordering::Relaxed);
         self.n_ctx.store(n_ctx, Ordering::Relaxed);
     }
 
@@ -368,14 +449,19 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         }
     })?;
 
-    let settings = context::ContextSettings::new(&model, &options);
-    let n_ctx = context_fit::resolve(
-        backend,
-        path,
-        options.n_gpu_layers,
-        options.n_ctx,
+    let (settings, n_ctx) = context_fit::choose_kv_cache(
+        context::ContextSettings::new(&model, &options),
         model.n_ctx_train(),
-        &settings,
+        |settings| {
+            context_fit::resolve(
+                backend,
+                path,
+                options.n_gpu_layers,
+                options.n_ctx,
+                model.n_ctx_train(),
+                settings,
+            )
+        },
     );
 
     let memory_mb = context_fit::projected_mb(path, options.n_gpu_layers, n_ctx, &settings);
@@ -394,7 +480,16 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         memory_mb: AtomicU32::new(memory_mb.unwrap_or(0)),
         path: path.to_path_buf(),
         n_gpu_layers: options.n_gpu_layers,
+        prefilled: AtomicU64::new(0),
+        asked_lanes: options.lanes,
+        lanes: AtomicU32::new(0),
+        running: AtomicU32::new(0),
+        queued: AtomicU32::new(0),
+        speculate: AtomicBool::new(true),
+        drafted: AtomicU64::new(0),
+        accepted: AtomicU64::new(0),
     };
+    inner.lanes = AtomicU32::new(inner.lanes_for(n_ctx));
     inner.info = describe(&inner);
     let inner = Arc::new(inner);
     // The context is allocated here, not per request, so a load that cannot
@@ -431,6 +526,7 @@ fn describe(inner: &Inner) -> ModelInfo {
         engine: "llama.cpp",
         architecture: inner.model.meta_val_str("general.architecture", 128).ok(),
         n_ctx: Some(inner.n_ctx()),
+        lanes: Some(inner.lanes()),
         n_vocab: Some(inner.model.n_vocab() as u32),
         chat_format: with_tools
             .as_ref()
@@ -447,6 +543,7 @@ fn describe(inner: &Inner) -> ModelInfo {
         n_ctx_train: Some(inner.model.n_ctx_train()).filter(|&n| n > 0),
         n_embd_out: None,
         pooling: None,
+        kv_cache: Some(inner.context.kv_cache().as_str()),
     }
 }
 

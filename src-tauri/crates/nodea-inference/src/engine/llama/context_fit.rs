@@ -16,8 +16,8 @@
 
 use super::context::ContextSettings;
 use super::logits_source::context_params;
-use crate::types::ContextSize;
-use llama_cpp_4::fit::{fit_params, get_device_memory_data, FitParams};
+use crate::types::{ContextSize, KvCacheType};
+use llama_cpp_4::fit::{fit_params, get_device_memory_data, FitParams, FitParamsError};
 use llama_cpp_4::llama_backend::LlamaBackend;
 use llama_cpp_4::model::params::LlamaModelParams;
 use std::path::Path;
@@ -33,6 +33,24 @@ pub(super) static ESTIMATE: Mutex<()> = Mutex::new(());
 /// memory more or less do not change what a node reports.
 const GRANULE: u32 = 256;
 
+/// A resolved context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Fitted {
+    pub n_ctx: u32,
+    /// False when free memory or the budget cannot hold even the floor: the
+    /// context is the floor all the same, and its load may fail.
+    pub holds_floor: bool,
+}
+
+impl Fitted {
+    fn sure(n_ctx: u32) -> Self {
+        Self {
+            n_ctx,
+            holds_floor: true,
+        }
+    }
+}
+
 /// The context `size` resolves to for the model at `path`, whose trained
 /// context is `n_ctx_train` (0 when the model does not say).
 pub(super) fn resolve(
@@ -42,14 +60,14 @@ pub(super) fn resolve(
     size: ContextSize,
     n_ctx_train: u32,
     settings: &ContextSettings,
-) -> u32 {
+) -> Fitted {
     let (min, budget_mb) = match size {
-        ContextSize::Fixed(n) => return clamp_to_trained(n, n_ctx_train),
+        ContextSize::Fixed(n) => return Fitted::sure(clamp_to_trained(n, n_ctx_train)),
         ContextSize::Fit { min, budget_mb } => (min, budget_mb),
     };
     if n_ctx_train <= min {
         // Nothing to fit: the floor is already all the model was trained on.
-        return clamp_to_trained(min, n_ctx_train);
+        return Fitted::sure(clamp_to_trained(min, n_ctx_train));
     }
 
     let (free, budget) = {
@@ -65,7 +83,10 @@ pub(super) fn resolve(
         describe(free),
         describe(budget)
     );
-    chosen
+    Fitted {
+        n_ctx: chosen,
+        holds_floor: free != Some(0) && budget != Some(0),
+    }
 }
 
 fn describe(fit: Option<u32>) -> String {
@@ -73,7 +94,7 @@ fn describe(fit: Option<u32>) -> String {
 }
 
 /// The largest context llama.cpp says fits free memory, or None when it
-/// cannot estimate.
+/// cannot estimate. 0 when not even `min` fits.
 fn fit_free(
     backend: &LlamaBackend,
     path: &Path,
@@ -96,6 +117,7 @@ fn fit_free(
                 .n_ctx()
                 .map_or(n_ctx_train, |n| n.get()),
         ),
+        Err(FitParamsError::CouldNotFit) => Some(0),
         Err(error) => {
             eprintln!("Could not estimate the context that fits free memory: {error}");
             None
@@ -127,11 +149,16 @@ fn fit_budget(
         Some(report.entries.iter().map(|e| e.used() as u64).sum())
     };
     let budget = u64::from(budget_mb) * 1024 * 1024;
+    let used_at_min = used(min)?;
+    if used_at_min >= budget {
+        // Not even the floor.
+        return Some(0);
+    }
     let probe = min.saturating_mul(2).min(n_ctx_train);
     within_budget(
         budget,
         min,
-        used(min)?,
+        used_at_min,
         probe,
         used(probe)?,
         n_ctx_train,
@@ -238,6 +265,45 @@ pub(super) fn choose_context(
     rounded.max(floor)
 }
 
+/// The cache type and context a load with `settings` gets, `fit` giving the
+/// context for one type. `Auto` is `F16`, which decodes faster, unless F16
+/// cannot hold the trained context (`n_ctx_train`, 0 when the model does not
+/// say) and Q8_0 holds more, or F16 cannot hold the floor and Q8_0 can.
+pub(super) fn choose_kv_cache(
+    settings: ContextSettings,
+    n_ctx_train: u32,
+    fit: impl Fn(&ContextSettings) -> Fitted,
+) -> (ContextSettings, u32) {
+    if settings.kv_cache() != KvCacheType::Auto {
+        let n_ctx = fit(&settings).n_ctx;
+        return (settings, n_ctx);
+    }
+    let f16 = settings.with_kv_cache(KvCacheType::F16);
+    let f16_fit = fit(&f16);
+    if f16_fit.holds_floor && (n_ctx_train == 0 || f16_fit.n_ctx >= n_ctx_train) {
+        return (f16, f16_fit.n_ctx);
+    }
+    let q8_0 = settings.with_kv_cache(KvCacheType::Q8_0);
+    let q8_0_fit = fit(&q8_0);
+    let more = q8_0_fit.n_ctx > f16_fit.n_ctx;
+    let only_q8_0_holds_the_floor = !f16_fit.holds_floor && q8_0_fit.holds_floor;
+    if more || only_q8_0_holds_the_floor {
+        eprintln!(
+            "An F16 KV cache fits {} tokens of context{}, Q8_0 {}: using Q8_0",
+            f16_fit.n_ctx,
+            if f16_fit.holds_floor {
+                ""
+            } else {
+                " (not in memory)"
+            },
+            q8_0_fit.n_ctx
+        );
+        (q8_0, q8_0_fit.n_ctx)
+    } else {
+        (f16, f16_fit.n_ctx)
+    }
+}
+
 /// Never more than the model was trained on (0 means it does not say).
 pub(super) fn clamp_to_trained(n_ctx: u32, n_ctx_train: u32) -> u32 {
     if n_ctx_train > 0 {
@@ -250,6 +316,97 @@ pub(super) fn clamp_to_trained(n_ctx: u32, n_ctx_train: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings(kv_cache: KvCacheType) -> ContextSettings {
+        ContextSettings::for_estimate(&crate::types::LoadOptions {
+            kv_cache,
+            ..Default::default()
+        })
+        .with_kv_cache(kv_cache)
+    }
+
+    /// A fit where Q8_0 holds `q8_0` tokens and F16 `f16`, both in memory.
+    fn fit(f16: u32, q8_0: u32) -> impl Fn(&ContextSettings) -> Fitted {
+        move |s| match s.kv_cache() {
+            KvCacheType::Q8_0 => Fitted::sure(q8_0),
+            _ => Fitted::sure(f16),
+        }
+    }
+
+    fn chosen(kv_cache: KvCacheType, n_ctx_train: u32, f16: u32, q8_0: u32) -> (KvCacheType, u32) {
+        let (s, n_ctx) = choose_kv_cache(settings(kv_cache), n_ctx_train, fit(f16, q8_0));
+        (s.kv_cache(), n_ctx)
+    }
+
+    #[test]
+    fn auto_is_f16_when_f16_holds_the_trained_context() {
+        assert_eq!(
+            chosen(KvCacheType::Auto, 32_768, 32_768, 32_768),
+            (KvCacheType::F16, 32_768)
+        );
+    }
+
+    #[test]
+    fn auto_is_q8_0_when_only_q8_0_holds_more() {
+        assert_eq!(
+            chosen(KvCacheType::Auto, 131_072, 40_960, 81_920),
+            (KvCacheType::Q8_0, 81_920)
+        );
+        // Both stuck at the floor: Q8_0 buys nothing.
+        assert_eq!(
+            chosen(KvCacheType::Auto, 131_072, 8192, 8192),
+            (KvCacheType::F16, 8192)
+        );
+    }
+
+    #[test]
+    fn auto_is_q8_0_when_only_q8_0_holds_the_floor() {
+        let at_floor = |f16_holds: bool, q8_0_holds: bool| {
+            move |s: &ContextSettings| Fitted {
+                n_ctx: 8192,
+                holds_floor: match s.kv_cache() {
+                    KvCacheType::Q8_0 => q8_0_holds,
+                    _ => f16_holds,
+                },
+            }
+        };
+        let kv = |f16_holds, q8_0_holds| {
+            choose_kv_cache(
+                settings(KvCacheType::Auto),
+                131_072,
+                at_floor(f16_holds, q8_0_holds),
+            )
+            .0
+            .kv_cache()
+        };
+        assert_eq!(kv(false, true), KvCacheType::Q8_0);
+        // Neither holds it: F16, which a failed load does not retry.
+        assert_eq!(kv(false, false), KvCacheType::F16);
+        assert_eq!(kv(true, true), KvCacheType::F16);
+        // The model does not say its context: the same rule.
+        let unknown = choose_kv_cache(settings(KvCacheType::Auto), 0, at_floor(false, true));
+        assert_eq!(unknown.0.kv_cache(), KvCacheType::Q8_0);
+    }
+
+    #[test]
+    fn auto_is_f16_when_the_model_does_not_say_its_context() {
+        assert_eq!(
+            chosen(KvCacheType::Auto, 0, 8192, 8192),
+            (KvCacheType::F16, 8192)
+        );
+    }
+
+    #[test]
+    fn an_explicit_type_is_kept() {
+        assert_eq!(
+            chosen(KvCacheType::Q8_0, 32_768, 32_768, 32_768),
+            (KvCacheType::Q8_0, 32_768)
+        );
+        assert_eq!(
+            chosen(KvCacheType::F16, 131_072, 40_960, 81_920),
+            (KvCacheType::F16, 40_960)
+        );
+    }
 
     #[test]
     fn the_smaller_of_the_two_estimates_wins() {

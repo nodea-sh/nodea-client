@@ -59,6 +59,11 @@ pub trait Generator: Send + Sync + 'static {
     /// one or another `infer/1`): the provider then refuses with
     /// `overloaded`. Other models do not count.
     fn busy(&self, model_ref: &str) -> bool;
+    /// How many requests the model `model_ref` runs at once: the provider
+    /// accepts that many `infer/1` streams for it before `overloaded`.
+    fn lanes(&self, _model_ref: &str) -> usize {
+        1
+    }
     /// The registry keys of every model resident now, whole or a pool part.
     fn loaded_model_refs(&self) -> Vec<String>;
     /// What runs a pool member's stage (§4.3); None where pools are not
@@ -113,6 +118,14 @@ impl Generator for ModelGenerator {
         // A set change holds the node lock; a generation, its model's lock.
         self.model_manager.try_lock().map_or(true, |mm| {
             self.find(&mm, model_ref).is_some_and(|r| r.busy())
+        })
+    }
+
+    fn lanes(&self, model_ref: &str) -> usize {
+        self.model_manager.try_lock().map_or(1, |mm| {
+            self.find(&mm, model_ref)
+                .and_then(|r| r.lanes())
+                .map_or(1, |n| n as usize)
         })
     }
 
@@ -233,7 +246,7 @@ pub struct InferHandler {
     pub receipts: ReceiptBox,
     /// Set where this device can serve its part of a pool (§4.3).
     pub pooled: Option<PooledDeps>,
-    /// `infer/1` streams open, per model: one at a time per model (D3).
+    /// `infer/1` streams open, per model: up to the model's lanes.
     in_flight: Arc<InFlight>,
     /// (lease, request id) already accepted, until the grant's exp: no replay.
     seen: Mutex<HashMap<(String, String), i64>>,
@@ -259,6 +272,12 @@ impl InferHandler {
         }
     }
 
+    /// Count the streams in `in_flight`, which the runtime reports.
+    pub(crate) fn with_in_flight(mut self, in_flight: Arc<InFlight>) -> Self {
+        self.in_flight = in_flight;
+        self
+    }
+
     pub fn with_pools(mut self, pooled: Option<PooledDeps>) -> Self {
         self.pooled = pooled;
         self
@@ -274,7 +293,7 @@ impl InferHandler {
             Ok(Some(bytes)) => ChatCompletionRequest::decode(bytes.as_slice()).ok(),
             _ => return,
         };
-        let mut usage = (0u32, 0u32);
+        let mut usage = crate::proto::Usage::default();
         let mut sent_last = false;
         let failure = match request {
             None => Some((
@@ -283,8 +302,9 @@ impl InferHandler {
             )),
             Some(request) if request.placement.is_some() => {
                 match self.serve_pooled(stream, &ctx, request).await {
-                    Ok((u, last)) => {
-                        usage = u;
+                    Ok(((prompt_tokens, completion_tokens), last)) => {
+                        usage.prompt_tokens = prompt_tokens;
+                        usage.completion_tokens = completion_tokens;
                         sent_last = last;
                         None
                     }
@@ -318,6 +338,7 @@ impl InferHandler {
                     code: failure.map(|f| f.1),
                     message: failure.map(|f| f.0).unwrap_or("Generation ended").into(),
                     prompt_tokens: None,
+                    retry_after_ms: None,
                 },
             );
             let _ = stream.write_frame(&end.encode_to_vec()).await;
@@ -325,8 +346,12 @@ impl InferHandler {
         let mut r = UsageReceipt {
             request_id: ctx.request_id.clone(),
             lease_id: ctx.lease_id.clone(),
-            prompt_tokens: usage.0,
-            completion_tokens: usage.1,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            // The engine's timings, so nodea learns this device's speed.
+            cached_tokens: usage.cached_tokens,
+            prompt_ms: usage.prompt_ms,
+            decode_ms: usage.decode_ms,
             duration_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
             path: path_to(stream.remote) as i32,
             provider_device_id: self.device_id.clone(),
@@ -478,7 +503,7 @@ impl InferHandler {
         ctx: &InferContext,
         turns: Vec<ChatTurn>,
         options: GenerationOptions,
-    ) -> Result<((u32, u32), bool), String> {
+    ) -> Result<(crate::proto::Usage, bool), String> {
         let gen_id = format!("infer:{}:{}", ctx.lease_id, ctx.request_id);
         let Some(cancel) = self.generations.begin(&gen_id).await else {
             return Err("the node is switching models".into());
@@ -501,10 +526,10 @@ impl InferHandler {
         );
         let (send, recv) = (&mut stream.send, &mut stream.recv);
         let writer = async {
-            let (mut usage, mut last) = ((0, 0), false);
+            let (mut usage, mut last) = (crate::proto::Usage::default(), false);
             while let Some(text) = rx.recv().await {
                 if let Some(u) = &text.usage {
-                    usage = (u.prompt_tokens, u.completion_tokens);
+                    usage = u.clone();
                 }
                 last |= text.last;
                 if frame::write_frame(send, &text.encode_to_vec())
@@ -537,17 +562,36 @@ impl InferHandler {
     }
 }
 
-/// Open `infer/1` streams by model.
+/// Open `infer/1` streams by model. Each change wakes `changed`: the
+/// runtime reports the counts to nodea (`DirectLoad`).
 #[derive(Default)]
-pub(crate) struct InFlight(Mutex<HashMap<String, usize>>);
+pub(crate) struct InFlight(Mutex<HashMap<String, usize>>, tokio::sync::Notify);
 
 impl InFlight {
-    pub(crate) fn any_for(&self, model_ref: &str) -> bool {
-        self.0
+    /// The streams open now, by model, in model order.
+    pub(crate) fn snapshot(&self) -> Vec<(String, usize)> {
+        let mut counts: Vec<_> = self
+            .0
             .lock()
             .unwrap()
-            .get(model_ref)
-            .is_some_and(|n| *n > 0)
+            .iter()
+            .map(|(m, n)| (m.clone(), *n))
+            .collect();
+        counts.sort();
+        counts
+    }
+
+    /// Wait for the next change (or one since the last wait).
+    pub(crate) async fn changed(&self) {
+        self.1.notified().await
+    }
+
+    pub(crate) fn any_for(&self, model_ref: &str) -> bool {
+        self.count(model_ref) > 0
+    }
+
+    pub(crate) fn count(&self, model_ref: &str) -> usize {
+        self.0.lock().unwrap().get(model_ref).copied().unwrap_or(0)
     }
 }
 
@@ -561,6 +605,7 @@ impl Slot {
             .unwrap()
             .entry(model_ref.to_string())
             .or_default() += 1;
+        counter.1.notify_one();
         Slot(counter.clone(), model_ref.to_string())
     }
 }
@@ -574,6 +619,8 @@ impl Drop for Slot {
                 counts.remove(&self.1);
             }
         }
+        drop(counts);
+        self.0 .1.notify_one();
     }
 }
 
@@ -628,7 +675,9 @@ impl StreamHandler for InferHandler {
         }
         let stages_busy = self.pooled.as_ref().is_some_and(|p| !p.sessions.is_empty());
         // Busy is per model: another resident's generation does not count.
-        if self.in_flight.any_for(&ctx.model_ref)
+        // A model with lanes takes that many streams at once; the engine's
+        // own check also counts the requests the backend dispatched.
+        if self.in_flight.count(&ctx.model_ref) >= self.generator.lanes(&ctx.model_ref)
             || self.generator.busy(&ctx.model_ref)
             || stages_busy
         {

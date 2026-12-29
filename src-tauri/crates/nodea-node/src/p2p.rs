@@ -154,6 +154,9 @@ struct Inner {
     inference: Mutex<Option<Inference>>,
     /// P2P project 2 §8: signed receipts waiting for the next report.
     receipts: crate::infer::ReceiptBox,
+    /// The `infer/1` streams this device serves, by model: reported to nodea,
+    /// which counts them with its own when it routes and ranks leases.
+    direct: Arc<crate::infer::InFlight>,
     /// P2P project 2 §4.1: this device's route leases, as a requester.
     leases: Mutex<crate::leases::LeaseBook>,
     /// Woken on every `RouteLease` and `LeaseWithdraw`.
@@ -216,6 +219,7 @@ impl P2pRuntime {
                 cert_generation: std::sync::atomic::AtomicU64::new(0),
                 inference: Mutex::new(None),
                 receipts: Default::default(),
+                direct: Default::default(),
                 leases: Default::default(),
                 lease_changed: tokio::sync::Notify::new(),
                 relayed: Mutex::new(HashMap::new()),
@@ -811,15 +815,21 @@ impl P2pRuntime {
                     &self.inner.device_id,
                     self.inner.receipts.clone(),
                 )
-                .with_pools(self.inner.stage_sessions.lock().unwrap().clone().map(
-                    |sessions| crate::infer::PooledDeps {
-                        sessions,
-                        direct: crate::direct::DirectDeps {
-                            links: links.clone(),
-                            table: self.inner.pool_links.clone(),
-                        },
-                    },
-                )),
+                .with_in_flight(self.inner.direct.clone())
+                .with_pools(
+                    self.inner
+                        .stage_sessions
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .map(|sessions| crate::infer::PooledDeps {
+                            sessions,
+                            direct: crate::direct::DirectDeps {
+                                links: links.clone(),
+                                table: self.inner.pool_links.clone(),
+                            },
+                        }),
+                ),
             );
         }
         let prober = Prober::start(links.clone(), opts.prober.clone());
@@ -854,6 +864,7 @@ impl P2pRuntime {
         }
         tokio::spawn(report_loop(self.clone(), prober.clone()));
         tokio::spawn(receipt_loop(self.clone(), links.clone()));
+        tokio::spawn(direct_load_loop(self.clone(), links.clone()));
         tokio::spawn(pool_status_loop(self.clone(), links.clone()));
         tokio::spawn(interface_loop(self.clone(), links.clone(), prober.clone()));
         Ok(Running {
@@ -1816,6 +1827,54 @@ async fn receipt_loop(rt: P2pRuntime, links: PeerLinks) {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// After a change, how long to wait for more before reporting: a burst of
+/// requests starting or ending goes out as one `DirectLoad`.
+const DIRECT_LOAD_SETTLE: Duration = Duration::from_millis(200);
+
+/// The `DirectLoad` for `counts`: models serving none are left out.
+pub(crate) fn direct_load(counts: &[(String, usize)]) -> crate::proto::DirectLoad {
+    crate::proto::DirectLoad {
+        models: counts
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(model_ref, n)| crate::proto::ModelLoad {
+                model_ref: model_ref.clone(),
+                running: (*n).min(u32::MAX as usize) as u32,
+            })
+            .collect(),
+    }
+}
+
+/// Until the link stops: report the `infer/1` streams served, by model,
+/// when they change, and every `report_every` while any run (a new stream
+/// with nodea starts from none).
+async fn direct_load_loop(rt: P2pRuntime, links: PeerLinks) {
+    let mut events = links.subscribe();
+    let mut every = tokio::time::interval(rt.inner.opts.report_every);
+    let mut last = crate::proto::DirectLoad::default();
+    loop {
+        let again = tokio::select! {
+            _ = rt.inner.direct.changed() => {
+                tokio::time::sleep(DIRECT_LOAD_SETTLE).await;
+                false
+            }
+            _ = every.tick() => true,
+            e = events.recv() => {
+                if let Err(tokio::sync::broadcast::error::RecvError::Closed) = e {
+                    return;
+                }
+                continue;
+            }
+        };
+        let now = direct_load(&rt.inner.direct.snapshot());
+        if now != last || (again && !now.models.is_empty()) {
+            rt.send(stream_events_request::Msg::DirectLoad(now.clone()))
+                .await;
+            last = now;
         }
     }
 }

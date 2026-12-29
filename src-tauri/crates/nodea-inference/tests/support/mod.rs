@@ -43,6 +43,7 @@ pub const FIXTURE_LOAD: LoadOptions = LoadOptions {
     n_ctx: ContextSize::Fixed(FIXTURE_CTX),
     n_gpu_layers: 0,
     kv_cache: KvCacheType::F16,
+    lanes: None,
 };
 
 /// The context FIXTURE_LOAD loads with, in tokens.
@@ -151,6 +152,63 @@ impl Run {
             .collect()
     }
 
+    /// The concatenated reasoning of one choice.
+    pub fn reasoning(&self, choice: u32) -> String {
+        self.messages
+            .iter()
+            .filter(|m| m.choice_index == Some(choice))
+            .filter_map(|m| m.reasoning.as_deref())
+            .collect()
+    }
+
+    /// This choice's tool call deltas, in order, and how many messages
+    /// carried them.
+    pub fn tool_call_deltas(&self, choice: u32) -> (Vec<serde_json::Value>, usize) {
+        let carried: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| m.choice_index == Some(choice))
+            .filter_map(|m| m.tool_call_deltas.as_deref())
+            .collect();
+        let deltas = carried
+            .iter()
+            .flat_map(|raw| {
+                match serde_json::from_str::<serde_json::Value>(raw)
+                    .unwrap_or_else(|e| panic!("tool_call_deltas {raw:?}: {e}"))
+                {
+                    serde_json::Value::Array(d) => d,
+                    other => panic!("tool_call_deltas is not an array: {other}"),
+                }
+            })
+            .collect();
+        (deltas, carried.len())
+    }
+
+    /// The deltas joined into whole tool calls.
+    pub fn joined_tool_call_deltas(&self, choice: u32) -> Vec<serde_json::Value> {
+        let mut calls: Vec<serde_json::Value> = Vec::new();
+        for d in self.tool_call_deltas(choice).0 {
+            let k = d["index"].as_u64().expect("a delta has an index") as usize;
+            if k == calls.len() {
+                assert!(
+                    d["id"].is_string() && d["function"]["name"].is_string(),
+                    "{d}"
+                );
+                calls.push(serde_json::json!({"id": d["id"], "type": d["type"],
+                    "function": {"name": d["function"]["name"], "arguments": ""}}));
+            }
+            assert!(k < calls.len(), "a delta for a call never announced: {d}");
+            let piece = d["function"]["arguments"].as_str().unwrap_or_default();
+            let joined = calls[k]["function"]["arguments"]
+                .as_str()
+                .unwrap()
+                .to_string()
+                + piece;
+            calls[k]["function"]["arguments"] = serde_json::json!(joined);
+        }
+        calls
+    }
+
     /// The message carrying this choice's finish_reason.
     pub fn terminal(&self, choice: u32) -> &GeneratedText {
         self.messages
@@ -225,6 +283,45 @@ pub fn run_with(
         outcome,
         elapsed,
     }
+}
+
+/// `reqs` on one model at once, each with its own cancel token and hook, as a
+/// node with lanes serves them. The runs come back in `reqs`' order.
+pub fn run_concurrently(
+    model: &Model,
+    reqs: &[ChatCompletionRequest],
+    cancels: &[CancellationToken],
+    on_message: impl Fn(usize, &GeneratedText) + Send + Sync,
+) -> Vec<Run> {
+    let _serialised = generation_lock();
+    let on_message = &on_message;
+    let one = |i: usize| {
+        let req = &reqs[i];
+        let cancel = cancels[i].clone();
+        async move {
+            let turns = request::chat_turns(req);
+            let options = request::generation_options(req);
+            let mut messages = Vec::new();
+            let start = Instant::now();
+            let outcome = model
+                .generate_streaming(&turns, &options, &cancel, |update| {
+                    let message = wire::generated_text("test", &update);
+                    on_message(i, &message);
+                    messages.push(message);
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = &outcome {
+                messages.push(wire::generation_error("test", error));
+            }
+            Run {
+                messages,
+                outcome,
+                elapsed: start.elapsed(),
+            }
+        }
+    };
+    rt().block_on(futures::future::join_all((0..reqs.len()).map(one)))
 }
 
 /// `run` on two models at once, as a node holding both does (multi_model_v1).
@@ -677,9 +774,25 @@ pub fn assert_invariants(req: &ChatCompletionRequest, run: &Run) {
         );
         assert!(message.error.is_none(), "{}", dump());
 
-        // 3. usage only on the last message.
-        if message.usage.is_some() {
+        // 3. usage only on the last message. Cached tokens are part of the
+        // prompt, and never all of it: its last token is always read again.
+        if let Some(usage) = &message.usage {
             assert!(message.last, "usage only on last = true: {}", dump());
+            if let Some(cached) = usage.cached_tokens {
+                assert!(
+                    cached < usage.prompt_tokens.max(1),
+                    "cached_tokens {cached} of a {}-token prompt: {}",
+                    usage.prompt_tokens,
+                    dump()
+                );
+            }
+            // Timings come together, or not at all.
+            assert_eq!(
+                usage.prompt_ms.is_some(),
+                usage.decode_ms.is_some(),
+                "prompt_ms and decode_ms are set together: {}",
+                dump()
+            );
         }
 
         // 4. finish_reason vocabulary, and tool_calls iff "tool_calls".
@@ -724,11 +837,39 @@ pub fn assert_invariants(req: &ChatCompletionRequest, run: &Run) {
             );
         }
 
-        // 7. No template or control markers.
+        // 7. No template or control markers, in the answer or the reasoning.
         for marker in MARKERS {
             assert!(
                 !message.text.contains(marker),
                 "{marker} reached the client: {}",
+                dump()
+            );
+            assert!(
+                !message.reasoning.as_deref().unwrap_or("").contains(marker),
+                "{marker} reached the client as reasoning: {}",
+                dump()
+            );
+        }
+
+        // 11. Tool call deltas only when asked for.
+        if message.tool_call_deltas.is_some() {
+            assert!(
+                req.tool_call_deltas == Some(true),
+                "tool call deltas nobody asked for: {}",
+                dump()
+            );
+        }
+
+        // 10. Reasoning only when asked for, and never an empty field.
+        if let Some(reasoning) = &message.reasoning {
+            assert!(
+                req.include_reasoning == Some(true),
+                "reasoning nobody asked for: {}",
+                dump()
+            );
+            assert!(
+                !reasoning.is_empty(),
+                "an empty reasoning field: {}",
                 dump()
             );
         }
@@ -757,6 +898,16 @@ pub fn assert_invariants(req: &ChatCompletionRequest, run: &Run) {
             "choice {choice} sent something after it finished: {}",
             dump()
         );
+
+        // 11. Streamed tool calls join up to the whole ones.
+        if req.tool_call_deltas == Some(true) && run.finish_reason(choice) == "tool_calls" {
+            assert_eq!(
+                run.joined_tool_call_deltas(choice),
+                run.tool_calls(choice),
+                "the deltas do not join up to tool_calls: {}",
+                dump()
+            );
+        }
 
         // 8. No stop string reaches the client.
         let text = run.text(choice);
@@ -806,6 +957,17 @@ fn assert_tool_calls_shape(raw: &str) {
 /// The capability -> tests table behind `capabilities_match_the_suite`. A
 /// capability with no row here fails that test.
 pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
+    (
+        "lanes_v1",
+        &[
+            "contract_lanes::requests_on_several_lanes_run_together",
+            "contract_lanes::a_full_queue_is_answered_overloaded_with_when_to_retry",
+            "contract_lanes::each_lane_keeps_its_own_conversation",
+            "contract_lanes::a_request_whose_cells_are_not_free_waits_and_then_runs",
+            "contract_lanes::a_prefix_held_by_a_running_request_is_shared",
+            "contract_lanes::shared_cells_are_counted_once",
+        ],
+    ),
     (
         "structured_messages",
         &[
@@ -864,6 +1026,52 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
     (
         "cancel",
         &["contract_lifecycle::cancel_stops_within_one_step"],
+    ),
+    (
+        "sampling_topk_minp_v1",
+        &[
+            "contract_chat::top_k_one_and_min_p_one_sample_the_greedy_answer",
+            "contract_chat::a_min_p_outside_zero_to_one_is_an_error",
+        ],
+    ),
+    (
+        "reasoning_v1",
+        &[
+            "contract_tools::reasoning_is_sent_apart_when_asked",
+            "contract_tools::reasoning_is_not_forwarded",
+            "contract_tools::asking_for_reasoning_leaves_a_plain_model_alone",
+            "contract_tools::a_reasoning_budget_ends_the_reasoning_and_the_model_answers",
+        ],
+    ),
+    (
+        "tool_call_deltas_v1",
+        &[
+            "contract_tools::tool_calls_stream_in_pieces_that_join_up",
+            "contract_tools::tool_call_deltas_leave_the_answer_alone",
+        ],
+    ),
+    (
+        "timings_v1",
+        &[
+            "contract_timings::the_last_message_reports_prompt_and_decode_times",
+            "contract_timings::a_cached_prompt_reports_less_prompt_time",
+            "contract_timings::requests_on_several_lanes_report_their_times",
+        ],
+    ),
+    (
+        "prefix_cache_v1",
+        &[
+            "contract_prefix_cache::a_longer_prompt_reuses_the_shared_start",
+            "contract_prefix_cache::a_shorter_prompt_reuses_what_it_shares",
+            "contract_prefix_cache::a_prompt_diverging_midway_reuses_up_to_there",
+            "contract_prefix_cache::the_same_prompt_rereads_only_its_last_batch",
+            "contract_prefix_cache::a_tool_conversation_reuses_its_history",
+            "contract_prefix_cache::nothing_is_reused_after_a_cancel",
+            "contract_prefix_cache::nothing_is_reused_after_a_failed_request",
+            "contract_prefix_cache::nothing_is_reused_after_a_resize",
+            "contract_prefix_cache::n_choices_read_the_prompt_once",
+            "contract_prefix_cache::a_hybrid_model_starts_every_prompt_afresh",
+        ],
     ),
     // App-level: the reload path is driven with a fake model slot.
     ("scheduler_v1", &["src-tauri/src/reload.rs tests"]),

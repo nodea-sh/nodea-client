@@ -5,7 +5,7 @@
 
 use sha2::{Digest, Sha256};
 
-const PROTO_SHA256: &str = "1b8eea3328fc186a3479e9a8feefc1874c5d33fe636145c35f37122e207dbf66";
+const PROTO_SHA256: &str = "79c7d5e7fd24f92331eaef20007dbbe45b3468576693f7cce6a2c071c4787d62";
 
 #[test]
 fn proto_matches_the_hash_pinned_in_both_repos() {
@@ -26,7 +26,7 @@ fn proto_matches_the_hash_pinned_in_both_repos() {
 /// for byte; nodea-inference's openai_request must pass every case. Pinned in
 /// the backend too.
 const VALIDATION_CASES_SHA256: &str =
-    "8d4d095780f41718697ed88b1b7afdbf7e47cb29e307cbbe3c7603126c6eb633";
+    "8498546433a777005dca2998a7202cf98eacafd0b388476ff01b60fa454998de";
 
 #[test]
 fn validation_cases_match_the_hash_pinned_in_both_repos() {

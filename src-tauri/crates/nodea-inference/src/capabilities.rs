@@ -86,6 +86,31 @@ pub fn node_capabilities() -> Vec<String> {
         // embed/1 and the local endpoint's /v1/embeddings. The backend sends
         // no embedding model to a node that does not report this.
         "embeddings_v1".to_string(),
+        // Keeps a whole model's KV cache between requests and reads only the
+        // part of a prompt past the start it shares with the last one, and
+        // reports the reused part as Usage.cached_tokens. The backend shows
+        // cached tokens only for a node that reports this.
+        "prefix_cache_v1".to_string(),
+        // Honours ChatCompletionRequest.top_k and min_p. The backend sends
+        // them to no node that does not report this.
+        "sampling_topk_minp_v1".to_string(),
+        // Sends a reasoning model's thinking as GeneratedText.reasoning when
+        // the request sets include_reasoning. The backend sets it only for a
+        // node that reports this.
+        "reasoning_v1".to_string(),
+        // Streams tool calls as GeneratedText.tool_call_deltas when the
+        // request sets tool_call_deltas. The backend sets it only for a node
+        // that reports this.
+        "tool_call_deltas_v1".to_string(),
+        // Runs several requests on one whole model at once (one lane per
+        // 8,192 tokens of context, up to 4, reported as LoadedModel.lanes).
+        // A request that finds every lane busy waits up to 10 s, then is
+        // answered with error_code "overloaded" and retry_after_ms.
+        "lanes_v1".to_string(),
+        // Reports Usage.prompt_ms and decode_ms on the last message: how long
+        // the request took to read its prompt and to generate its reply. The
+        // backend learns each node's speed from them.
+        "timings_v1".to_string(),
     ]
 }
 
@@ -121,6 +146,11 @@ mod tests {
             "p2p_traversal_v1",
             "multi_model_v1",
             "embeddings_v1",
+            "prefix_cache_v1",
+            "sampling_topk_minp_v1",
+            "reasoning_v1",
+            "tool_call_deltas_v1",
+            "lanes_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

@@ -148,6 +148,11 @@ fn fully_populated_request() -> ChatCompletionRequest {
             n_ctx: None,
         }),
         stage_transport: Some(nodea_node::proto::StageTransport::Direct as i32),
+        top_k: Some(40),
+        min_p: Some(0.05),
+        include_reasoning: Some(true),
+        reasoning_budget: Some(1024),
+        tool_call_deltas: Some(true),
         model_key: Some("owner/whole-GGUF:Q4_K_M".to_string()),
     }
 }
@@ -716,6 +721,9 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
             usage: Some(Usage {
                 prompt_tokens: 11,
                 completion_tokens: 7,
+                cached_tokens: None,
+                prompt_ms: None,
+                decode_ms: None,
             }),
             finish_reason: Some("length".to_string()),
             error: None,
@@ -723,6 +731,9 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
             tool_calls: Some(r#"[{"id":"call_1"}]"#.to_string()),
             logprobs: Some(r#"{"token":"Hello"}"#.to_string()),
             choice_index: Some(2),
+            reasoning: Some("hm".to_string()),
+            tool_call_deltas: Some("[]".to_string()),
+            retry_after_ms: Some(3000),
         })),
         user_id: String::new(),
         device_id: "device-1".to_string(),
@@ -743,7 +754,10 @@ async fn a_terminal_generated_text_carries_all_its_metadata_back() {
         generated.usage,
         Some(Usage {
             prompt_tokens: 11,
-            completion_tokens: 7
+            completion_tokens: 7,
+            cached_tokens: None,
+            prompt_ms: None,
+            decode_ms: None,
         })
     );
     assert_eq!(generated.finish_reason.as_deref(), Some("length"));

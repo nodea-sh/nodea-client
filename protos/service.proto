@@ -14,6 +14,18 @@ service AI4AllService {
 message Usage {
   uint32 prompt_tokens = 1;
   uint32 completion_tokens = 2;
+  // Of prompt_tokens, how many the node took from its prefix cache instead of
+  // reading them again (OpenAI's prompt_tokens_details.cached_tokens). Set by
+  // a node that advertises prefix_cache_v1, 0 on a miss; an older node never
+  // sets it, and the backend then reports no cached tokens. Billing ignores it.
+  optional uint32 cached_tokens = 3;
+  // How long this request took on the node, in milliseconds: reading its
+  // prompt (from when it started running to its first token, so a cached
+  // prompt takes less), and generating the rest of its reply. Time spent
+  // waiting for a lane is in neither. Set together by a node that advertises
+  // timings_v1; the backend learns each node's speed from them.
+  optional uint32 prompt_ms = 4;
+  optional uint32 decode_ms = 5;
 }
 
 message GeneratedText {
@@ -72,9 +84,32 @@ message GeneratedText {
   //   "context_length_exceeded" - the prompt does not fit the model's context;
   //   "invalid_request" - something else in the request this node cannot
   //   serve, e.g. a logit_bias token id outside the model's vocabulary.
+  // And, though not the request's fault:
+  //   "overloaded" - every lane of the model was busy and the request could
+  //   not wait for one; retry_after_ms says when to try again, or try another
+  //   node.
   // Unset for the node's own failures. A backend that predates it reads
   // `error` alone and keeps answering 502.
   optional string error_code = 10;
+
+  // The model's reasoning (its thinking before the answer) that this chunk
+  // adds, kept out of `text`. Sent only when the request set
+  // include_reasoning. The chat template's own parser splits reasoning from
+  // the answer; a model without reasoning never sets it. A chunk can carry
+  // reasoning with empty text.
+  optional string reasoning = 11;
+
+  // Tool calls as they are generated, as OpenAI's delta.tool_calls array in
+  // verbatim JSON: a call first appears with its index, id, type and name and
+  // empty arguments; later entries carry only the next piece of its
+  // arguments. Joined in order they equal the terminal message's tool_calls,
+  // which is still sent whole. Sent only when the request set
+  // tool_call_deltas.
+  optional string tool_call_deltas = 12;
+
+  // With error_code "overloaded": how long until a lane of the model is
+  // likely to be free, in milliseconds. A guess from the requests running.
+  optional uint32 retry_after_ms = 13;
 }
 
 message Heartbeat {
@@ -214,6 +249,16 @@ message LoadedModel {
   // some layers only, serves only its pool, and is never routed a request whole.
   string kind = 4;
   uint32 memory_mb = 5;              // memory it actually uses, measured after load
+  // How its KV cache stores keys and values: "f16", or "q8_0" for a whole
+  // chat model whose trained context an f16 cache cannot hold in the memory
+  // the node has. Unset for an embedding model, and from a node that predates
+  // it, whose caches are all f16.
+  optional string kv_cache = 6;
+  // Requests it runs at once (one per 8,192 tokens of context, up to 4).
+  // They share the context's KV cells, so one request may still use all of
+  // n_ctx. Unset for an embedding model or a pool part, and from a node that
+  // predates it: one at a time.
+  optional uint32 lanes = 7;
 }
 
 
@@ -273,6 +318,8 @@ message StreamEventsRequest {
     // endpoint's embeddings through nodea, to nodes with embeddings_v1.
     EmbeddingResult embedding_result = 24;
     LocalEmbeddingRequest local_embedding_request = 25;
+    // The infer/1 requests this device serves now, per model (P2P routing).
+    DirectLoad direct_load = 26;
     // Test only (Revision 3.1 of the base): sent only by a node started with
     // --p2p-test, accepted only with P2P_TEST_PURPOSES=1.
     P2PTestReport p2p_test_report = 99;
@@ -439,6 +486,32 @@ message ChatCompletionRequest {
   // "model_not_loaded"; a key it does not hold is refused the same way. An
   // old node ignores the field and serves whatever it has loaded.
   optional string model_key = 20;
+
+  // Sampling beyond OpenAI's fields, as other chat APIs and local servers take
+  // them. top_k keeps only the k most likely tokens (0 or unset: no limit);
+  // min_p drops tokens less likely than min_p times the most likely one
+  // (unset: no filter). Honoured by a node that advertises
+  // sampling_topk_minp_v1; the backend sends them to no other node, and an
+  // older node ignores them.
+  optional uint32 top_k = 21;
+  optional float min_p = 22;
+
+  // Ask for the model's reasoning, as GeneratedText.reasoning. Sent only to a
+  // node that advertises reasoning_v1. Unset, the node drops reasoning as it
+  // always has, so an older backend never sees the new field.
+  optional bool include_reasoning = 23;
+
+  // The most tokens a reasoning model may think for before the node closes
+  // its reasoning with the chat template's own end tag and lets it answer.
+  // Unset: the node's default, 8192. Honoured by a reasoning_v1 node; the
+  // backend sends it to no other.
+  optional uint32 reasoning_budget = 24;
+
+  // Stream tool calls as they are generated, in GeneratedText.tool_call_deltas.
+  // Sent only to a node that advertises tool_call_deltas_v1, and only for a
+  // streamed request with tools. Unset, the node sends each call whole on the
+  // terminal message, as it always has.
+  optional bool tool_call_deltas = 25;
 }
 
 enum StageTransport {
@@ -932,6 +1005,27 @@ message UsageReceipt {
   optional int64 api_key_id = 9;       // gateway requests (reserved: no gateway yet)
   string provider_device_id = 10;      // whose key provider_sig is checked with
   string model_ref = 11;
+  // The provider's timings, as on Usage: of prompt_tokens, how many came from
+  // its prefix cache, and how long it read the prompt and generated the rest,
+  // in milliseconds. Unset from a provider that predates them. Signed with
+  // the rest; only the token counts are compared between the two copies.
+  optional uint32 cached_tokens = 12;
+  optional uint32 prompt_ms = 13;
+  optional uint32 decode_ms = 14;
+}
+
+// Node -> backend: the infer/1 requests this device is serving now, per
+// model, sent when the counts change and again every 30 s while any run. A
+// model's lanes are shared with the requests nodea dispatches, so nodea counts
+// both when it routes or ranks a lease. A model left out serves none; a node
+// that predates it never sends one, and nodea counts only its own.
+message DirectLoad {
+  repeated ModelLoad models = 1;
+}
+
+message ModelLoad {
+  string model_ref = 1;
+  uint32 running = 2;
 }
 
 // In StreamHeader.context of an infer/1 stream (§4.2).

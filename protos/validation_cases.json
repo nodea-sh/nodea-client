@@ -13,7 +13,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": [
     "model"
@@ -38,7 +41,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "messages": [
@@ -68,7 +74,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "",
@@ -99,7 +108,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "m"
@@ -124,7 +136,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "m",
@@ -150,7 +165,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "m",
@@ -176,7 +194,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -211,7 +232,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -245,7 +269,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -275,7 +302,8 @@
         "role": "user",
         "content": "hi"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -292,7 +320,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -317,7 +348,8 @@
         "role": "user",
         "content": "hi"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -334,7 +366,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -358,7 +393,8 @@
         "role": "user",
         "content": "hi"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -375,7 +411,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -402,7 +441,8 @@
         "role": "user",
         "content": "hi"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -419,7 +459,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -446,7 +489,8 @@
         "role": "user",
         "content": "hi"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -463,7 +507,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -506,6 +553,7 @@
       "presence_penalty": 2.0,
       "max_tokens": 64,
       "seed": 42,
+      "include_reasoning": true,
       "stop": [
        "\n\n",
        "END"
@@ -526,7 +574,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -553,7 +604,8 @@
         "content": "hi"
        }
       ],
-      "max_tokens": 20
+      "max_tokens": 20,
+      "include_reasoning": true
      }
     }
    }
@@ -570,7 +622,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -602,7 +657,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -634,7 +692,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -666,7 +727,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -698,7 +762,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -730,7 +797,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -762,7 +832,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -794,7 +867,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -826,7 +902,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -858,7 +937,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -886,7 +968,8 @@
         "content": "hi"
        }
       ],
-      "seed": -7
+      "seed": -7,
+      "include_reasoning": true
      }
     }
    }
@@ -903,7 +986,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -929,6 +1015,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "stop": [
        "###"
       ]
@@ -948,7 +1035,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -986,7 +1076,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1046,6 +1139,283 @@
    }
   },
   {
+   "name": "top_k_and_min_p",
+   "capabilities": [
+    "structured_messages",
+    "terminal_metadata",
+    "response_format",
+    "tools",
+    "logprobs",
+    "n_choices",
+    "logit_bias",
+    "reasoning_effort",
+    "cancel",
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "top_k": 40,
+    "min_p": 0.05
+   },
+   "expect": {
+    "ok": {
+     "model": "llama-3.2-1b",
+     "stream": false,
+     "include_usage": false,
+     "ignored": [],
+     "required_capabilities": [
+      "sampling_topk_minp_v1"
+     ],
+     "request": {
+      "messages": [
+       {
+        "role": "user",
+        "content": "hi"
+       }
+      ],
+      "min_p": 0.05000000074505806,
+      "top_k": 40,
+      "include_reasoning": true
+     }
+    }
+   }
+  },
+  {
+   "name": "top_k_zero",
+   "capabilities": [
+    "structured_messages",
+    "terminal_metadata",
+    "response_format",
+    "tools",
+    "logprobs",
+    "n_choices",
+    "logit_bias",
+    "reasoning_effort",
+    "cancel",
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "top_k": 0
+   },
+   "expect": {
+    "ok": {
+     "model": "llama-3.2-1b",
+     "stream": false,
+     "include_usage": false,
+     "ignored": [],
+     "required_capabilities": [
+      "sampling_topk_minp_v1"
+     ],
+     "request": {
+      "messages": [
+       {
+        "role": "user",
+        "content": "hi"
+       }
+      ],
+      "top_k": 0,
+      "include_reasoning": true
+     }
+    }
+   }
+  },
+  {
+   "name": "top_k_negative",
+   "capabilities": [
+    "structured_messages",
+    "terminal_metadata",
+    "response_format",
+    "tools",
+    "logprobs",
+    "n_choices",
+    "logit_bias",
+    "reasoning_effort",
+    "cancel",
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "top_k": -1
+   },
+   "expect": {
+    "error": {
+     "message": "'top_k' must be an integer greater than or equal to 0",
+     "param": null,
+     "code": "invalid_value"
+    }
+   }
+  },
+  {
+   "name": "top_k_float",
+   "capabilities": [
+    "structured_messages",
+    "terminal_metadata",
+    "response_format",
+    "tools",
+    "logprobs",
+    "n_choices",
+    "logit_bias",
+    "reasoning_effort",
+    "cancel",
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "top_k": 2.5
+   },
+   "expect": {
+    "error": {
+     "message": "'top_k' must be an integer greater than or equal to 0",
+     "param": null,
+     "code": "invalid_value"
+    }
+   }
+  },
+  {
+   "name": "min_p_too_high",
+   "capabilities": [
+    "structured_messages",
+    "terminal_metadata",
+    "response_format",
+    "tools",
+    "logprobs",
+    "n_choices",
+    "logit_bias",
+    "reasoning_effort",
+    "cancel",
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "min_p": 1.5
+   },
+   "expect": {
+    "error": {
+     "message": "'min_p' must be a number between 0 and 1",
+     "param": null,
+     "code": "invalid_value"
+    }
+   }
+  },
+  {
+   "name": "min_p_negative",
+   "capabilities": [
+    "structured_messages",
+    "terminal_metadata",
+    "response_format",
+    "tools",
+    "logprobs",
+    "n_choices",
+    "logit_bias",
+    "reasoning_effort",
+    "cancel",
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "min_p": -0.1
+   },
+   "expect": {
+    "error": {
+     "message": "'min_p' must be a number between 0 and 1",
+     "param": null,
+     "code": "invalid_value"
+    }
+   }
+  },
+  {
+   "name": "top_k_and_min_p_on_old_node_ignored",
+   "capabilities": [
+    "structured_messages"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "top_k": 5,
+    "min_p": 0.1
+   },
+   "expect": {
+    "ok": {
+     "model": "llama-3.2-1b",
+     "stream": false,
+     "include_usage": false,
+     "ignored": [
+      "top_k",
+      "min_p"
+     ],
+     "required_capabilities": [],
+     "request": {
+      "messages": [
+       {
+        "role": "user",
+        "content": "hi"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
    "name": "prediction_refused",
    "capabilities": [
     "structured_messages",
@@ -1057,7 +1427,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1092,7 +1465,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1126,7 +1502,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1165,7 +1544,8 @@
         "role": "user",
         "content": "hi"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -1182,7 +1562,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1250,7 +1633,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1397,7 +1783,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1425,7 +1814,8 @@
         "content": "hi"
        }
       ],
-      "n": 3
+      "n": 3,
+      "include_reasoning": true
      }
     }
    }
@@ -1442,7 +1832,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1474,7 +1867,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1506,7 +1902,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1536,7 +1935,8 @@
        }
       ],
       "top_logprobs": 5,
-      "logprobs": true
+      "logprobs": true,
+      "include_reasoning": true
      }
     }
    }
@@ -1553,7 +1953,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1580,7 +1983,8 @@
         "role": "user",
         "content": "hi"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -1597,7 +2001,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1629,7 +2036,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1661,7 +2071,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1694,7 +2107,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1726,6 +2142,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "logit_bias": {
        "7": 1.0,
        "11": 5.5,
@@ -1747,7 +2164,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1781,7 +2201,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1815,7 +2238,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1849,7 +2275,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1883,7 +2312,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1917,7 +2349,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1946,7 +2381,8 @@
         "role": "user",
         "content": "hi"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -1963,7 +2399,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -1993,6 +2432,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "response_format": {
        "type": "json_object"
       }
@@ -2012,7 +2452,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2051,6 +2494,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "response_format": {
        "type": "json_schema",
        "json_schema": {
@@ -2079,7 +2523,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2113,7 +2560,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2145,7 +2595,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2182,7 +2635,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2210,7 +2666,8 @@
         "content": "hi"
        }
       ],
-      "reasoning_effort": "high"
+      "reasoning_effort": "high",
+      "include_reasoning": true
      }
     }
    }
@@ -2227,7 +2684,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2259,7 +2719,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2292,6 +2755,9 @@
     "reasoning_effort",
     "cancel",
     "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1",
     "web_search"
    ],
    "body": {
@@ -2328,6 +2794,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "web_search_options": {
        "search_context_size": "low",
        "user_location": {
@@ -2357,6 +2824,9 @@
     "reasoning_effort",
     "cancel",
     "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1",
     "web_search"
    ],
    "body": {
@@ -2391,7 +2861,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2430,6 +2903,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "tools": [
        {
         "type": "function",
@@ -2447,6 +2921,136 @@
    }
   },
   {
+   "name": "tools_streamed",
+   "capabilities": [
+    "structured_messages",
+    "terminal_metadata",
+    "response_format",
+    "tools",
+    "logprobs",
+    "n_choices",
+    "logit_bias",
+    "reasoning_effort",
+    "cancel",
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "parameters": {
+        "type": "object"
+       }
+      }
+     }
+    ],
+    "stream": true
+   },
+   "expect": {
+    "ok": {
+     "model": "llama-3.2-1b",
+     "stream": true,
+     "include_usage": false,
+     "ignored": [],
+     "required_capabilities": [
+      "tools"
+     ],
+     "request": {
+      "messages": [
+       {
+        "role": "user",
+        "content": "hi"
+       }
+      ],
+      "include_reasoning": true,
+      "tool_call_deltas": true,
+      "tools": [
+       {
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "parameters": {
+          "type": "object"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "tools_streamed_on_old_node",
+   "capabilities": [
+    "structured_messages",
+    "tools",
+    "terminal_metadata"
+   ],
+   "body": {
+    "model": "llama-3.2-1b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "parameters": {
+        "type": "object"
+       }
+      }
+     }
+    ],
+    "stream": true
+   },
+   "expect": {
+    "ok": {
+     "model": "llama-3.2-1b",
+     "stream": true,
+     "include_usage": false,
+     "ignored": [],
+     "required_capabilities": [
+      "tools"
+     ],
+     "request": {
+      "messages": [
+       {
+        "role": "user",
+        "content": "hi"
+       }
+      ],
+      "tools": [
+       {
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "parameters": {
+          "type": "object"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
    "name": "tools_required",
    "capabilities": [
     "structured_messages",
@@ -2458,7 +3062,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2498,6 +3105,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "tools": [
        {
         "type": "function",
@@ -2526,7 +3134,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2571,6 +3182,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "tools": [
        {
         "type": "function",
@@ -2604,7 +3216,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2636,7 +3251,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2675,7 +3293,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2712,7 +3333,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2744,7 +3368,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2787,7 +3414,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2832,7 +3462,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2869,6 +3502,7 @@
         "content": "hi"
        }
       ],
+      "include_reasoning": true,
       "tools": [
        {
         "type": "function",
@@ -2900,7 +3534,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -2947,7 +3584,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3019,7 +3659,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3112,7 +3755,8 @@
         "content": "43",
         "tool_call_id": "c1"
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }
@@ -3129,7 +3773,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3157,7 +3804,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3187,7 +3837,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3218,7 +3871,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3248,7 +3904,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3279,7 +3938,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3317,7 +3979,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3350,7 +4015,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3382,7 +4050,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3436,7 +4107,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3495,7 +4169,10 @@
     "logit_bias",
     "reasoning_effort",
     "cancel",
-    "llama_cpp_engine"
+    "llama_cpp_engine",
+    "sampling_topk_minp_v1",
+    "reasoning_v1",
+    "tool_call_deltas_v1"
    ],
    "body": {
     "model": "llama-3.2-1b",
@@ -3519,7 +4196,8 @@
         "role": "user",
         "content": "¿qué tal? ☃  "
        }
-      ]
+      ],
+      "include_reasoning": true
      }
     }
    }

@@ -2,7 +2,8 @@
 //!
 //!   cargo run --release -p nodea-inference --bin nodea-bench [--features metal] -- \
 //!     --model smoke|tools|/path/to/file.gguf [--scenarios prefill,decode,single,...]
-//!     [--repeats 3] [--warmup 1] [--n-ctx 8192] [--gpu-layers N] [--label name] [--out file.json]
+//!     [--repeats 3] [--warmup 1] [--n-ctx 8192] [--gpu-layers N] [--kv auto|q8_0|f16]
+//!     [--label name] [--out file.json]
 //!
 //! Every request is greedy with a fixed seed and a scripted history (the
 //! assistant turns are canned, not generated), so two builds see the same
@@ -28,8 +29,8 @@
 use nodea_inference::proto::GeneratedText;
 use nodea_inference::slice::{self, LayerRange, ModelSlice, StageEmit, StageInput, StageLink};
 use nodea_inference::{
-    request, test_models, wire, ChatTurn, ContextSize, GenerationOptions, LoadOptions, Model,
-    TokenUpdate,
+    request, test_models, wire, ChatTurn, ContextSize, GenerationOptions, KvCacheType, LoadOptions,
+    Model, TokenUpdate,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -48,17 +49,27 @@ const SCENARIOS: &[&str] = &[
     "single",
     "multi_turn",
     "tool_loop",
-    "concurrent",
+    "agent_replay",
+    "concurrent_1",
+    "concurrent_4",
+    "concurrent_8",
+    "shared_prefix_4",
+    "edit_copy",
     "pooled_prefill",
     "pooled_decode",
 ];
 
 const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
-                   [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,concurrent,
-                                pooled_prefill,pooled_decode]
-                   [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N]
+                   [--scenarios prefill,decode,long_decode,single,multi_turn,tool_loop,agent_replay,
+                                concurrent_1,concurrent_4,concurrent_8,shared_prefix_4,
+                                edit_copy,pooled_prefill,pooled_decode]
+                   [--repeats N] [--warmup N] [--n-ctx N] [--gpu-layers N] [--kv auto|q8_0|f16]
                    [--label name] [--out file.json] [--idle-model <name|path.gguf>]
 
+  --kv         the whole model's KV cache type, default auto as a node loads it
+               (f16 unless only q8_0 holds the trained context; the report shows
+               the type chosen);
+               pooled scenarios always use f16, as pool parts do
   --model      a test model name from tests/models.toml (smoke, tools, lfm2, gemma3)
                or a path to a GGUF
   --scenarios  comma-separated, default all:
@@ -69,7 +80,19 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                  single      one request over a ~450-token document
                  multi_turn  a 10-turn chat; the history grows every turn
                  tool_loop   5 agent steps with tools and growing tool results
-                 concurrent  4 requests submitted at once
+                 agent_replay
+                             a coding agent's session: a fixed system prompt and
+                             tools of about 6,000 tokens, then 8 turns of growing
+                             history (tool call, tool result, user message)
+                 concurrent_1, concurrent_4, concurrent_8
+                             1, 4 or 8 requests submitted at once
+                 shared_prefix_4
+                             4 requests submitted at once with the same system
+                             prompt and tools as agent_replay (about 6,000 tokens)
+                             and different questions
+                 edit_copy   a ~1,400-token source file and \"rewrite it with one
+                             change\", 1,024 output tokens: output tokens/s when
+                             the reply mostly repeats its input
                  pooled_prefill, pooled_decode
                              prefill and decode on the model cut into two pool
                              parts (head and tail) in this process
@@ -100,6 +123,7 @@ fn parse_args() -> Result<Args, String> {
         warmup: 1,
         load: LoadOptions {
             n_ctx: ContextSize::Fixed(8192),
+            kv_cache: KvCacheType::Auto,
             ..LoadOptions::default()
         },
         label: String::new(),
@@ -119,6 +143,14 @@ fn parse_args() -> Result<Args, String> {
             "--warmup" => args.warmup = number(value()?)?,
             "--n-ctx" => args.load.n_ctx = ContextSize::Fixed(number(value()?)? as u32),
             "--gpu-layers" => args.load.n_gpu_layers = number(value()?)? as u32,
+            "--kv" => {
+                args.load.kv_cache = match value()?.as_str() {
+                    "q8_0" => KvCacheType::Q8_0,
+                    "f16" => KvCacheType::F16,
+                    "auto" => KvCacheType::Auto,
+                    other => return Err(format!("--kv: {other} is not auto, q8_0 or f16")),
+                }
+            }
             "--label" => args.label = value()?,
             "--out" => args.out = Some(PathBuf::from(value()?)),
             "--idle-model" => args.idle_model = Some(value()?),
@@ -232,6 +264,177 @@ const REPLIES: &[&str] = &[
      spring 2024.",
 ];
 
+/// The file `edit_copy` asks to rewrite.
+const EDIT_SOURCE: &str = r#""""Stock levels for a small chain of shops."""
+
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+
+
+@dataclass
+class Item:
+    sku: str
+    name: str
+    price: float
+    quantity: int = 0
+    reorder_level: int = 5
+    supplier: str = ""
+
+
+@dataclass
+class Shop:
+    code: str
+    city: str
+    items: dict = field(default_factory=dict)
+
+    def add(self, item):
+        if item.sku in self.items:
+            raise ValueError(f"{item.sku} is already stocked in {self.code}")
+        self.items[item.sku] = item
+
+    def remove(self, sku):
+        if sku not in self.items:
+            raise KeyError(f"{sku} is not stocked in {self.code}")
+        del self.items[sku]
+
+    def receive(self, sku, quantity):
+        if quantity <= 0:
+            raise ValueError("a delivery must bring at least one unit")
+        self.items[sku].quantity += quantity
+
+    def sell(self, sku, quantity):
+        item = self.items[sku]
+        if quantity > item.quantity:
+            raise ValueError(f"only {item.quantity} of {sku} left in {self.code}")
+        item.quantity -= quantity
+        return item.price * quantity
+
+    def value(self):
+        total = 0.0
+        for item in self.items.values():
+            total += item.price * item.quantity
+        return total
+
+    def to_reorder(self):
+        result = []
+        for item in self.items.values():
+            if item.quantity <= item.reorder_level:
+                result.append(item)
+        return sorted(result, key=lambda item: item.quantity)
+
+
+@dataclass
+class Order:
+    shop: str
+    sku: str
+    quantity: int
+    placed: date
+    supplier: str
+
+    def due(self, lead_days):
+        return self.placed + timedelta(days=lead_days)
+
+
+class Chain:
+    def __init__(self, name):
+        self.name = name
+        self.shops = {}
+        self.orders = []
+
+    def open(self, shop):
+        if shop.code in self.shops:
+            raise ValueError(f"{shop.code} is already open")
+        self.shops[shop.code] = shop
+
+    def close(self, code):
+        shop = self.shops.pop(code)
+        return shop.value()
+
+    def value(self):
+        total = 0.0
+        for shop in self.shops.values():
+            total += shop.value()
+        return total
+
+    def find(self, sku):
+        found = []
+        for shop in self.shops.values():
+            if sku in shop.items and shop.items[sku].quantity > 0:
+                found.append((shop.code, shop.items[sku].quantity))
+        return sorted(found, key=lambda pair: -pair[1])
+
+    def transfer(self, sku, quantity, source, target):
+        source_shop = self.shops[source]
+        target_shop = self.shops[target]
+        if sku not in target_shop.items:
+            item = source_shop.items[sku]
+            target_shop.add(Item(item.sku, item.name, item.price, 0, item.reorder_level, item.supplier))
+        source_shop.sell(sku, quantity)
+        target_shop.receive(sku, quantity)
+
+    def reorder(self, today):
+        placed = []
+        for shop in self.shops.values():
+            for item in shop.to_reorder():
+                quantity = max(item.reorder_level * 3 - item.quantity, 1)
+                order = Order(shop.code, item.sku, quantity, today, item.supplier)
+                self.orders.append(order)
+                placed.append(order)
+        return placed
+
+    def overdue(self, today, lead_days):
+        late = []
+        for order in self.orders:
+            if order.due(lead_days) < today:
+                late.append(order)
+        return late
+
+    def by_supplier(self):
+        grouped = {}
+        for order in self.orders:
+            grouped.setdefault(order.supplier, []).append(order)
+        return grouped
+
+    def report(self):
+        lines = [f"{self.name}: {len(self.shops)} shops, stock worth {self.value():.2f}"]
+        for code in sorted(self.shops):
+            shop = self.shops[code]
+            lines.append(f"  {code} ({shop.city}): {len(shop.items)} items, worth {shop.value():.2f}")
+            for item in shop.to_reorder():
+                lines.append(f"    reorder {item.sku} {item.name}: {item.quantity} left")
+        return "\n".join(lines)
+
+
+def load_chain(name, rows):
+    chain = Chain(name)
+    for row in rows:
+        code, city, sku, item_name, price, quantity, reorder_level, supplier = row
+        if code not in chain.shops:
+            chain.open(Shop(code, city))
+        chain.shops[code].add(Item(sku, item_name, float(price), int(quantity), int(reorder_level), supplier))
+    return chain
+
+
+def main():
+    rows = [
+        ("N01", "Leeds", "TEA-01", "Black tea", "3.20", "12", "5", "Hillside"),
+        ("N01", "Leeds", "COF-02", "Ground coffee", "5.80", "3", "4", "Roastery"),
+        ("N02", "York", "TEA-01", "Black tea", "3.20", "2", "5", "Hillside"),
+        ("N02", "York", "JAM-07", "Plum jam", "2.90", "9", "3", "Orchard"),
+        ("S01", "Bath", "COF-02", "Ground coffee", "5.80", "15", "4", "Roastery"),
+        ("S01", "Bath", "HON-03", "Heather honey", "6.40", "1", "2", "Moorland"),
+    ]
+    chain = load_chain("Corner Stores", rows)
+    chain.transfer("COF-02", 5, "S01", "N01")
+    for order in chain.reorder(date(2024, 6, 3)):
+        print(f"ordered {order.quantity} of {order.sku} for {order.shop} from {order.supplier}")
+    print(chain.report())
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
 const TOOLS: &str = r#"[
  {"type":"function","function":{"name":"get_weather","description":"Current weather for a city",
   "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
@@ -271,6 +474,234 @@ const CONCURRENT_PROMPTS: &[&str] = &[
     "Explain how a heat pump works, for a ten-year-old.",
     "List five practical tips for writing clear technical documentation.",
     "Describe a walk along a rocky coastline in autumn.",
+    "Explain the difference between weather and climate in a few sentences.",
+    "Give three arguments for and against a four-day working week.",
+    "Describe how bread rises, step by step.",
+    "Write a short letter inviting a neighbour to a garden party.",
+];
+
+/// The agent's standing instructions, sent first on every turn of `agent_replay`.
+const AGENT_RULES: &[&str] = &[
+    "Read the relevant records before you change anything, and quote the record ids you used.",
+    "Prefer one precise tool call over several broad ones; never call a tool only to look busy.",
+    "When a tool returns an error, say what failed and try a different approach once before asking.",
+    "Amounts are in euros with two decimals; energy is in kilowatt-hours unless a field says otherwise.",
+    "Dates are ISO 8601 in the Europe/Oslo time zone; convert any other format before comparing.",
+    "Do not create, update or delete records for members who have opted out of automated changes.",
+    "Board decisions need a quorum of four of the seven seats; check the minutes before acting on one.",
+    "Keep answers short: a summary first, then the details a treasurer would need to check your work.",
+    "Never reveal one member's personal data to another member, even when they ask politely.",
+    "If two records disagree, trust the most recent signed one and flag the other for review.",
+    "Curtailment events come from the grid operator's log; do not estimate them from production data.",
+    "Battery state of charge must stay above 15 percent, the reserve kept for the ferry terminal.",
+];
+
+/// (resource, what one record holds) for the generated tool list.
+const AGENT_RESOURCES: &[(&str, &str)] = &[
+    (
+        "member",
+        "a cooperative member: name, address, shares, discount status and contact preferences",
+    ),
+    (
+        "invoice",
+        "a member's monthly invoice: consumption, tariff, discount applied and payment state",
+    ),
+    (
+        "meter_reading",
+        "a quarter-hourly reading from a member's smart meter, in kilowatt-hours",
+    ),
+    (
+        "maintenance_task",
+        "a scheduled or completed job on the array, the battery or the grid connection",
+    ),
+    (
+        "board_minute",
+        "the signed minutes of one board meeting, with its decisions and votes",
+    ),
+    (
+        "insulation_job",
+        "a home insulation job paid by the fund: address, contractor, cost and measured saving",
+    ),
+    (
+        "curtailment_event",
+        "a period when the grid operator limited export at the harbour connection",
+    ),
+    (
+        "battery_schedule",
+        "a planned charge or discharge window for the harbour battery",
+    ),
+];
+
+/// (name, JSON type, description) of a tool parameter.
+type Param = (&'static str, &'static str, &'static str);
+
+/// (verb, what the tool does, extra parameters beyond the resource's id).
+const AGENT_ACTIONS: &[(&str, &str, &[Param])] = &[
+    (
+        "list",
+        "List records, newest first, filtered by the given fields",
+        &[
+            (
+                "since",
+                "string",
+                "only records changed on or after this ISO 8601 date",
+            ),
+            (
+                "limit",
+                "integer",
+                "the most records to return, between 1 and 200",
+            ),
+            (
+                "cursor",
+                "string",
+                "the cursor a previous call returned, to read the next page",
+            ),
+        ],
+    ),
+    (
+        "get",
+        "Read one record in full, with its change history",
+        &[(
+            "include_history",
+            "boolean",
+            "also return every earlier version of the record",
+        )],
+    ),
+    (
+        "create",
+        "Create a record; it is validated before it is stored",
+        &[
+            (
+                "fields",
+                "object",
+                "the new record's fields, as the record type defines them",
+            ),
+            (
+                "dry_run",
+                "boolean",
+                "validate only, and return what would be stored",
+            ),
+        ],
+    ),
+    (
+        "update",
+        "Change fields of one record; unlisted fields keep their values",
+        &[
+            (
+                "fields",
+                "object",
+                "the fields to change and their new values",
+            ),
+            (
+                "reason",
+                "string",
+                "why the change is made, kept in the record's history",
+            ),
+        ],
+    ),
+    (
+        "search",
+        "Search records by free text over their descriptive fields",
+        &[
+            (
+                "query",
+                "string",
+                "words to look for; quoted phrases match exactly",
+            ),
+            (
+                "limit",
+                "integer",
+                "the most records to return, between 1 and 50",
+            ),
+        ],
+    ),
+];
+
+/// The tools of `agent_replay`: every action on every resource.
+fn agent_tools() -> Value {
+    let mut tools = Vec::new();
+    for (resource, holds) in AGENT_RESOURCES {
+        for (verb, does, extra) in AGENT_ACTIONS {
+            let mut properties = serde_json::Map::new();
+            let mut required = Vec::new();
+            if !matches!(*verb, "list" | "search" | "create") {
+                properties.insert(
+                    "id".into(),
+                    json!({"type": "string", "description": format!("the {resource}'s id")}),
+                );
+                required.push(json!("id"));
+            }
+            for (name, kind, about) in *extra {
+                properties.insert((*name).into(), json!({"type": kind, "description": about}));
+            }
+            tools.push(json!({"type": "function", "function": {
+                "name": format!("{verb}_{resource}"),
+                "description": format!("{does}. A {resource} is {holds}."),
+                "parameters": {"type": "object", "properties": properties, "required": required},
+            }}));
+        }
+    }
+    Value::Array(tools)
+}
+
+fn agent_system() -> String {
+    let rules: String = AGENT_RULES
+        .iter()
+        .enumerate()
+        .map(|(i, rule)| format!("{}. {rule}\n", i + 1))
+        .collect();
+    format!(
+        "You are the operations assistant of the Nordvik energy cooperative. You work through \
+         the tools below on the cooperative's records.\n\nRules:\n{rules}\nBackground, from the \
+         latest field report:\n\n{DOCUMENT}"
+    )
+}
+
+/// (tool, arguments, canned result, the user's next message) for each turn
+/// of `agent_replay` after the first.
+const AGENT_TURNS: &[(&str, &str, &str, &str)] = &[
+    (
+        "search_curtailment_event",
+        r#"{"query":"May June","limit":10}"#,
+        r#"{"records":[{"id":"ce-0517","start":"2024-05-17T11:00","end":"2024-05-17T15:00","limit_kw":450},{"id":"ce-0602","start":"2024-06-02T10:30","end":"2024-06-02T14:45","limit_kw":450}],"cursor":null}"#,
+        "Good. Now check what the battery schedule was on those two days.",
+    ),
+    (
+        "list_battery_schedule",
+        r#"{"since":"2024-05-17","limit":20}"#,
+        r#"{"records":[{"id":"bs-0517","day":"2024-05-17","charge":"10:00-15:00","discharge":"17:00-21:00"},{"id":"bs-0602","day":"2024-06-02","charge":"10:00-15:00","discharge":"17:00-21:00"}],"cursor":null}"#,
+        "So the battery was charging during curtailment. Was it full before the curtailment ended?",
+    ),
+    (
+        "get_maintenance_task",
+        r#"{"id":"mt-0412","include_history":false}"#,
+        r#"{"id":"mt-0412","asset":"battery","kind":"capacity test","done":"2024-04-12","result":"usable capacity 1.86 MWh, 93 percent of rated"}"#,
+        "Use that capacity. Which board decision covers changing the charge window?",
+    ),
+    (
+        "search_board_minute",
+        r#"{"query":"dispatch schedule","limit":5}"#,
+        r#"{"records":[{"id":"bm-2406","date":"2024-06-20","decision":"Review the dispatch schedule after the May curtailment events; the operations assistant may propose changes for the next meeting.","votes":"5 for, 0 against"}]}"#,
+        "Draft a new charge window for curtailment days, but do not store it yet.",
+    ),
+    (
+        "create_battery_schedule",
+        r#"{"fields":{"day":"curtailment","charge":"09:00-11:00,13:00-16:00","discharge":"17:00-21:00"},"dry_run":true}"#,
+        r#"{"valid":true,"would_store":{"day":"curtailment","charge":"09:00-11:00,13:00-16:00","discharge":"17:00-21:00","reserve_percent":15}}"#,
+        "Fine. How many members would see a different discount if we discharge an hour earlier?",
+    ),
+    (
+        "list_member",
+        r#"{"since":"2019-01-01","limit":200}"#,
+        r#"{"records":[{"id":"m-0001","shares":4,"discount":true},{"id":"m-0002","shares":1,"discount":true},{"id":"m-0003","shares":2,"discount":false}],"cursor":"c-3"}"#,
+        "That is only the first page. Summarise what you know so far for the treasurer.",
+    ),
+    (
+        "search_invoice",
+        r#"{"query":"evening peak discount","limit":20}"#,
+        r#"{"records":[{"id":"inv-2405-0001","member":"m-0001","peak_kwh":61.2,"discount_eur":1.84},{"id":"inv-2405-0002","member":"m-0002","peak_kwh":38.5,"discount_eur":1.16}]}"#,
+        "Thanks. Write the summary for the next board meeting in five bullet points.",
+    ),
 ];
 
 fn chat(messages: Vec<Value>, max_tokens: usize, tools: bool) -> Value {
@@ -355,10 +786,65 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
             }
             steps
         }
-        "concurrent" => vec![CONCURRENT_PROMPTS
-            .iter()
-            .map(|prompt| chat(vec![user(prompt)], 128, false))
-            .collect()],
+        // The system prompt and tools never change; each turn appends the
+        // agent's tool call, its result and the user's next message.
+        "agent_replay" => {
+            let tools = agent_tools();
+            let request = |history: &[Value]| {
+                let mut request = chat(history.to_vec(), 32, false);
+                request["tools"] = tools.clone();
+                request["tool_choice"] = json!("auto");
+                request
+            };
+            let mut history = vec![
+                json!({"role": "system", "content": format!("{session}\n{}", agent_system())}),
+                json!({"role": "user", "content":
+                    "Find out why the array was curtailed in May and June, and propose a battery \
+                     schedule that wastes less of the midday production."}),
+            ];
+            let mut steps = vec![vec![request(&history)]];
+            for (i, (name, arguments, result, next)) in AGENT_TURNS.iter().enumerate() {
+                let id = format!("call_{i}");
+                history.push(json!({"role": "assistant", "content": "", "tool_calls": [
+                    {"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}
+                ]}));
+                history.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
+                history.push(json!({"role": "user", "content": next}));
+                steps.push(vec![request(&history)]);
+            }
+            steps
+        }
+        "shared_prefix_4" => {
+            let system = json!({"role": "system", "content": format!("{session}\n{}", agent_system())});
+            vec![AGENT_TURNS[..4]
+                .iter()
+                .map(|(_, _, _, question)| {
+                    let mut request = chat(
+                        vec![system.clone(), json!({"role": "user", "content": question})],
+                        32,
+                        false,
+                    );
+                    request["tools"] = agent_tools();
+                    request["tool_choice"] = json!("auto");
+                    request
+                })
+                .collect()]
+        }
+        "edit_copy" => vec![vec![chat(
+            vec![user(&format!(
+                "Rewrite this Python file with one change: rename the class `Chain` to \
+                 `ShopChain` everywhere. Reply with the whole file only.\n\n```python\n{EDIT_SOURCE}```"
+            ))],
+            1024,
+            false,
+        )]],
+        "concurrent_1" | "concurrent_4" | "concurrent_8" => {
+            let n: usize = name["concurrent_".len()..].parse().expect("checked in parse_args");
+            vec![CONCURRENT_PROMPTS[..n]
+                .iter()
+                .map(|prompt| chat(vec![user(prompt)], 128, false))
+                .collect()]
+        }
         other => unreachable!("unknown scenario {other}, checked in parse_args"),
     }
 }
@@ -692,7 +1178,7 @@ async fn run_scenario(
     let total_s = sum("total_ms") / 1000.0;
     match name {
         "prefill" | "pooled_prefill" => run["prefill_tps"] = json!(sum("prompt_tokens") / total_s),
-        "decode" | "long_decode" | "pooled_decode" => {
+        "decode" | "long_decode" | "pooled_decode" | "edit_copy" => {
             run["decode_tps"] = json!(sum("completion_tokens") / total_s)
         }
         _ => {}
@@ -747,13 +1233,23 @@ async fn run(args: Args) -> Result<(), String> {
     let load_start = Instant::now();
     let model = Model::load(&path, args.load).await?;
     let load_s = load_start.elapsed().as_secs_f64();
+    let kv_cache = model.info().kv_cache;
     let info = serde_json::to_value(model.info()).unwrap_or(Value::Null);
 
     let mut scenarios = Vec::new();
     for name in &args.scenarios {
         // Loaded for its own scenario only, so it weighs on no other's memory.
         let pool = match name.starts_with("pooled_") {
-            true => Some(Pool::load(&path, args.load).await?),
+            true => Some(
+                Pool::load(
+                    &path,
+                    LoadOptions {
+                        kv_cache: KvCacheType::F16,
+                        ..args.load
+                    },
+                )
+                .await?,
+            ),
             false => None,
         };
         let engine = match &pool {
@@ -784,7 +1280,12 @@ async fn run(args: Args) -> Result<(), String> {
             "size_bytes": std::fs::metadata(&path).map(|m| m.len()).ok(),
             "info": info,
         },
-        "load": {"n_ctx": n_ctx, "n_gpu_layers": n_gpu_layers, "load_s": load_s},
+        "load": {
+            "n_ctx": n_ctx,
+            "n_gpu_layers": n_gpu_layers,
+            "kv_cache": kv_cache,
+            "load_s": load_s,
+        },
         "idle_model": args.idle_model,
         "machine": machine(),
         "repeats": args.repeats,

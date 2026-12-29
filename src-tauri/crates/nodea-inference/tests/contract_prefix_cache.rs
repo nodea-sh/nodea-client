@@ -1,0 +1,349 @@
+//! The prefix cache: a whole model keeps its KV cache between requests and
+//! reads only what a prompt adds to the start it shares with the one before.
+//! Whatever was reused, the answer must be the one a fresh model gives.
+
+mod support;
+
+use nodea_inference::proto::ChatCompletionRequest;
+use nodea_inference::{request, ContextSize, GenerationOutcome, LoadOptions, Model};
+use support::{assert_invariants, model_path, req, rt, run, run_with, Run, FIXTURE_LOAD};
+use tokio_util::sync::CancellationToken;
+
+/// A model of the test's own, so no other test's request lands in its cache
+/// between two of this test's.
+fn own(name: &str) -> Option<Model> {
+    let path = model_path(name)?;
+    Some(rt().block_on(Model::load(&path, FIXTURE_LOAD)).unwrap())
+}
+
+/// `request` on a model that has served nothing before it.
+fn fresh(name: &str, request: &ChatCompletionRequest) -> Run {
+    let answer = run(&own(name).unwrap(), request);
+    assert_invariants(request, &answer);
+    assert_eq!(cached(&answer), 0, "a fresh model has nothing cached");
+    answer
+}
+
+fn cached(run: &Run) -> u32 {
+    run.usage()
+        .cached_tokens
+        .expect("a whole model reports cached_tokens")
+}
+
+/// `request` on `model`, checked, with the prompt tokens it ran.
+fn served(model: &Model, request: &ChatCompletionRequest) -> (Run, u64) {
+    let before = model.prefilled_tokens();
+    let answer = run(model, request);
+    assert_invariants(request, &answer);
+    (answer, model.prefilled_tokens() - before)
+}
+
+/// The prefill batch: only whole batches of a shared start are reused.
+const BATCH: u32 = 512;
+
+/// `n` cut down to whole batches.
+fn whole_batches(n: u32) -> u32 {
+    n / BATCH * BATCH
+}
+
+/// A reused start is whole batches, at least one.
+fn assert_reused_whole_batches(run: &Run) {
+    let reused = cached(run);
+    assert!(
+        reused >= BATCH && reused.is_multiple_of(BATCH),
+        "reused {reused} of {} prompt tokens",
+        run.usage().prompt_tokens
+    );
+}
+
+fn assert_same_answer(reused: &Run, fresh: &Run) {
+    assert!(reused.error().is_none(), "{:?}", reused.error());
+    assert_eq!(
+        reused.text(0),
+        fresh.text(0),
+        "the cache changed the answer"
+    );
+    assert_eq!(reused.finish_reason(0), fresh.finish_reason(0));
+    assert_eq!(reused.tool_calls(0), fresh.tool_calls(0));
+    assert_eq!(reused.usage().prompt_tokens, fresh.usage().prompt_tokens);
+    assert_eq!(
+        reused.usage().completion_tokens,
+        fresh.usage().completion_tokens
+    );
+}
+
+/// A system prompt of about two prefill batches (512 tokens each), so a
+/// shared start ends inside a batch and its whole batches can be reused.
+fn notes() -> String {
+    (1..=40)
+        .map(|i| {
+            format!(
+                "Note {i}: row {i} of the harbour panels was inspected on day {i} and \
+                 cleaned on day {}.\n",
+                i + 3
+            )
+        })
+        .collect()
+}
+
+fn chat(messages: serde_json::Value) -> ChatCompletionRequest {
+    // Long enough an answer for a numerical difference in the cache to show.
+    req(&serde_json::json!({"messages": messages, "max_tokens": 48, "temperature": 0}).to_string())
+}
+
+fn first_question() -> serde_json::Value {
+    serde_json::json!([
+        {"role": "system", "content": notes()},
+        {"role": "user", "content": "When was row 3 cleaned?"},
+    ])
+}
+
+fn follow_up() -> serde_json::Value {
+    let mut messages = first_question();
+    messages.as_array_mut().unwrap().extend([
+        serde_json::json!({"role": "assistant", "content": "Row 3 was cleaned on day 6."}),
+        serde_json::json!({"role": "user", "content": "And row 17?"}),
+    ]);
+    messages
+}
+
+#[test]
+fn a_longer_prompt_reuses_the_shared_start() {
+    let Some(model) = own("smoke") else { return };
+    let (a, b) = (chat(first_question()), chat(follow_up()));
+
+    served(&model, &a);
+    let (reused, ran) = served(&model, &b);
+
+    assert_reused_whole_batches(&reused);
+    assert_eq!(
+        ran,
+        u64::from(reused.usage().prompt_tokens - cached(&reused))
+    );
+    assert_same_answer(&reused, &fresh("smoke", &b));
+}
+
+#[test]
+fn a_shorter_prompt_reuses_what_it_shares() {
+    let Some(model) = own("smoke") else { return };
+    let (long, short) = (chat(follow_up()), chat(first_question()));
+
+    served(&model, &long);
+    let (reused, ran) = served(&model, &short);
+
+    assert_reused_whole_batches(&reused);
+    assert_eq!(
+        ran,
+        u64::from(reused.usage().prompt_tokens - cached(&reused))
+    );
+    assert_same_answer(&reused, &fresh("smoke", &short));
+}
+
+#[test]
+fn a_prompt_diverging_midway_reuses_up_to_there() {
+    let Some(model) = own("smoke") else { return };
+    let a = chat(first_question());
+    let b = chat(serde_json::json!([
+        {"role": "system", "content": notes()},
+        {"role": "user", "content": "Which row was inspected on day 12?"},
+    ]));
+
+    served(&model, &a);
+    let (reused, _) = served(&model, &b);
+
+    // The system prompt is shared, the question is not.
+    assert_reused_whole_batches(&reused);
+    assert!(cached(&reused) + 5 < reused.usage().prompt_tokens);
+    assert_same_answer(&reused, &fresh("smoke", &b));
+}
+
+#[test]
+fn the_same_prompt_rereads_only_its_last_batch() {
+    let Some(model) = own("smoke") else { return };
+    let a = chat(first_question());
+
+    let (first, _) = served(&model, &a);
+    let (again, ran) = served(&model, &a);
+
+    // Its last token runs again for the logits, and with it its batch.
+    let prompt = again.usage().prompt_tokens;
+    assert_eq!(cached(&again), whole_batches(prompt - 1));
+    assert_eq!(ran, u64::from(prompt - whole_batches(prompt - 1)));
+    assert_same_answer(&again, &first);
+    assert_same_answer(&again, &fresh("smoke", &a));
+}
+
+#[test]
+fn a_tool_conversation_reuses_its_history() {
+    let Some(model) = own("tools") else { return };
+    let tools = serde_json::json!([{"type": "function", "function": {
+        "name": "get_weather", "description": "Current weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                       "required": ["city"]}}}]);
+    let request = |messages: serde_json::Value| {
+        req(
+            &serde_json::json!({"messages": messages, "tools": tools, "tool_choice": "auto",
+                                "max_tokens": 48, "temperature": 0})
+            .to_string(),
+        )
+    };
+    let ask = serde_json::json!([
+        {"role": "system", "content": notes()},
+        {"role": "user", "content": "What is the weather in Oslo?"},
+    ]);
+    let mut answered = ask.clone();
+    answered.as_array_mut().unwrap().extend([
+        serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call_0",
+            "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}}]}),
+        serde_json::json!({"role": "tool", "tool_call_id": "call_0",
+            "content": "{\"temperature_c\": 4, \"sky\": \"snow\"}"}),
+    ]);
+    let (a, b) = (request(ask), request(answered));
+
+    served(&model, &a);
+    let (reused, _) = served(&model, &b);
+
+    assert_reused_whole_batches(&reused);
+    assert_same_answer(&reused, &fresh("tools", &b));
+}
+
+#[test]
+fn nothing_is_reused_after_a_cancel() {
+    let Some(model) = own("smoke") else { return };
+    let a = req(
+        &serde_json::json!({"messages": first_question(), "max_tokens": 200,
+                                    "temperature": 0})
+        .to_string(),
+    );
+    let cancel = CancellationToken::new();
+    let stopped = run_with(&model, &a, &cancel, {
+        let cancel = cancel.clone();
+        move |_| cancel.cancel()
+    });
+    assert_eq!(stopped.outcome, Ok(GenerationOutcome::Cancelled));
+
+    let b = chat(follow_up());
+    let (after, ran) = served(&model, &b);
+
+    assert_eq!(cached(&after), 0);
+    assert_eq!(ran, u64::from(after.usage().prompt_tokens));
+    assert_same_answer(&after, &fresh("smoke", &b));
+}
+
+#[test]
+fn nothing_is_reused_after_a_failed_request() {
+    let Some(model) = own("smoke") else { return };
+    let a = req(
+        &serde_json::json!({"messages": first_question(), "max_tokens": 200,
+                                    "temperature": 0})
+        .to_string(),
+    );
+    // The consumer fails on the first update, as a broken stream to the
+    // backend does.
+    let failed = rt().block_on(model.generate_streaming(
+        &request::chat_turns(&a),
+        &request::generation_options(&a),
+        &CancellationToken::new(),
+        |_| Err("the stream broke".to_string()),
+    ));
+    assert!(failed.is_err());
+
+    let b = chat(follow_up());
+    let (after, ran) = served(&model, &b);
+
+    assert_eq!(cached(&after), 0);
+    assert_eq!(ran, u64::from(after.usage().prompt_tokens));
+    assert_same_answer(&after, &fresh("smoke", &b));
+}
+
+#[test]
+fn nothing_is_reused_after_a_resize() {
+    // A floor below the loaded size, so the context can shrink.
+    let Some(path) = model_path("smoke") else {
+        return;
+    };
+    let load = LoadOptions {
+        n_ctx: ContextSize::Fit {
+            min: 512,
+            budget_mb: None,
+        },
+        ..FIXTURE_LOAD
+    };
+    let model = rt().block_on(Model::load(&path, load)).unwrap();
+    let loaded = model.n_ctx();
+    let long = chat(first_question());
+    let short = req(
+        r#"{"messages":[{"role":"system","content":"You answer briefly."},
+        {"role":"user","content":"Name a colour."}],"max_tokens":8,"temperature":0}"#,
+    );
+    let expected = fresh("smoke", &long);
+
+    served(&model, &long);
+    assert!(rt().block_on(model.resize_context(1)).unwrap() < loaded);
+    let (shrunk, _) = served(&model, &short);
+    assert_eq!(cached(&shrunk), 0, "the shrunk context starts empty");
+
+    assert_eq!(
+        rt().block_on(model.resize_context(u32::MAX)).unwrap(),
+        loaded
+    );
+    served(&model, &long);
+    assert_eq!(rt().block_on(model.resize_context(1)).unwrap(), 512);
+    assert_eq!(
+        rt().block_on(model.resize_context(u32::MAX)).unwrap(),
+        loaded
+    );
+    // The long prompt was cached before the resizes: none of it is left.
+    let (grown, ran) = served(&model, &long);
+    assert_eq!(cached(&grown), 0, "the grown context starts empty");
+    assert_eq!(ran, u64::from(grown.usage().prompt_tokens));
+    assert_same_answer(&grown, &expected);
+}
+
+#[test]
+fn n_choices_read_the_prompt_once() {
+    let Some(model) = own("smoke") else { return };
+    let three = req(
+        &serde_json::json!({"messages": first_question(), "max_tokens": 8,
+                                        "temperature": 0, "n": 3})
+        .to_string(),
+    );
+
+    let (answer, ran) = served(&model, &three);
+
+    // The first choice reads the prompt; each later one only its last batch.
+    let prompt = answer.usage().prompt_tokens;
+    assert!(prompt > BATCH, "the prompt must span more than one batch");
+    assert_eq!(
+        ran,
+        u64::from(prompt + 2 * (prompt - whole_batches(prompt - 1)))
+    );
+    assert_eq!(
+        cached(&answer),
+        0,
+        "the request's prompt was read once, in full"
+    );
+    let one = req(
+        &serde_json::json!({"messages": first_question(), "max_tokens": 8,
+                                      "temperature": 0})
+        .to_string(),
+    );
+    let expected = fresh("smoke", &one);
+    for choice in 0..3 {
+        assert_eq!(answer.text(choice), expected.text(0), "choice {choice}");
+    }
+}
+
+#[test]
+fn a_hybrid_model_starts_every_prompt_afresh() {
+    // A hybrid model's recurrent state cannot be cut back to a shared start.
+    let Some(model) = own("lfm2") else { return };
+    let (a, b) = (chat(first_question()), chat(follow_up()));
+
+    served(&model, &a);
+    let (after, ran) = served(&model, &b);
+
+    assert_eq!(cached(&after), 0);
+    assert_eq!(ran, u64::from(after.usage().prompt_tokens));
+    assert_same_answer(&after, &fresh("lfm2", &b));
+}

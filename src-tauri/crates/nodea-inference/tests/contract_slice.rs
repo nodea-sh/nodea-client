@@ -55,6 +55,15 @@ fn long_request() -> nodea_inference::proto::ChatCompletionRequest {
     req(&json.to_string())
 }
 
+/// The shared whole model, without speculation: pool parts never draft, and
+/// a batch of draft rows can tip a near-tie, so the reference a pool is held
+/// to decodes one token per step, as the pool does.
+fn whole_model(name: &str) -> Option<std::sync::Arc<nodea_inference::Model>> {
+    let whole = model(name)?;
+    whole.set_speculation(false);
+    Some(whole)
+}
+
 /// Greedy generation must match the whole model token-for-token; at
 /// temperature 0 decoding is deterministic, so identical streamed text and
 /// completion counts witness identical tokens.
@@ -63,7 +72,9 @@ fn assert_matches_whole(
     parts: u32,
     req: &nodea_inference::proto::ChatCompletionRequest,
 ) {
-    let Some(whole) = model(name) else { return };
+    let Some(whole) = whole_model(name) else {
+        return;
+    };
     let Some(n_layer) = n_layer(name) else { return };
     assert!(
         n_layer >= parts,
@@ -139,7 +150,9 @@ fn assert_runner_matches_whole(
     req: &nodea_inference::proto::ChatCompletionRequest,
     runner: fn(&str, &[u32], &nodea_inference::proto::ChatCompletionRequest) -> support::Run,
 ) {
-    let Some(whole) = model(name) else { return };
+    let Some(whole) = whole_model(name) else {
+        return;
+    };
     let Some(n_layer) = n_layer(name) else { return };
     assert!(
         n_layer >= parts,
@@ -198,7 +211,9 @@ fn the_pooled_path_matches_on_a_long_prompt_with_a_middle() {
 #[test]
 fn the_pooled_tail_runs_the_same_sampler_chain() {
     let name = "tools";
-    let Some(whole) = model(name) else { return };
+    let Some(whole) = whole_model(name) else {
+        return;
+    };
     let Some(n_layer) = n_layer(name) else { return };
     let bounds = even_cuts(n_layer, 2);
 
@@ -285,7 +300,9 @@ fn the_relayed_pool_matches_on_a_long_prompt_with_a_middle() {
 #[test]
 fn the_relayed_tail_runs_the_same_sampler_chain() {
     let name = "tools";
-    let Some(whole) = model(name) else { return };
+    let Some(whole) = whole_model(name) else {
+        return;
+    };
     let Some(n_layer) = n_layer(name) else { return };
     let bounds = even_cuts(n_layer, 2);
 
@@ -386,7 +403,9 @@ fn ranges_take_the_right_role() {
 #[test]
 fn the_tail_runs_the_same_sampler_chain() {
     let name = "tools";
-    let Some(whole) = model(name) else { return };
+    let Some(whole) = whole_model(name) else {
+        return;
+    };
     let Some(n_layer) = n_layer(name) else { return };
     let bounds = even_cuts(n_layer, 2);
 
@@ -500,7 +519,9 @@ fn the_head_rejects_a_prompt_too_long_before_prefilling() {
 fn a_pool_reuses_its_parts_contexts_at_a_requested_size() {
     const REQUESTED: u32 = 8192;
     let name = "tools";
-    let Some(whole) = model(name) else { return };
+    let Some(whole) = whole_model(name) else {
+        return;
+    };
     let Some(n_layer) = n_layer(name) else { return };
     let bounds = even_cuts(n_layer, 2);
     let (long, short) = (long_request(), short_request());
