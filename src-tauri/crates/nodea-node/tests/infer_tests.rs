@@ -33,11 +33,17 @@ struct FakeGen {
     tokens: Vec<&'static str>,
     delay: Duration,
     saw_cancel: AtomicBool,
+    /// Requests the model runs at once; 0 means the default, one.
+    lanes: usize,
 }
 
 impl Generator for FakeGen {
     fn busy(&self, _model_ref: &str) -> bool {
         self.busy.load(Ordering::SeqCst)
+    }
+
+    fn lanes(&self, _model_ref: &str) -> usize {
+        self.lanes.max(1)
     }
 
     fn loaded_model_refs(&self) -> Vec<String> {
@@ -75,9 +81,9 @@ impl Generator for FakeGen {
                 usage: Some(GenerationUsage {
                     prompt_tokens: 3 * turns.len() as u32,
                     completion_tokens: self.tokens.len() as u32,
-                    cached_tokens: None,
-                    prompt_ms: None,
-                    decode_ms: None,
+                    cached_tokens: Some(2),
+                    prompt_ms: Some(30),
+                    decode_ms: Some(70),
                 }),
                 ..Default::default()
             })?;
@@ -244,6 +250,11 @@ async fn a_granted_request_streams_and_ends_with_a_receipt_both_sign() {
     assert!(last);
     assert_eq!((r.prompt_tokens, r.completion_tokens), (3, 3));
     assert_eq!(
+        (r.cached_tokens, r.prompt_ms, r.decode_ms),
+        (Some(2), Some(30), Some(70)),
+        "the engine's timings, signed with the rest"
+    );
+    assert_eq!(
         (
             r.request_id.as_str(),
             r.lease_id.as_str(),
@@ -403,6 +414,52 @@ async fn multi_model_the_busy_model_is_overloaded_while_the_other_serves() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_lanes_serves_that_many_direct_requests_at_once() {
+    let gen = FakeGen {
+        lanes: 2,
+        delay: Duration::from_millis(20),
+        ..tokens(&["a"; 50])
+    };
+    let w = Arc::new(world(gen));
+    let long = |id: &'static str| {
+        let w = w.clone();
+        tokio::spawn(async move {
+            let g = grant(&w, MODEL, LEASE);
+            ask(&w, g, ctx(id), &chat(), CancellationToken::new()).await
+        })
+    };
+    let (first, second) = (long("first"), long("second"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!first.is_finished() && !second.is_finished());
+
+    let (third, _, _) = ask(
+        &w,
+        grant(&w, MODEL, LEASE),
+        ctx("third"),
+        &chat(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(third.unwrap_err(), InferError::Busy, "both lanes are taken");
+
+    for served in [first, second] {
+        let (out, texts, last) = served.await.unwrap();
+        assert!(out.unwrap().is_some());
+        assert_eq!(texts.concat(), "a".repeat(50));
+        assert!(last);
+    }
+    let (again, _, _) = ask(
+        &w,
+        grant(&w, MODEL, LEASE),
+        ctx("again"),
+        &chat(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(again.unwrap().is_some(), "a lane is free again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replayed_request_id_is_refused() {
     let w = world(tokens(&["a"]));
     let g = grant(&w, MODEL, LEASE);
@@ -528,20 +585,27 @@ mod runtime {
         .await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_serving_runtime_answers_infer_and_reports_the_receipt() {
+    /// A runtime serving `gen` with its link up, a requester that can reach
+    /// it, and a grant for the requester.
+    struct Serving {
+        _rt: P2pRuntime,
+        key: Arc<DeviceKey>,
+        requester: PeerLinks,
+        requester_key: Arc<DeviceKey>,
+        grant: Vec<u8>,
+        _session: nodea_node::p2p::SessionGuard,
+    }
+
+    async fn serving(gen: FakeGen) -> (Serving, mpsc::Receiver<StreamEventsRequest>) {
         let (ca, grants) = (TestCa::new(), GrantKey::new());
         let key = Arc::new(DeviceKey::ephemeral());
         let rt = P2pRuntime::new(P, Some(key.clone()), options());
-        rt.serve_inference(
-            Arc::new(FakeGen {
-                tokens: vec!["hi"],
-                loaded: Mutex::new(Some(MODEL.into())),
-                ..Default::default()
-            }),
-            Arc::new(Generations::new()),
-        );
-        let (tx, mut rx) = mpsc::channel(1024);
+        gen.loaded
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| MODEL.into());
+        rt.serve_inference(Arc::new(gen), Arc::new(Generations::new()));
+        let (tx, rx) = mpsc::channel(1024);
         let _session = rt.session(tx).await;
         start_link(&rt).await;
         let (kid, spki_der) = grants.entry();
@@ -573,13 +637,25 @@ mod runtime {
             now + 60,
             &[("model", MODEL), ("lease", LEASE)],
         ));
+        let s = Serving {
+            _rt: rt,
+            key,
+            requester,
+            requester_key,
+            grant,
+            _session,
+        };
+        (s, rx)
+    }
+
+    async fn ask_runtime(s: &Serving, request_id: &str) -> (UsageReceipt, String) {
         let mut text = String::new();
         let got = infer::request(
-            &requester,
-            &requester_key,
+            &s.requester,
+            &s.requester_key,
             P,
-            grant,
-            ctx("req-1"),
+            s.grant.clone(),
+            ctx(request_id),
             &chat(),
             |t| text.push_str(&t.text),
             CancellationToken::new(),
@@ -587,12 +663,54 @@ mod runtime {
         .await
         .unwrap()
         .unwrap();
+        (got, text)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_serving_runtime_answers_infer_and_reports_the_receipt() {
+        let (s, mut rx) = serving(tokens(&["hi"])).await;
+        let (got, text) = ask_runtime(&s, "req-1").await;
         assert_eq!(text, "hi");
 
         let reported = receipts(&mut rx).await;
         assert_eq!(reported.len(), 1);
         assert_eq!(reported[0].request_id, got.request_id);
-        assert!(receipt::provider_signed(&reported[0], key.spki_der()));
+        assert!(receipt::provider_signed(&reported[0], s.key.spki_der()));
+    }
+
+    async fn direct_load(rx: &mut mpsc::Receiver<StreamEventsRequest>) -> Vec<(String, u32)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let m = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for DirectLoad")
+                .expect("outbox closed");
+            if let Some(Msg::DirectLoad(d)) = m.msg {
+                return d
+                    .models
+                    .into_iter()
+                    .map(|m| (m.model_ref, m.running))
+                    .collect();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_serving_runtime_reports_its_direct_requests_while_they_run_and_when_they_end() {
+        let (s, mut rx) = serving(FakeGen {
+            delay: Duration::from_millis(50),
+            ..tokens(&["a"; 20])
+        })
+        .await;
+        let s = Arc::new(s);
+        let running = tokio::spawn({
+            let s = s.clone();
+            async move { ask_runtime(&s, "long").await }
+        });
+        assert_eq!(direct_load(&mut rx).await, vec![(MODEL.to_string(), 1)]);
+        let (_, text) = running.await.unwrap();
+        assert_eq!(text, "a".repeat(20));
+        assert_eq!(direct_load(&mut rx).await, vec![], "none run now");
     }
 
     #[tokio::test(flavor = "multi_thread")]

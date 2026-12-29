@@ -318,6 +318,8 @@ message StreamEventsRequest {
     // endpoint's embeddings through nodea, to nodes with embeddings_v1.
     EmbeddingResult embedding_result = 24;
     LocalEmbeddingRequest local_embedding_request = 25;
+    // The infer/1 requests this device serves now, per model (P2P routing).
+    DirectLoad direct_load = 26;
     // Test only (Revision 3.1 of the base): sent only by a node started with
     // --p2p-test, accepted only with P2P_TEST_PURPOSES=1.
     P2PTestReport p2p_test_report = 99;
@@ -1003,6 +1005,27 @@ message UsageReceipt {
   optional int64 api_key_id = 9;       // gateway requests (reserved: no gateway yet)
   string provider_device_id = 10;      // whose key provider_sig is checked with
   string model_ref = 11;
+  // The provider's timings, as on Usage: of prompt_tokens, how many came from
+  // its prefix cache, and how long it read the prompt and generated the rest,
+  // in milliseconds. Unset from a provider that predates them. Signed with
+  // the rest; only the token counts are compared between the two copies.
+  optional uint32 cached_tokens = 12;
+  optional uint32 prompt_ms = 13;
+  optional uint32 decode_ms = 14;
+}
+
+// Node -> backend: the infer/1 requests this device is serving now, per
+// model, sent when the counts change and again every 30 s while any run. A
+// model's lanes are shared with the requests nodea dispatches, so nodea counts
+// both when it routes or ranks a lease. A model left out serves none; a node
+// that predates it never sends one, and nodea counts only its own.
+message DirectLoad {
+  repeated ModelLoad models = 1;
+}
+
+message ModelLoad {
+  string model_ref = 1;
+  uint32 running = 2;
 }
 
 // In StreamHeader.context of an infer/1 stream (§4.2).
