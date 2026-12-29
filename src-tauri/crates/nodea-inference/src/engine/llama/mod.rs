@@ -1,6 +1,7 @@
 //! The llama.cpp engine, through `llama-cpp-4`.
 
 mod chat;
+mod checkpoints;
 mod context;
 mod context_fit;
 mod decoder;
