@@ -2,31 +2,31 @@ name: Packaging
 
 # Builds the installers and packages for managed deployment unsigned, from
 # the same scripts and configuration as the release, and checks what is in
-# them. Nothing is published: the packages are this run's artifacts. The
-# release workflow builds them again from the release tag and signs them
-# when its secrets are set.
+# them. Nothing is published: the packages are this run's artifacts, kept 7
+# days. The release workflow builds them again from the release tag and signs
+# them when its secrets are set.
+#
+# Opt-in: it builds the whole app on three platforms and the headless node
+# twice (the CUDA build takes over an hour). Runs on a manual dispatch, or on
+# a pull request labelled `packaging` (on every push while the label is on).
 on:
+  workflow_dispatch:
   pull_request:
-    paths:
-      - 'packaging/**'
-      - 'src-tauri/tauri.conf.json'
-      - 'src-tauri/windows/**'
-      - 'src-tauri/Cargo.toml'
-      - 'src-tauri/Cargo.lock'
-      - 'src-tauri/src/login_launch.rs'
-      - 'src-tauri/crates/nodea-node/**'
-      - 'src-tauri/crates/nodea-inference/Cargo.toml'
-      - '.github/workflows/packaging.yml'
+    types: [labeled, synchronize, opened, reopened]
 
 permissions:
   contents: read
 
+# Whether this event builds anything is part of the group, so a pull request
+# event that builds nothing (no label, or another label added) never cancels
+# a build in progress.
 concurrency:
-  group: packaging-${{ github.ref }}
+  group: packaging-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging')) }}
   cancel-in-progress: true
 
 jobs:
   macos-pkg:
+    if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging'))
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +86,7 @@ jobs:
           retention-days: 7
 
   windows-msi:
+    if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging'))
     runs-on: windows-latest
     env:
       # As in release.yml: the image's STL refuses its own libclang's version.
@@ -144,6 +145,7 @@ jobs:
           retention-days: 7
 
   linux-desktop:
+    if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging'))
     runs-on: ubuntu-latest
     # The release's base, so the packages link the same system libraries.
     container: ubuntu:22.04
@@ -209,6 +211,7 @@ jobs:
 
   headless:
     name: headless (${{ matrix.gpu }})
+    if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging'))
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     strategy:
@@ -276,8 +279,8 @@ jobs:
   # On the runner itself, which runs systemd (a container does not).
   headless-deb:
     needs: headless
-    # The CUDA build has no bearing on the package.
-    if: ${{ !cancelled() }}
+    # The CUDA build has no bearing on the package; skipped with the rest.
+    if: ${{ !cancelled() && needs.headless.result != 'skipped' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
