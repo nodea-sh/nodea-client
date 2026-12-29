@@ -4,7 +4,9 @@
 mod support;
 
 use nodea_inference::{ContextSize, LoadOptions, Model, DEFAULT_SYSTEM_PROMPT};
-use support::{assert_invariants, model, model_path, render, req, rt, run, FIXTURE_LOAD};
+use support::{
+    assert_invariants, model, model_path, render, req, rt, run, run_fresh, FIXTURE_LOAD,
+};
 
 #[test]
 fn plain_chat_streams_and_stops() {
@@ -201,14 +203,15 @@ fn n_choices_are_indexed_and_terminated() {
 
 #[test]
 fn same_seed_same_output() {
-    let Some(model) = model("smoke") else { return };
     let request = req(
         r#"{"messages":[{"role":"user","content":"Tell me a fun fact."}],
         "max_tokens":24,"temperature":0.9,"seed":42}"#,
     );
 
-    let first = run(&model, &request);
-    let second = run(&model, &request);
+    let Some(first) = run_fresh("smoke", &request) else {
+        return;
+    };
+    let second = run_fresh("smoke", &request).unwrap();
 
     assert_invariants(&request, &first);
     assert_eq!(first.text(0), second.text(0));

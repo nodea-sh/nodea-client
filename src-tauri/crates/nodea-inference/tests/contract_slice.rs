@@ -20,10 +20,10 @@ use nodea_inference::slice::{
     run_head, run_middle, LayerRange, ModelSlice, SliceError, StageEmit, StageInput, StageLink,
     StageRole,
 };
-use nodea_inference::{ContextSize, LoadOptions};
+use nodea_inference::{ContextSize, LoadOptions, Model};
 use support::{
     assert_invariants, even_cuts, load_slices, model, model_path, n_layer, pooled_run, relayed_run,
-    relayed_run_limited, relayed_run_on, req, rt, run, split_run, FIXTURE_LOAD,
+    relayed_run_limited, relayed_run_on, req, rt, run, split_run, Run, FIXTURE_LOAD,
 };
 
 /// The models the suite can split, with the arch each reports. `smoke` (llama),
@@ -55,13 +55,15 @@ fn long_request() -> nodea_inference::proto::ChatCompletionRequest {
     req(&json.to_string())
 }
 
-/// The shared whole model, without speculation: pool parts never draft, and
-/// a batch of draft rows can tip a near-tie, so the reference a pool is held
-/// to decodes one token per step, as the pool does.
-fn whole_model(name: &str) -> Option<std::sync::Arc<nodea_inference::Model>> {
-    let whole = model(name)?;
+/// `req` on a whole model with an empty cache, as pool parts start: what an
+/// earlier request leaves there may change a close word. Without speculation:
+/// pool parts never draft, and a batch of draft rows can tip a near-tie, so the
+/// reference a pool is held to decodes one token per step, as the pool does.
+fn whole_model_run(name: &str, req: &nodea_inference::proto::ChatCompletionRequest) -> Run {
+    let path = model_path(name).unwrap();
+    let whole = rt().block_on(Model::load(&path, FIXTURE_LOAD)).unwrap();
     whole.set_speculation(false);
-    Some(whole)
+    run(&whole, req)
 }
 
 /// Greedy generation must match the whole model token-for-token; at
@@ -72,7 +74,7 @@ fn assert_matches_whole(
     parts: u32,
     req: &nodea_inference::proto::ChatCompletionRequest,
 ) {
-    let Some(whole) = whole_model(name) else {
+    let Some(whole) = model(name) else {
         return;
     };
     let Some(n_layer) = n_layer(name) else { return };
@@ -82,7 +84,7 @@ fn assert_matches_whole(
     );
     let bounds = even_cuts(n_layer, parts);
 
-    let whole_run = run(&whole, req);
+    let whole_run = whole_model_run(name, req);
     assert_invariants(req, &whole_run);
 
     let split = split_run(&whole, name, &bounds, req);
@@ -150,9 +152,6 @@ fn assert_runner_matches_whole(
     req: &nodea_inference::proto::ChatCompletionRequest,
     runner: fn(&str, &[u32], &nodea_inference::proto::ChatCompletionRequest) -> support::Run,
 ) {
-    let Some(whole) = whole_model(name) else {
-        return;
-    };
     let Some(n_layer) = n_layer(name) else { return };
     assert!(
         n_layer >= parts,
@@ -160,7 +159,7 @@ fn assert_runner_matches_whole(
     );
     let bounds = even_cuts(n_layer, parts);
 
-    let whole_run = run(&whole, req);
+    let whole_run = whole_model_run(name, req);
     assert_invariants(req, &whole_run);
 
     let pooled = runner(name, &bounds, req);
@@ -211,15 +210,12 @@ fn the_pooled_path_matches_on_a_long_prompt_with_a_middle() {
 #[test]
 fn the_pooled_tail_runs_the_same_sampler_chain() {
     let name = "tools";
-    let Some(whole) = whole_model(name) else {
-        return;
-    };
     let Some(n_layer) = n_layer(name) else { return };
     let bounds = even_cuts(n_layer, 2);
 
     let logprobs_req = req(r#"{"messages":[{"role":"user","content":"Count: one two"}],
         "max_tokens":8,"temperature":0,"logprobs":true,"top_logprobs":3}"#);
-    let whole_run = run(&whole, &logprobs_req);
+    let whole_run = whole_model_run(name, &logprobs_req);
     let pooled = pooled_run(name, &bounds, &logprobs_req);
     assert_invariants(&logprobs_req, &pooled);
     assert_eq!(
@@ -232,7 +228,7 @@ fn the_pooled_tail_runs_the_same_sampler_chain() {
         r#"{"messages":[{"role":"user","content":"Say: alpha beta gamma delta"}],
         "max_tokens":32,"temperature":0,"stop":["gamma"]}"#,
     );
-    let whole_run = run(&whole, &stop_req);
+    let whole_run = whole_model_run(name, &stop_req);
     let pooled = pooled_run(name, &bounds, &stop_req);
     assert_invariants(&stop_req, &pooled);
     assert_eq!(pooled.text(0), whole_run.text(0), "pooled stop diverged");
@@ -241,7 +237,7 @@ fn the_pooled_tail_runs_the_same_sampler_chain() {
         r#"{"messages":[{"role":"user","content":"Give a JSON object with a name."}],
         "max_tokens":40,"temperature":0,"response_format":{"type":"json_object"}}"#,
     );
-    let whole_run = run(&whole, &json_req);
+    let whole_run = whole_model_run(name, &json_req);
     let pooled = pooled_run(name, &bounds, &json_req);
     assert_invariants(&json_req, &pooled);
     assert_eq!(
@@ -300,9 +296,6 @@ fn the_relayed_pool_matches_on_a_long_prompt_with_a_middle() {
 #[test]
 fn the_relayed_tail_runs_the_same_sampler_chain() {
     let name = "tools";
-    let Some(whole) = whole_model(name) else {
-        return;
-    };
     let Some(n_layer) = n_layer(name) else { return };
     let bounds = even_cuts(n_layer, 2);
 
@@ -315,7 +308,7 @@ fn the_relayed_tail_runs_the_same_sampler_chain() {
         "max_tokens":40,"temperature":0,"response_format":{"type":"json_object"}}"#,
     ] {
         let request = req(body);
-        let whole_run = run(&whole, &request);
+        let whole_run = whole_model_run(name, &request);
         let relayed = relayed_run(name, &bounds, &request);
         assert_invariants(&request, &relayed);
         assert_eq!(
@@ -403,7 +396,7 @@ fn ranges_take_the_right_role() {
 #[test]
 fn the_tail_runs_the_same_sampler_chain() {
     let name = "tools";
-    let Some(whole) = whole_model(name) else {
+    let Some(whole) = model(name) else {
         return;
     };
     let Some(n_layer) = n_layer(name) else { return };
@@ -412,7 +405,7 @@ fn the_tail_runs_the_same_sampler_chain() {
     // logprobs: the split must carry them, with the same shape, on a greedy run.
     let logprobs_req = req(r#"{"messages":[{"role":"user","content":"Count: one two"}],
         "max_tokens":8,"temperature":0,"logprobs":true,"top_logprobs":3}"#);
-    let whole_run = run(&whole, &logprobs_req);
+    let whole_run = whole_model_run(name, &logprobs_req);
     let split = split_run(&whole, name, &bounds, &logprobs_req);
     assert_invariants(&logprobs_req, &split);
     assert_eq!(split.text(0), whole_run.text(0), "logprobs run diverged");
@@ -422,7 +415,7 @@ fn the_tail_runs_the_same_sampler_chain() {
         r#"{"messages":[{"role":"user","content":"Say: alpha beta gamma delta"}],
         "max_tokens":32,"temperature":0,"stop":["gamma"]}"#,
     );
-    let whole_run = run(&whole, &stop_req);
+    let whole_run = whole_model_run(name, &stop_req);
     let split = split_run(&whole, name, &bounds, &stop_req);
     assert_invariants(&stop_req, &split);
     assert_eq!(
@@ -436,7 +429,7 @@ fn the_tail_runs_the_same_sampler_chain() {
         r#"{"messages":[{"role":"user","content":"Give a JSON object with a name."}],
         "max_tokens":40,"temperature":0,"response_format":{"type":"json_object"}}"#,
     );
-    let whole_run = run(&whole, &json_req);
+    let whole_run = whole_model_run(name, &json_req);
     let split = split_run(&whole, name, &bounds, &json_req);
     assert_invariants(&json_req, &split);
     assert_eq!(
@@ -519,14 +512,11 @@ fn the_head_rejects_a_prompt_too_long_before_prefilling() {
 fn a_pool_reuses_its_parts_contexts_at_a_requested_size() {
     const REQUESTED: u32 = 8192;
     let name = "tools";
-    let Some(whole) = whole_model(name) else {
-        return;
-    };
     let Some(n_layer) = n_layer(name) else { return };
     let bounds = even_cuts(n_layer, 2);
     let (long, short) = (long_request(), short_request());
-    let whole_long = run(&whole, &long);
-    let whole_short = run(&whole, &short);
+    let whole_long = whole_model_run(name, &long);
+    let whole_short = whole_model_run(name, &short);
 
     let _serialised = support::generation_lock();
     let slices = load_slices(

@@ -98,10 +98,43 @@ fn a_model_reports_its_lanes() {
     assert_eq!(model.lanes(), 1);
 }
 
+/// Empty every lane's cache: a cancelled request leaves nothing behind, and
+/// these hold all the lanes at once.
+fn empty_caches(model: &Model) {
+    let n = model.lanes() as usize;
+    let reqs: Vec<_> = (0..n)
+        .map(|i| {
+            req(&format!(
+                r#"{{"messages":[{{"role":"user","content":"Count from {i}."}}],"max_tokens":400,"temperature":0,"include_reasoning":true,"logit_bias":{{"0":-100,"2":-100}}}}"#
+            ))
+        })
+        .collect();
+    let cancels = fresh(n);
+    let started = Mutex::new(std::collections::HashSet::new());
+    let runs = run_concurrently(model, &reqs, &cancels, |i, _| {
+        let mut started = started.lock().unwrap();
+        started.insert(i);
+        if started.len() == n {
+            cancels.iter().for_each(CancellationToken::cancel);
+        }
+    });
+    for run in runs {
+        assert_eq!(run.outcome, Ok(GenerationOutcome::Cancelled));
+    }
+}
+
+/// `req` alone on `model`, with nothing cached.
+fn answer_alone(model: &Model, req: &ChatCompletionRequest) -> String {
+    empty_caches(model);
+    let answer = run(model, req);
+    assert_eq!(cached(&answer), 0);
+    answer.text(0)
+}
+
 /// Task 4.8 (Q2): requests that run together share each decode batch, which
 /// groups the arithmetic differently, so a greedy answer may take another
 /// close word partway through (accepted). Each is still a whole answer; a
-/// request alone answers exactly as before.
+/// request alone, with nothing cached, answers exactly as before.
 #[test]
 fn concurrent_greedy_answers_are_whole_and_alone_ones_unchanged() {
     for name in ["smoke", "tools"] {
@@ -109,7 +142,7 @@ fn concurrent_greedy_answers_are_whole_and_alone_ones_unchanged() {
             continue;
         };
         let reqs = questions();
-        let alone: Vec<String> = reqs.iter().map(|r| run(&model, r).text(0)).collect();
+        let alone: Vec<String> = reqs.iter().map(|r| answer_alone(&model, r)).collect();
 
         let (together, _) = run_recording(&model, &reqs);
 
@@ -124,7 +157,7 @@ fn concurrent_greedy_answers_are_whole_and_alone_ones_unchanged() {
         }
         eprintln!("{name}: {differ} of {} answers differ together", reqs.len());
 
-        let again: Vec<String> = reqs.iter().map(|r| run(&model, r).text(0)).collect();
+        let again: Vec<String> = reqs.iter().map(|r| answer_alone(&model, r)).collect();
         assert_eq!(again, alone, "{name}: a request alone changed");
     }
 }
@@ -297,6 +330,47 @@ fn each_lane_keeps_its_own_conversation() {
             "a second turn reused {:?} tokens",
             run.usage().cached_tokens
         );
+    }
+}
+
+/// Every prompt starts with the same few template tokens. That much in
+/// common must not give a new conversation another one's lane.
+#[test]
+fn a_new_conversation_leaves_the_others_their_caches() {
+    let Some(model) = load("smoke", 2) else {
+        return;
+    };
+    let a = req(&format!(
+        r#"{{"messages":[{{"role":"user","content":"{}"}}],"max_tokens":8,"temperature":0}}"#,
+        "Ships cross the sea. ".repeat(20)
+    ));
+
+    let a1 = run(&model, &a);
+    let b = words(200, 4);
+    assert_invariants(&b, &run(&model, &b));
+    let a2 = run(&model, &second_turn(&a, &a1.text(0)));
+
+    assert!(
+        cached(&a2) >= a1.usage().prompt_tokens,
+        "the second turn reused {} of {} tokens",
+        cached(&a2),
+        a1.usage().prompt_tokens
+    );
+}
+
+/// Nor may it make a request wait for, or share, another one's prompt.
+#[test]
+fn unrelated_requests_sent_together_share_nothing() {
+    let Some(model) = load("smoke", 2) else {
+        return;
+    };
+    let reqs = vec![words(1200, 24), question("the sea", 8)];
+
+    let (runs, _) = run_recording(&model, &reqs);
+
+    for (req, run) in reqs.iter().zip(&runs) {
+        assert_invariants(req, run);
+        assert_eq!(cached(run), 0);
     }
 }
 

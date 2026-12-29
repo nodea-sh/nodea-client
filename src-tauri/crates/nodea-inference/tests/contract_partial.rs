@@ -24,7 +24,7 @@ use nodea_inference::proto::GeneratedText;
 use nodea_inference::slice::{LayerRange, ModelSlice};
 use nodea_inference::{request, wire, Model};
 use std::path::{Path, PathBuf};
-use support::{even_cuts, model, model_path, n_layer, req, rt, run, FIXTURE_LOAD};
+use support::{even_cuts, model, model_path, n_layer, req, rt, run_fresh, FIXTURE_LOAD};
 use tokio_util::sync::CancellationToken;
 
 const SPLITTABLE: &[&str] = &["smoke", "tools", "lfm2", "gemma3"];
@@ -130,7 +130,7 @@ fn physical_partials_match_the_whole_model() {
         assert_out_of_range_absent(&tail, mid, n, n);
 
         let req = short_request();
-        let whole_run = run(&whole, &req);
+        let whole_run = run_fresh(name, &req).unwrap();
         let split = split_run_physical(&whole, &[(head, 0, mid), (tail, mid, n)], &req);
 
         assert_eq!(
@@ -186,7 +186,7 @@ fn physical_three_way_split_with_a_middle_matches() {
         }
 
         let req = short_request();
-        let whole_run = run(&whole, &req);
+        let whole_run = run_fresh(name, &req).unwrap();
         let split = split_run_physical(&whole, &paths, &req);
         assert_eq!(
             text(&split, 0),

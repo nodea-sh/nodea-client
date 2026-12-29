@@ -43,6 +43,7 @@ uses only the crate's public API.
 | `agent_replay` | a coding agent's session: ~6k-token system prompt and tools, then 8 turns of growing history (tool call, tool result, user message); TTFT per turn and in total | Gap 2 (prefix cache): turns 2-8 TTFT should drop, turn 1 stay `~` |
 | `concurrent_1`, `concurrent_4`, `concurrent_8` | 1, 4 or 8 requests at once | Gap 1 (batching): TTFT p95 and wall s down, output tok/s up |
 | `decode_drop` | only when named: decode tok/s around token 100 and token 8,000 of one 8,192-token reply. Needs `--n-ctx` above 8,192; if the model stops early, ban its end tokens with `--end-tokens ID,ID` | per-token cost that grows with the reply |
+| `kept_caches` | only when named: three ~6k-token conversations, each kept on a lane, then `concurrent_1`'s request alone (turn 4). Needs `--n-ctx 32768` for four lanes. Run `--scenarios concurrent_1,kept_caches --reasoning` with `nodea-bench` and compare turn 4's first update with `concurrent_1`'s | what kept conversations cost a lone request |
 | `(load)` row | model load seconds | Gap 3 |
 
 ## 3. Run
@@ -79,7 +80,8 @@ Useful flags: `--rounds N` (default 3), `--repeats N` (default 3),
     under greedy).
   - `CHANGED`: the branch changed what the model says. That is a bug unless the
     change was meant to alter output (for example Gap 5 sampling defaults, a
-    template fix or a llama-cpp-4 bump). Investigate with
+    template fix or a llama-cpp-4 bump). Reusing the prefix cache up to another
+    token can also change a word in a follow-up turn, which is accepted. Investigate with
     `make infer MODEL=tools REQ=...` on both sides before reporting.
   - `vary between runs`: a side is not deterministic with itself (for example
     concurrent requests on GPU), so a difference proves nothing.

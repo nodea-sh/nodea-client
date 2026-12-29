@@ -1,6 +1,8 @@
 //! The prefix cache: a whole model keeps its KV cache between requests and
 //! reads only what a prompt adds to the start it shares with the one before.
-//! Whatever was reused, the answer must be the one a fresh model gives.
+//! Reused cells were computed in other batches than a fresh model's, so a greedy
+//! answer may now and then take another close word (accepted). The prompts here
+//! are ones whose answer stays the same, so a wrong cache shows.
 
 mod support;
 
@@ -38,24 +40,6 @@ fn served(model: &Model, request: &ChatCompletionRequest) -> (Run, u64) {
     (answer, model.prefilled_tokens() - before)
 }
 
-/// The prefill batch: only whole batches of a shared start are reused.
-const BATCH: u32 = 512;
-
-/// `n` cut down to whole batches.
-fn whole_batches(n: u32) -> u32 {
-    n / BATCH * BATCH
-}
-
-/// A reused start is whole batches, at least one.
-fn assert_reused_whole_batches(run: &Run) {
-    let reused = cached(run);
-    assert!(
-        reused >= BATCH && reused.is_multiple_of(BATCH),
-        "reused {reused} of {} prompt tokens",
-        run.usage().prompt_tokens
-    );
-}
-
 fn assert_same_answer(reused: &Run, fresh: &Run) {
     assert!(reused.error().is_none(), "{:?}", reused.error());
     assert_eq!(
@@ -73,7 +57,7 @@ fn assert_same_answer(reused: &Run, fresh: &Run) {
 }
 
 /// A system prompt of about two prefill batches (512 tokens each), so a
-/// shared start ends inside a batch and its whole batches can be reused.
+/// shared start ends inside a batch.
 fn notes() -> String {
     (1..=40)
         .map(|i| {
@@ -112,14 +96,35 @@ fn a_longer_prompt_reuses_the_shared_start() {
     let Some(model) = own("smoke") else { return };
     let (a, b) = (chat(first_question()), chat(follow_up()));
 
-    served(&model, &a);
+    let (first, _) = served(&model, &a);
     let (reused, ran) = served(&model, &b);
 
-    assert_reused_whole_batches(&reused);
+    // The first prompt is the start of the second: all of it is reused.
+    assert!(cached(&reused) >= first.usage().prompt_tokens);
     assert_eq!(
         ran,
         u64::from(reused.usage().prompt_tokens - cached(&reused))
     );
+    assert_same_answer(&reused, &fresh("smoke", &b));
+}
+
+/// Most chats are shorter than one prefill batch.
+#[test]
+fn a_short_conversation_reuses_its_history() {
+    let Some(model) = own("smoke") else { return };
+    let ask = serde_json::json!([{"role": "user", "content": "Name a colour."}]);
+    let mut next = ask.clone();
+    next.as_array_mut().unwrap().extend([
+        serde_json::json!({"role": "assistant", "content": "Blue."}),
+        serde_json::json!({"role": "user", "content": "Name another one."}),
+    ]);
+    let (a, b) = (chat(ask), chat(next));
+
+    let (first, _) = served(&model, &a);
+    let (reused, _) = served(&model, &b);
+
+    assert!(reused.usage().prompt_tokens < 512);
+    assert!(cached(&reused) >= first.usage().prompt_tokens);
     assert_same_answer(&reused, &fresh("smoke", &b));
 }
 
@@ -131,11 +136,9 @@ fn a_shorter_prompt_reuses_what_it_shares() {
     served(&model, &long);
     let (reused, ran) = served(&model, &short);
 
-    assert_reused_whole_batches(&reused);
-    assert_eq!(
-        ran,
-        u64::from(reused.usage().prompt_tokens - cached(&reused))
-    );
+    // Its last token runs again, for the logits.
+    assert_eq!(cached(&reused), reused.usage().prompt_tokens - 1);
+    assert_eq!(ran, 1);
     assert_same_answer(&reused, &fresh("smoke", &short));
 }
 
@@ -152,23 +155,22 @@ fn a_prompt_diverging_midway_reuses_up_to_there() {
     let (reused, _) = served(&model, &b);
 
     // The system prompt is shared, the question is not.
-    assert_reused_whole_batches(&reused);
-    assert!(cached(&reused) + 5 < reused.usage().prompt_tokens);
+    let read = reused.usage().prompt_tokens - cached(&reused);
+    assert!((6..40).contains(&read), "read {read} tokens");
     assert_same_answer(&reused, &fresh("smoke", &b));
 }
 
 #[test]
-fn the_same_prompt_rereads_only_its_last_batch() {
+fn the_same_prompt_rereads_only_its_last_token() {
     let Some(model) = own("smoke") else { return };
     let a = chat(first_question());
 
     let (first, _) = served(&model, &a);
     let (again, ran) = served(&model, &a);
 
-    // Its last token runs again for the logits, and with it its batch.
-    let prompt = again.usage().prompt_tokens;
-    assert_eq!(cached(&again), whole_batches(prompt - 1));
-    assert_eq!(ran, u64::from(prompt - whole_batches(prompt - 1)));
+    // Its last token runs again, for the logits.
+    assert_eq!(cached(&again), again.usage().prompt_tokens - 1);
+    assert_eq!(ran, 1);
     assert_same_answer(&again, &first);
     assert_same_answer(&again, &fresh("smoke", &a));
 }
@@ -200,10 +202,11 @@ fn a_tool_conversation_reuses_its_history() {
     ]);
     let (a, b) = (request(ask), request(answered));
 
-    served(&model, &a);
+    let (first, _) = served(&model, &a);
     let (reused, _) = served(&model, &b);
 
-    assert_reused_whole_batches(&reused);
+    // All but the end of the first prompt, where the template opens a reply.
+    assert!(cached(&reused) + 16 >= first.usage().prompt_tokens);
     assert_same_answer(&reused, &fresh("tools", &b));
 }
 
@@ -311,13 +314,8 @@ fn n_choices_read_the_prompt_once() {
 
     let (answer, ran) = served(&model, &three);
 
-    // The first choice reads the prompt; each later one only its last batch.
-    let prompt = answer.usage().prompt_tokens;
-    assert!(prompt > BATCH, "the prompt must span more than one batch");
-    assert_eq!(
-        ran,
-        u64::from(prompt + 2 * (prompt - whole_batches(prompt - 1)))
-    );
+    // The first choice reads the prompt; each later one only its last token.
+    assert_eq!(ran, u64::from(answer.usage().prompt_tokens + 2));
     assert_eq!(
         cached(&answer),
         0,

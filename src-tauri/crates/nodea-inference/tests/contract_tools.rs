@@ -6,7 +6,7 @@
 
 mod support;
 
-use support::{assert_invariants, model, req, run};
+use support::{assert_invariants, model, req, run, run_fresh};
 
 const WEATHER_TOOL: &str = r#"{"type":"function","function":{"name":"get_weather",
     "description":"Get the current weather for a city",
@@ -99,7 +99,6 @@ fn tool_calls_stream_in_pieces_that_join_up() {
 
 #[test]
 fn tool_call_deltas_leave_the_answer_alone() {
-    let Some(model) = model("tools") else { return };
     let ask = |deltas: bool| {
         req(&format!(
             r#"{{"messages":[{{"role":"user","content":"What is the weather in Oslo? /no_think"}}],
@@ -108,8 +107,10 @@ fn tool_call_deltas_leave_the_answer_alone() {
     };
     let (with, without) = (ask(true), ask(false));
 
-    let streamed = run(&model, &with);
-    let whole = run(&model, &without);
+    let Some(streamed) = run_fresh("tools", &with) else {
+        return;
+    };
+    let whole = run_fresh("tools", &without).unwrap();
 
     assert_invariants(&with, &streamed);
     assert_invariants(&without, &whole);
@@ -214,7 +215,6 @@ fn reasoning_is_not_forwarded() {
 
 #[test]
 fn reasoning_is_sent_apart_when_asked() {
-    let Some(model) = model("tools") else { return };
     let ask = |include: bool| {
         req(&format!(
             r#"{{"messages":[{{"role":"user","content":"What is 17 + 25?"}}],
@@ -223,8 +223,10 @@ fn reasoning_is_sent_apart_when_asked() {
     };
     let (with, without) = (ask(true), ask(false));
 
-    let shown = run(&model, &with);
-    let hidden = run(&model, &without);
+    let Some(shown) = run_fresh("tools", &with) else {
+        return;
+    };
+    let hidden = run_fresh("tools", &without).unwrap();
 
     assert_invariants(&with, &shown);
     assert_invariants(&without, &hidden);
@@ -299,7 +301,6 @@ fn the_reasoning_end_tag_only_closes_an_open_block() {
 
 #[test]
 fn asking_for_reasoning_leaves_a_plain_model_alone() {
-    let Some(model) = model("smoke") else { return };
     let ask = |include: bool| {
         req(&format!(
             r#"{{"messages":[{{"role":"user","content":"Name three colours."}}],
@@ -308,8 +309,10 @@ fn asking_for_reasoning_leaves_a_plain_model_alone() {
     };
     let (with, without) = (ask(true), ask(false));
 
-    let shown = run(&model, &with);
-    let hidden = run(&model, &without);
+    let Some(shown) = run_fresh("smoke", &with) else {
+        return;
+    };
+    let hidden = run_fresh("smoke", &without).unwrap();
 
     assert_invariants(&with, &shown);
     assert_eq!(shown.text(0), hidden.text(0));

@@ -49,9 +49,9 @@ METRICS = {
 }
 # The raw-speed scenarios report their rate; the rest of their row is noise.
 RAW_SPEED = {"prefill_tps", "decode_tps"}
-# Scenarios whose requests are the turns of one conversation: each turn's time
-# to first update gets its own row, and their sum one more.
-PER_TURN = {"agent_replay"}
+# Scenarios whose requests run one after another and differ in kind: each turn's
+# time to first update gets its own row, and their sum one more.
+PER_TURN = {"agent_replay", "kept_caches"}
 
 
 class BenchError(Exception):

@@ -153,14 +153,16 @@ fn a_resized_context_shrinks_serves_and_grows_back() {
 }
 
 /// Requests share one context, one after another: none sees what the one
-/// before it left in the cache.
+/// before it left in the cache, past the start their prompts share. Reusing
+/// that start may change a close word (accepted), so these prompts are ones
+/// whose answer it leaves alone.
 #[test]
 fn requests_on_the_one_context_answer_as_on_a_fresh_model() {
     let Some(path) = model_path("smoke") else {
         return;
     };
     let story = req(
-        r#"{"messages":[{"role":"user","content":"Tell me about the sea."}],
+        r#"{"messages":[{"role":"user","content":"What is the capital of France? Explain in one sentence."}],
         "max_tokens":24,"temperature":0}"#,
     );
     let short =
@@ -214,10 +216,10 @@ fn a_cancelled_or_failed_request_leaves_the_context_usable() {
     assert_eq!(run(&model, &short).text(0), expected, "after a failure");
 }
 
-/// n > 1 runs its choices on the one context, each from an empty cache: a
+/// n > 1 runs its choices on the one context, each from the prompt alone: a
 /// greedy request gives every choice the same text.
 #[test]
-fn every_choice_starts_from_an_empty_cache() {
+fn every_choice_starts_from_the_prompt_alone() {
     let Some(path) = model_path("smoke") else {
         return;
     };

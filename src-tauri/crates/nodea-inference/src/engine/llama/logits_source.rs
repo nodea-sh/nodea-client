@@ -66,25 +66,23 @@ pub(super) fn prefix_reusable(model: &llama_cpp_4::model::LlamaModel) -> bool {
     !model.is_recurrent() && !model.is_hybrid()
 }
 
-/// How much of `cached` `prompt` can reuse: their common start, short of the
-/// prompt's last token and within the first `whole_batches` tokens, cut down
-/// to whole batches.
-pub(super) fn reusable_prefix(
-    cached: &[LlamaToken],
-    whole_batches: usize,
-    prompt: &[LlamaToken],
-) -> usize {
+/// How many of `cached`'s tokens `prompt` can reuse: their common start,
+/// short of the prompt's last token, which runs again for its logits.
+pub(super) fn reusable_prefix(cached: &[LlamaToken], prompt: &[LlamaToken]) -> usize {
     let common = cached
         .iter()
         .zip(prompt)
         .take_while(|(a, b)| a == b)
         .count();
+    common.min(prompt.len().saturating_sub(1))
+}
+
+/// `reusable_prefix` in whole prefill batches: what is worth sharing with a
+/// running request, or waiting for. Any two prompts of a model share the few
+/// tokens its template starts with.
+pub(super) fn shareable_prefix(held: &[LlamaToken], prompt: &[LlamaToken]) -> usize {
     let batch = N_BATCH as usize;
-    common
-        .min(prompt.len().saturating_sub(1))
-        .min(whole_batches)
-        / batch
-        * batch
+    reusable_prefix(held, prompt) / batch * batch
 }
 
 /// A head, zero or more middles, and a tail: the stage chain behind a pooled
@@ -192,7 +190,7 @@ impl Logits for SplitModel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{prefix_reusable, reusable_prefix, N_BATCH};
+    use super::{prefix_reusable, reusable_prefix, shareable_prefix, N_BATCH};
     use llama_cpp_4::model::params::LlamaModelParams;
     use llama_cpp_4::model::LlamaModel;
     use llama_cpp_4::token::LlamaToken;
@@ -202,40 +200,31 @@ mod tests {
     }
 
     #[test]
-    fn only_whole_batches_of_the_shared_start_are_kept() {
+    fn the_shared_start_is_kept_short_of_the_last_token() {
+        let cached = tokens(&[1, 2, 3, 4]);
+        // Diverging after two tokens keeps those two.
+        assert_eq!(reusable_prefix(&cached, &tokens(&[1, 2, 9, 4])), 2);
+        // Longer than the cache: all of the cache.
+        assert_eq!(reusable_prefix(&cached, &tokens(&[1, 2, 3, 4, 5])), 4);
+        // The same prompt, or a shorter one: all but its last token.
+        assert_eq!(reusable_prefix(&cached, &cached), 3);
+        assert_eq!(reusable_prefix(&cached, &tokens(&[1, 2])), 1);
+        assert_eq!(reusable_prefix(&cached, &tokens(&[9, 2])), 0);
+        assert_eq!(reusable_prefix(&[], &tokens(&[1])), 0);
+    }
+
+    #[test]
+    fn only_whole_batches_are_shared_with_a_running_request() {
         let b = N_BATCH as i32;
-        let cached: Vec<i32> = (0..3 * b + 100).collect();
-        let whole = 3 * b as usize;
-        let prompt = |ids: std::ops::Range<i32>, then: &[i32]| {
-            let mut ids: Vec<i32> = ids.collect();
-            ids.extend_from_slice(then);
+        let held = tokens(&(0..3 * b).collect::<Vec<_>>());
+        let prompt = |shared: i32| {
+            let mut ids: Vec<i32> = (0..shared).collect();
+            ids.push(-1);
             tokens(&ids)
         };
-        let cached = tokens(&cached);
-        // Diverging after 2.5 batches keeps 2.
-        assert_eq!(
-            reusable_prefix(&cached, whole, &prompt(0..5 * b / 2, &[-1])),
-            2 * b as usize
-        );
-        // Longer than the cache: as much as was prefilled in whole batches.
-        assert_eq!(
-            reusable_prefix(&cached, whole, &prompt(0..4 * b, &[])),
-            whole
-        );
-        // Not past what a prefill computed in whole batches.
-        assert_eq!(
-            reusable_prefix(&cached, b as usize, &prompt(0..4 * b, &[])),
-            b as usize
-        );
-        // The same prompt, ending on a batch boundary: its last token runs
-        // again, so the last batch does too.
-        assert_eq!(
-            reusable_prefix(&cached, whole, &prompt(0..3 * b, &[])),
-            2 * b as usize
-        );
-        // Less than one batch in common keeps nothing.
-        assert_eq!(reusable_prefix(&cached, whole, &prompt(0..b - 1, &[-1])), 0);
-        assert_eq!(reusable_prefix(&[], 0, &tokens(&[1])), 0);
+        assert_eq!(shareable_prefix(&held, &prompt(5 * b / 2)), 2 * b as usize);
+        assert_eq!(shareable_prefix(&held, &prompt(b)), b as usize);
+        assert_eq!(shareable_prefix(&held, &prompt(b - 1)), 0);
     }
 
     // The detection itself, apart from the fallback when a partial removal
