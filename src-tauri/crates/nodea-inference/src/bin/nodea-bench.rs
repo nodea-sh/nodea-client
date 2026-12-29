@@ -62,8 +62,8 @@ const SCENARIOS: &[&str] = &[
     "pooled_prefill",
     "pooled_decode",
 ];
-/// Run only when named: they need a larger context than the default.
-const EXTRA_SCENARIOS: &[&str] = &["decode_drop", "kept_caches"];
+/// Run only when named.
+const EXTRA_SCENARIOS: &[&str] = &["decode_drop", "kept_caches", "one_off"];
 
 /// `decode_drop` times these tokens of its reply: `(from, to)`.
 const DROP_EARLY: (usize, usize) = (50, 150);
@@ -132,6 +132,8 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                              request alone. Its first update against that of
                              concurrent_1, run just before, is what keeping them
                              costs. Needs four lanes: --n-ctx 32768
+                 one_off     only when named: three unrelated short prompts, of
+                             about 33, 165 and 375 tokens
   --end-tokens the model's end tokens, comma-separated ids, which decode_drop
                bans so that no reply ends early
   --repeats    measured runs per scenario (default 3)
@@ -934,6 +936,13 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
                 .map(|prompt| chat(vec![user(prompt)], 128, false))
                 .collect()]
         }
+        "one_off" => [0, 22, 57]
+            .iter()
+            .map(|&notes| {
+                let notes = "Parcel left depot nine today. ".repeat(notes);
+                vec![chat(vec![user(&format!("{notes}Name one sea."))], 2, false)]
+            })
+            .collect(),
         "kept_caches" => {
             let kept = (1..=3).map(|i| {
                 let long = format!("Report {i}.\n{}", format!("{DOCUMENT}\n\n").repeat(14));
