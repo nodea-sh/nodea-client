@@ -42,6 +42,7 @@ uses only the crate's public API.
 | `tool_loop` | 5 agent steps with tools and growing tool results | Gap 2, Gap 7 |
 | `agent_replay` | a coding agent's session: ~6k-token system prompt and tools, then 8 turns of growing history (tool call, tool result, user message); TTFT per turn and in total | Gap 2 (prefix cache): turns 2-8 TTFT should drop, turn 1 stay `~` |
 | `concurrent_1`, `concurrent_4`, `concurrent_8` | 1, 4 or 8 requests at once | Gap 1 (batching): TTFT p95 and wall s down, output tok/s up |
+| `decode_drop` | only when named: decode tok/s around token 100 and token 8,000 of one 8,192-token reply. Needs `--n-ctx` above 8,192; if the model stops early, ban its end tokens with `--end-tokens ID,ID` | per-token cost that grows with the reply |
 | `(load)` row | model load seconds | Gap 3 |
 
 ## 3. Run
@@ -91,6 +92,15 @@ Give the model, the machine, GPU or CPU, and rounds × repeats. Paste the
 table, then two or three lines of interpretation: what improved, what
 regressed, whether outputs stayed the same, and anything you would rerun.
 Never present `~` rows or tiny-model numbers as the expected production gain.
+
+## Measure a server instead of the engine
+
+`nodea-bench --endpoint http://127.0.0.1:PORT/v1 --served-model NAME --pid PID`
+sends the same requests to any server speaking the OpenAI chat API, for example
+a backend with a node behind it, and writes the same JSON. The API key comes
+from `NODEA_BENCH_API_KEY`. To compare the engine with it, run the engine with
+`--reasoning` (a server streams the model's reasoning, so its first update comes
+earlier) and the server's context size as `--n-ctx`.
 
 ## Limits of what it measures
 
