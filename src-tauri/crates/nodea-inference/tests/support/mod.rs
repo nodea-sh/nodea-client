@@ -1079,7 +1079,12 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_prefix_cache::nothing_is_reused_after_a_failed_request",
             "contract_prefix_cache::nothing_is_reused_after_a_resize",
             "contract_prefix_cache::n_choices_read_the_prompt_once",
-            "contract_prefix_cache::a_hybrid_model_starts_every_prompt_afresh",
+            "contract_prefix_cache::a_hybrid_model_continues_a_conversation_from_its_history",
+            "contract_prefix_cache::a_hybrid_model_rereads_only_an_edited_last_message",
+            "contract_prefix_cache::a_hybrid_model_shares_a_system_prompt_with_a_new_chat",
+            "contract_prefix_cache::a_hybrid_model_reads_a_prompt_once_for_n_choices",
+            "contract_prefix_cache::a_hybrid_model_drops_its_checkpoints_after_a_cancel",
+            "contract_prefix_cache::a_hybrid_model_drops_its_checkpoints_on_a_resize",
         ],
     ),
     // App-level: the reload path is driven with a fake model slot.

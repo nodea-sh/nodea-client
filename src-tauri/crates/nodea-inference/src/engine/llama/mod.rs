@@ -415,7 +415,18 @@ impl Inner {
     }
 
     fn apply(&self, inputs: &ChatInputs) -> Result<ChatParams, String> {
-        let params = inputs.apply_params(self.model.add_bos_token(), self.model.add_eos_token());
+        self.render(inputs, true)
+    }
+
+    /// `apply` without the marker that starts the reply.
+    fn apply_history(&self, inputs: &ChatInputs) -> Result<ChatParams, String> {
+        self.render(inputs, false)
+    }
+
+    fn render(&self, inputs: &ChatInputs, reply_marker: bool) -> Result<ChatParams, String> {
+        let params = inputs
+            .apply_params(self.model.add_bos_token(), self.model.add_eos_token())
+            .with_add_generation_prompt(reply_marker);
         self.templates
             .apply(&params)
             .map_err(|e| format!("The chat template could not render this request: {e}"))

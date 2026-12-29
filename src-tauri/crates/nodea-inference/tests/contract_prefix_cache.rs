@@ -332,16 +332,127 @@ fn n_choices_read_the_prompt_once() {
     }
 }
 
-#[test]
-fn a_hybrid_model_starts_every_prompt_afresh() {
-    // A hybrid model's recurrent state cannot be cut back to a shared start.
-    let Some(model) = own("lfm2") else { return };
-    let (a, b) = (chat(first_question()), chat(follow_up()));
+/// `b` on a hybrid model that has served `before`, checked against a fresh
+/// one: what it did not take from a checkpoint, it read.
+fn after_on_hybrid(before: &[ChatCompletionRequest], b: &ChatCompletionRequest) -> Option<Run> {
+    let model = own("lfm2")?;
+    for request in before {
+        served(&model, request);
+    }
+    let (reused, ran) = served(&model, b);
+    assert_eq!(
+        ran,
+        u64::from(reused.usage().prompt_tokens - cached(&reused))
+    );
+    assert_same_answer(&reused, &fresh("lfm2", b));
+    Some(reused)
+}
 
-    served(&model, &a);
-    let (after, ran) = served(&model, &b);
+/// A hybrid model's running state cannot be cut back to any shared start, only
+/// to a checkpoint: here, the end of the last turn's history.
+#[test]
+fn a_hybrid_model_continues_a_conversation_from_its_history() {
+    let (a, b) = (chat(first_question()), chat(follow_up()));
+    let Some(reused) = after_on_hybrid(std::slice::from_ref(&a), &b) else {
+        return;
+    };
+
+    let first = fresh("lfm2", &a).usage().prompt_tokens;
+    // All but the marker that opened the first reply.
+    assert!(
+        (first - 8..first).contains(&cached(&reused)),
+        "reused {} of {first}",
+        cached(&reused)
+    );
+}
+
+#[test]
+fn a_hybrid_model_rereads_only_an_edited_last_message() {
+    let mut edited = follow_up();
+    edited[3]["content"] = "And row 21, was it cleaned later than row 3?".into();
+    let (a, b) = (chat(first_question()), chat(follow_up()));
+    let Some(reused) = after_on_hybrid(&[a.clone(), b], &chat(edited)) else {
+        return;
+    };
+
+    // The second turn kept the first turn's checkpoint.
+    let first = fresh("lfm2", &a).usage().prompt_tokens;
+    assert!(cached(&reused) >= first - 8, "reused {}", cached(&reused));
+}
+
+#[test]
+fn a_hybrid_model_shares_a_system_prompt_with_a_new_chat() {
+    let a = chat(first_question());
+    let b = chat(serde_json::json!([
+        {"role": "system", "content": notes()},
+        {"role": "user", "content": "Which row was inspected on day 12?"},
+    ]));
+    let Some(reused) = after_on_hybrid(&[a], &b) else {
+        return;
+    };
+
+    // The system prompt is shared, the question is not.
+    let read = reused.usage().prompt_tokens - cached(&reused);
+    assert!((6..40).contains(&read), "read {read} tokens");
+}
+
+#[test]
+fn a_hybrid_model_reads_a_prompt_once_for_n_choices() {
+    let Some(model) = own("lfm2") else { return };
+    let request = |n: u32| {
+        req(
+            &serde_json::json!({"messages": first_question(), "max_tokens": 8,
+                                "temperature": 0, "n": n})
+            .to_string(),
+        )
+    };
+
+    let (answer, ran) = served(&model, &request(3));
+
+    // Each later choice reads only the marker that opens the reply.
+    let prompt = u64::from(answer.usage().prompt_tokens);
+    assert!((prompt + 2..prompt + 16).contains(&ran), "ran {ran}");
+    let expected = fresh("lfm2", &request(1));
+    for choice in 0..3 {
+        assert_eq!(answer.text(choice), expected.text(0), "choice {choice}");
+    }
+}
+
+#[test]
+fn a_hybrid_model_drops_its_checkpoints_after_a_cancel() {
+    let Some(model) = own("lfm2") else { return };
+    served(&model, &chat(first_question()));
+    let cancel = CancellationToken::new();
+    let stopped = run_with(&model, &chat(follow_up()), &cancel, {
+        let cancel = cancel.clone();
+        move |_| cancel.cancel()
+    });
+    assert_eq!(stopped.outcome, Ok(GenerationOutcome::Cancelled));
+
+    let (after, ran) = served(&model, &chat(follow_up()));
 
     assert_eq!(cached(&after), 0);
     assert_eq!(ran, u64::from(after.usage().prompt_tokens));
-    assert_same_answer(&after, &fresh("lfm2", &b));
+}
+
+#[test]
+fn a_hybrid_model_drops_its_checkpoints_on_a_resize() {
+    let Some(path) = model_path("lfm2") else {
+        return;
+    };
+    let load = LoadOptions {
+        n_ctx: ContextSize::Fit {
+            min: 2048,
+            budget_mb: None,
+        },
+        ..FIXTURE_LOAD
+    };
+    let model = rt().block_on(Model::load(&path, load)).unwrap();
+    let loaded = model.n_ctx();
+    served(&model, &chat(first_question()));
+    assert!(rt().block_on(model.resize_context(1)).unwrap() < loaded);
+
+    let (after, _) = served(&model, &chat(follow_up()));
+
+    assert_eq!(cached(&after), 0, "the resized context starts empty");
 }
