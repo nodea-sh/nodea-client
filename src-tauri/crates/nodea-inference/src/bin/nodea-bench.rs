@@ -229,6 +229,11 @@ fn parse_args() -> Result<Args, String> {
         if args.served_model.is_empty() {
             return Err("--endpoint needs --served-model".to_string());
         }
+        if !args.speculation || args.reasoning {
+            return Err(
+                "--speculation and --reasoning set up the engine, not a server".to_string(),
+            );
+        }
         if !named_scenarios {
             args.scenarios.retain(|s| !s.starts_with("pooled_"));
         }
@@ -1067,9 +1072,11 @@ impl Endpoint {
                     continue; // blank separators, comments and event names
                 };
                 if data.trim() == "[DONE]" {
-                    return match has_usage {
-                        true => Ok(()),
-                        false => Err("the stream reported no usage".to_string()),
+                    return match (has_usage, record.completion_tokens) {
+                        (false, _) => Err("the stream reported no usage".to_string()),
+                        // Its end would otherwise count as a fast first update.
+                        (true, 0) => Err("the reply has no tokens".to_string()),
+                        (true, _) => Ok(()),
                     };
                 }
                 let chunk: Value = serde_json::from_str(data)
@@ -1740,6 +1747,15 @@ mod tests {
             (
                 sse(std::slice::from_ref(&text), "data: [DONE]\n\n"),
                 "no usage",
+            ),
+            (
+                sse(
+                    &[
+                        json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 0}}),
+                    ],
+                    "data: [DONE]\n\n",
+                ),
+                "no tokens",
             ),
             (
                 sse(&[text, json!({"error": {"message": "boom"}})], ""),
