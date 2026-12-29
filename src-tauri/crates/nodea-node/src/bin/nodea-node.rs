@@ -658,20 +658,30 @@ async fn enroll_and_exit(
 }
 
 /// A managed node that cannot go on. Revoked: the enrollment is already
-/// forgotten; the device key goes too, so the next enrollment is a new device.
+/// forgotten and the device key goes too. The device id stays, and the backend
+/// refuses it for good, so rejoining means a new id: the message says how.
 fn managed_stop(data_dir: &std::path::Path, stop: managed_session::Stop) -> ! {
     if stop == managed_session::Stop::Revoked {
         if let Err(e) = data_dir::remove_device_key(data_dir) {
             eprintln!("nodea-node: could not delete the device key: {e}");
         }
-        eprintln!(
-            "nodea-node: {stop}; its device key and enrollment were deleted. \
-             Enroll again with a new enrollment token to rejoin."
-        );
+        eprintln!("nodea-node: {}", removed_message(&stop, data_dir));
     } else {
         eprintln!("nodea-node: {stop}");
     }
     std::process::exit(exit_status(&stop))
+}
+
+/// What a removed node says. A removed device id can't enroll again, even
+/// with a new token, so it names the file that makes the next start a new
+/// device.
+fn removed_message(stop: &managed_session::Stop, data_dir: &std::path::Path) -> String {
+    format!(
+        "{stop}; its device key and enrollment were deleted. This device can't \
+         enroll again. To rejoin as a new device, delete {} and start nodea-node \
+         again.",
+        data_dir.join(data_dir::DEVICE_ID_FILE).display()
+    )
 }
 
 /// The exit status when an administrator removed this device. Restarting
@@ -865,6 +875,20 @@ async fn run(args: &Args, core: &NodeCore, device_key: &DeviceKey, token: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_device_says_how_to_rejoin_as_a_new_device() {
+        let message = removed_message(
+            &managed_session::Stop::Revoked,
+            std::path::Path::new("/var/lib/nodea"),
+        );
+        assert!(message.contains("can't enroll again"), "{message}");
+        assert!(
+            message.contains("delete /var/lib/nodea/device_id"),
+            "{message}"
+        );
+        assert!(!message.contains("new enrollment token"), "{message}");
+    }
 
     #[test]
     fn a_removed_device_exits_with_the_status_the_unit_does_not_restart() {

@@ -7,7 +7,7 @@ use nodea_p2p::secret::{write_private, SecretStore};
 use std::io;
 use std::path::{Path, PathBuf};
 
-const DEVICE_ID_FILE: &str = "device_id";
+pub const DEVICE_ID_FILE: &str = "device_id";
 const DEVICE_KEY_FILE: &str = "device_key";
 
 /// `~/.nodea`, or None when there is no home directory.
