@@ -6,7 +6,7 @@ if [ "$1" = configure ]; then
     addgroup --system nodea >/dev/null
   fi
   if ! getent passwd nodea >/dev/null; then
-    adduser --system --ingroup nodea --home /var/lib/nodea --no-create-home \
+    adduser --system --ingroup nodea --home /var/lib/nodea \
       --shell /usr/sbin/nologin --gecos "Nodea node" nodea >/dev/null
   fi
   # GPUs: /dev/dri for Vulkan belongs to these groups where they exist.

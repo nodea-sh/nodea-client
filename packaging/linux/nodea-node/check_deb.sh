@@ -17,7 +17,12 @@ printf 'enrollment_token = "nde_ci_placeholder"\n' > /etc/nodea/managed.toml
 chmod 0644 /etc/nodea/managed.toml
 
 apt-get update
-apt-get install -y "$DEB"
+apt-get install -y "$DEB" 2>&1 | tee /tmp/nodea-node-install.log
+# The maintainer scripts run cleanly: no adduser warning about the home.
+if grep -q "^adduser: Warning" /tmp/nodea-node-install.log; then
+  echo "::error::the package's install printed an adduser warning"
+  exit 1
+fi
 
 systemd-analyze verify /lib/systemd/system/nodea-node.service
 echo "systemd-analyze verify: OK"
