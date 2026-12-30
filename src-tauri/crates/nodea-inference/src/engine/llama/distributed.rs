@@ -42,10 +42,10 @@ pub const MAX_STAGE_MESSAGE_BYTES: usize = 3_500_000;
 /// its 16 MiB frame limit, so a 70B f32 chunk reaches the full 256 rows.
 pub const DIRECT_MAX_STAGE_MESSAGE_BYTES: usize = 16_000_000;
 
-/// Rows per prefill chunk for `n_embd` f32 hidden states:
-/// `min(256, floor(limit / (n_embd · 4)))`, and at least one (§11.2).
-pub fn prefill_chunk_tokens(n_embd: u32, limit_bytes: usize) -> u32 {
-    let per_row = (n_embd as usize).max(1) * std::mem::size_of::<f32>();
+/// Rows per prefill chunk for f32 hidden states of `row_width` values:
+/// `min(256, floor(limit / (row_width · 4)))`, and at least one (§11.2).
+pub fn prefill_chunk_tokens(row_width: u32, limit_bytes: usize) -> u32 {
+    let per_row = (row_width as usize).max(1) * std::mem::size_of::<f32>();
     ((limit_bytes / per_row) as u32).clamp(1, PREFILL_CHUNK_TOKENS)
 }
 
@@ -162,7 +162,8 @@ fn head(
     // only after the head had prefilled the whole prompt through the pool.
     check_fits(prompt.len(), n_ctx.min(slice.n_ctx()))?;
 
-    let chunk_rows = prefill_chunk_tokens(slice.info().n_embd, link.max_message_bytes()) as usize;
+    let chunk_rows =
+        prefill_chunk_tokens(slice.info().row_width, link.max_message_bytes()) as usize;
     let n_chunks = prompt.len().div_ceil(chunk_rows);
     let mut pos = 0u32;
     for (i, chunk) in prompt.chunks(chunk_rows).enumerate() {

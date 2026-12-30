@@ -65,9 +65,7 @@ pub const N_BATCH: u32 = 512;
 ///
 /// The architectures that write text and that the engine's layer-range test
 /// covers, each also checked through our own partial files
-/// (tests/contract_split_archs.rs). deepseek4, glm5-next and xing4_0 are
-/// missing because their hidden states have another axis, which
-/// `TensorCapture` does not copy. A checked-in fixture shared with the backend
+/// (tests/contract_split_archs.rs). A checked-in fixture shared with the backend
 /// guards against drift (§8.1).
 pub const SPLITTABLE_ARCHS: &[&str] = &[
     "afmoe",
@@ -92,6 +90,7 @@ pub const SPLITTABLE_ARCHS: &[&str] = &[
     "deepseek",
     "deepseek2",
     "deepseek32",
+    "deepseek4",
     "domynedge",
     "dots1",
     "dots3note",
@@ -110,6 +109,7 @@ pub const SPLITTABLE_ARCHS: &[&str] = &[
     "glm-dsa",
     "glm4",
     "glm4moe",
+    "glm5-next",
     "gpt-oss",
     "gpt2",
     "gptneox",
@@ -173,6 +173,7 @@ pub const SPLITTABLE_ARCHS: &[&str] = &[
     "qwen3next",
     "qwen3vl",
     "qwen3vlmoe",
+    "qwen4exp",
     "refact",
     "seed_oss",
     "smallthinker",
@@ -181,6 +182,7 @@ pub const SPLITTABLE_ARCHS: &[&str] = &[
     "stablelm",
     "starcoder",
     "starcoder2",
+    "xing4_0",
     "xverse",
 ];
 
@@ -235,13 +237,17 @@ pub struct SliceInfo {
     pub arch: String,
     /// Layers in this slice (`range.end - range.start`), not the whole model.
     pub n_layer: u32,
-    pub n_embd: u32,
+    /// Values per token in the hidden states between this part and its
+    /// neighbours. More than the embedding width when the model passes several
+    /// streams from layer to layer.
+    pub row_width: u32,
     pub n_vocab: u32,
     pub range: LayerRange,
     pub role: StageRole,
 }
 
-/// Row-major hidden states handed between stages: `n_tokens` rows of `n_embd`.
+/// Row-major hidden states handed between stages: `n_tokens` rows of `n_embd`,
+/// the parts' `row_width`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hidden {
     pub n_tokens: u32,
@@ -618,7 +624,10 @@ fn load_blocking(
     let info = SliceInfo {
         arch,
         n_layer: end - range.start,
-        n_embd: model.n_embd() as u32,
+        row_width: match role {
+            StageRole::Head | StageRole::Whole => model.n_embd_out(),
+            StageRole::Middle | StageRole::Tail => model.n_embd_inp(),
+        } as u32,
         n_vocab: model.n_vocab() as u32,
         range,
         role,
@@ -763,8 +772,8 @@ impl<'s> StageSession<'s> {
         matches!(self.slice.info.role, StageRole::Tail | StageRole::Whole)
     }
 
-    fn n_embd(&self) -> usize {
-        self.slice.info.n_embd as usize
+    fn row_width(&self) -> usize {
+        self.slice.info.row_width as usize
     }
 
     fn check_len(n: usize) -> Result<(), SliceError> {
@@ -811,10 +820,10 @@ impl<'s> StageSession<'s> {
         }
         let n_tokens = hidden.n_tokens as usize;
         Self::check_len(n_tokens)?;
-        let n_embd = self.n_embd();
-        if hidden.data.len() != n_tokens * n_embd {
+        let row_width = self.row_width();
+        if hidden.data.len() != n_tokens * row_width {
             return Err(SliceError::Forward(format!(
-                "hidden state has {} values, expected {n_tokens} × {n_embd}",
+                "hidden state has {} values, expected {n_tokens} × {row_width}",
                 hidden.data.len()
             )));
         }
@@ -824,7 +833,7 @@ impl<'s> StageSession<'s> {
         // and one unused): text has the same one on the first three.
         let n_pos = batch.n_pos_per_embd();
         let mut last = None;
-        for (i, row) in hidden.data.chunks_exact(n_embd).enumerate() {
+        for (i, row) in hidden.data.chunks_exact(row_width).enumerate() {
             let p = pos as i32 + i as i32;
             let positions = [p, p, p, 0];
             let entry = batch
@@ -924,17 +933,17 @@ impl<'s> StageSession<'s> {
         let t = capture
             .get_layer(layer)
             .ok_or_else(|| SliceError::Forward(format!("l_out-{layer} was not captured")))?;
-        if t.n_tokens() != n_tokens || t.n_embd() != self.n_embd() {
+        if t.n_tokens() != n_tokens || t.n_embd() != self.row_width() {
             return Err(SliceError::Forward(format!(
                 "l_out-{layer} is {} × {}, expected {n_tokens} × {}",
                 t.n_tokens(),
                 t.n_embd(),
-                self.n_embd()
+                self.row_width()
             )));
         }
         Ok(StageOutput::Hidden(Hidden {
             n_tokens: n_tokens as u32,
-            n_embd: self.n_embd() as u32,
+            n_embd: self.row_width() as u32,
             dtype: HiddenDtype::F32,
             data: t.data.clone(),
         }))

@@ -1144,6 +1144,15 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_split_archs::a_model_with_learned_positions_splits",
         ],
     ),
+    // Parts that hand on several streams per token, and a table read with the
+    // text tokens that only the first part holds.
+    (
+        "layer_split_v3",
+        &[
+            "contract_split_archs::a_model_with_streams_and_a_token_table_splits_at_every_allowed_layer",
+            "contract_split_archs::a_cut_in_front_of_the_layer_that_reads_the_token_table_is_refused",
+        ],
+    ),
     // A part holds one context of the size it was asked for and reuses it,
     // request after request; the node loads it with the placement's context
     // and reports it.

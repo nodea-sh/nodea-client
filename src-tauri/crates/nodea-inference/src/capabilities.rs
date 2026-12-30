@@ -45,6 +45,11 @@ pub fn node_capabilities() -> Vec<String> {
         // backend gives a node without it only parts of the eight
         // architectures that layer_split_v1 started with.
         "layer_split_v2".to_string(),
+        // Splits models that pass several streams from layer to layer, or that
+        // read a table with the text tokens in an early layer: deepseek4,
+        // glm5-next, qwen4exp and xing4_0. The backend gives a node without it
+        // no part of these four.
+        "layer_split_v3".to_string(),
         // Loads a pool part with the context its PoolPlacement.n_ctx asks for
         // (at most the model's trained context), allocates that context's KV
         // cache once at load and clears it between requests, and reports the
@@ -144,6 +149,7 @@ mod tests {
             "llama_cpp_engine",
             "layer_split_v1",
             "layer_split_v2",
+            "layer_split_v3",
             "pool_context_v1",
             "p2p_link_v1",
             "p2p_cert_v1",
