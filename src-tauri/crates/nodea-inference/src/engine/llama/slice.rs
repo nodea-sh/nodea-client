@@ -188,6 +188,7 @@ pub const SPLITTABLE_ARCHS: &[&str] = &[
 /// Gemma 4 can: the small ones feed each layer an embedding of its own and
 /// share caches between layers. Nor can Command R+: from 64 layers on, that
 /// family has other tensors, and the engine counts the layers of the part.
+/// Nor can models with Hadamard-folded weights: their metadata names layers.
 pub fn is_splittable(header: &crate::partial::gguf::Header) -> bool {
     let is_set = |key| header.get_u32(key).is_some_and(|v| v > 0);
     header
@@ -195,6 +196,7 @@ pub fn is_splittable(header: &crate::partial::gguf::Header) -> bool {
         .is_some_and(|arch| SPLITTABLE_ARCHS.contains(&arch))
         && !is_set("gemma4.embedding_length_per_layer_input")
         && !is_set("gemma4.attention.shared_kv_layers")
+        && !is_set("prism.hadamard.version")
         && header
             .get_u32("command-r.block_count")
             .is_none_or(|n| n < 64)
@@ -1086,11 +1088,17 @@ mod tests {
     fn some_models_of_a_splittable_arch_are_not() {
         use crate::partial::gguf::{Header, Value};
         for (arch, key, value, expected) in [
-            ("gemma4", "embedding_length_per_layer_input", 0, true),
-            ("gemma4", "embedding_length_per_layer_input", 256, false),
-            ("gemma4", "attention.shared_kv_layers", 20, false),
-            ("command-r", "block_count", 40, true),
-            ("command-r", "block_count", 64, false),
+            ("gemma4", "gemma4.embedding_length_per_layer_input", 0, true),
+            (
+                "gemma4",
+                "gemma4.embedding_length_per_layer_input",
+                256,
+                false,
+            ),
+            ("gemma4", "gemma4.attention.shared_kv_layers", 20, false),
+            ("command-r", "command-r.block_count", 40, true),
+            ("command-r", "command-r.block_count", 64, false),
+            ("qwen3", "prism.hadamard.version", 1, false),
         ] {
             let header = Header {
                 kv: vec![
@@ -1098,13 +1106,13 @@ mod tests {
                         "general.architecture".to_string(),
                         Value::String(arch.into()),
                     ),
-                    (format!("{arch}.{key}"), Value::U32(value)),
+                    (key.to_string(), Value::U32(value)),
                 ],
                 tensors: Vec::new(),
                 data_offset: 0,
                 alignment: 32,
             };
-            assert_eq!(is_splittable(&header), expected, "{arch}.{key} = {value}");
+            assert_eq!(is_splittable(&header), expected, "{key} = {value}");
         }
     }
 
