@@ -7,7 +7,7 @@ use nodea_p2p::secret::{write_private, SecretStore};
 use std::io;
 use std::path::{Path, PathBuf};
 
-const DEVICE_ID_FILE: &str = "device_id";
+pub const DEVICE_ID_FILE: &str = "device_id";
 const DEVICE_KEY_FILE: &str = "device_key";
 
 /// `~/.nodea`, or None when there is no home directory.
@@ -34,6 +34,11 @@ pub fn device_id(dir: &Path) -> io::Result<String> {
 /// The device key kept in `dir` (mode 0600), made on first use.
 pub fn device_key(dir: &Path) -> io::Result<DeviceKey> {
     DeviceKey::load_or_create(&SecretStore::File(dir.join(DEVICE_KEY_FILE)))
+}
+
+/// Delete the device key kept in `dir` (a missing one is not an error).
+pub fn remove_device_key(dir: &Path) -> io::Result<()> {
+    SecretStore::File(dir.join(DEVICE_KEY_FILE)).delete()
 }
 
 /// A random UUID v4 string, from the OS RNG.
@@ -91,5 +96,15 @@ mod tests {
         let key_a = device_key(a.path()).unwrap().spki_sha256();
         assert_eq!(device_key(a.path()).unwrap().spki_sha256(), key_a);
         assert_ne!(device_key(b.path()).unwrap().spki_sha256(), key_a);
+    }
+
+    #[test]
+    fn removing_the_key_makes_a_new_one_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = device_key(dir.path()).unwrap().spki_sha256();
+        remove_device_key(dir.path()).unwrap();
+        assert!(!dir.path().join(DEVICE_KEY_FILE).exists());
+        remove_device_key(dir.path()).unwrap();
+        assert_ne!(device_key(dir.path()).unwrap().spki_sha256(), key);
     }
 }

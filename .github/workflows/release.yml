@@ -389,6 +389,14 @@ jobs:
           # files could never be installed by the in-app updater.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Windows code signing (Azure Artifact Signing). artifact-signing-cli
+          # reads the three AZURE_* credentials itself.
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
         run: |
           set -euo pipefail
 
@@ -426,7 +434,21 @@ jobs:
             # otherwise collapse into "failed to sign app".
             npm run tauri build -- --verbose
           elif [ "${{ matrix.platform }}" = "windows" ]; then
-            npm run tauri build -- --features vulkan
+            # Signed through Azure Artifact Signing (Trusted Signing) when its
+            # secrets are set: the bundler runs the sign command on the exe
+            # and the MSI before it signs the updater bundle, so the updater
+            # signature covers the signed MSI.
+            if [ -n "${AZURE_CLIENT_ID:-}" ] && [ -n "${AZURE_CLIENT_SECRET:-}" ] && [ -n "${AZURE_TENANT_ID:-}" ] \
+               && [ -n "${AZURE_SIGNING_ENDPOINT:-}" ] && [ -n "${AZURE_SIGNING_ACCOUNT:-}" ] && [ -n "${AZURE_SIGNING_PROFILE:-}" ]; then
+              cargo install --locked artifact-signing-cli
+              SIGN="artifact-signing-cli -e $AZURE_SIGNING_ENDPOINT -a $AZURE_SIGNING_ACCOUNT -c $AZURE_SIGNING_PROFILE -d Nodea %1"
+              CONFIG=$(SIGN="$SIGN" node -e 'console.log(JSON.stringify({bundle:{windows:{signCommand:process.env.SIGN}}}))')
+              echo "Signing with Azure Artifact Signing account $AZURE_SIGNING_ACCOUNT"
+              npm run tauri build -- --features vulkan --config "$CONFIG"
+            else
+              echo "::warning::No Azure Artifact Signing secrets configured - producing an unsigned MSI."
+              npm run tauri build -- --features vulkan
+            fi
           else
             # libvulkan.so.1 is the system's loader, which finds the user's
             # GPU driver; a bundled copy would not. linuxdeploy must still be
@@ -504,6 +526,71 @@ jobs:
           fi
           echo "Signed, notarised and stapled: $(basename "$TARBALL")"
 
+      # The installer package for managed deployment (an MDM pushes it with a
+      # configuration profile, see packaging/macos/): the notarised app plus
+      # the machine-wide LaunchAgent. Signed with the Developer ID Installer
+      # certificate, which is not the one that signs the app, and notarised,
+      # when those secrets are set; unsigned otherwise.
+      - name: Prepare the installer signing keychain
+        if: matrix.platform == 'mac' && env.APPLE_INSTALLER_CERTIFICATE_IN != ''
+        shell: bash
+        env:
+          APPLE_INSTALLER_CERTIFICATE_IN: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD_IN: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/nodea-installer.keychain-db"
+          KC_PASS="$(uuidgen)"
+          echo "NODEA_INSTALLER_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -u "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          CERT="$RUNNER_TEMP/installer.p12"
+          printf '%s' "$APPLE_INSTALLER_CERTIFICATE_IN" | base64 --decode > "$CERT"
+          security import "$CERT" -k "$KEYCHAIN" -P "$APPLE_INSTALLER_CERTIFICATE_PASSWORD_IN" \
+            -T /usr/bin/productbuild -T /usr/bin/productsign
+          rm -f "$CERT"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+          security find-identity -v "$KEYCHAIN"
+
+      - name: Build the installer package
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
+          APPLE_INSTALLER_SIGNING_IDENTITY_IN: ${{ secrets.APPLE_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_API_KEY_IN: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER_IN: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          APP=$(scripts/select_bundle.sh 'macos/*.app' src-tauri/target/release/bundle)
+          PKG="$RUNNER_TEMP/Nodea-mac.pkg"
+          IDENTITY=""
+          if [ -n "${NODEA_INSTALLER_KEYCHAIN:-}" ] && [ -n "${APPLE_INSTALLER_SIGNING_IDENTITY_IN:-}" ]; then
+            IDENTITY="$APPLE_INSTALLER_SIGNING_IDENTITY_IN"
+          else
+            echo "::warning::No Developer ID Installer secrets configured - producing an unsigned installer package."
+          fi
+          packaging/macos/build_pkg.sh "$APP" "${{ needs.version.outputs.version }}" "$PKG" "$IDENTITY"
+          pkgutil --payload-files "$PKG" | grep -v '/Contents/'
+
+          if [ -n "$IDENTITY" ]; then
+            pkgutil --check-signature "$PKG"
+            if [ -n "${NODEA_NOTARY_KEY:-}" ]; then
+              xcrun notarytool submit "$PKG" --wait \
+                --key-id "$APPLE_API_KEY_IN" \
+                --key "$NODEA_NOTARY_KEY" \
+                --issuer "$APPLE_API_ISSUER_IN"
+              xcrun stapler staple -v "$PKG"
+              xcrun stapler validate "$PKG"
+            else
+              echo "::warning::APPLE_API_KEY_P8 is unset - the installer package is signed but NOT notarised."
+            fi
+          fi
+          echo "NODEA_PKG=$PKG" >> "$GITHUB_ENV"
+
       - name: Remove the signing keychain
         if: always() && matrix.platform == 'mac'
         shell: bash
@@ -513,8 +600,13 @@ jobs:
               $(security list-keychains -d user | tr -d '"' | grep -v "$NODEA_KEYCHAIN" || true)
             security delete-keychain "$NODEA_KEYCHAIN" 2>/dev/null || true
           fi
+          if [ -n "${NODEA_INSTALLER_KEYCHAIN:-}" ]; then
+            security list-keychains -d user -s \
+              $(security list-keychains -d user | tr -d '"' | grep -v "$NODEA_INSTALLER_KEYCHAIN" || true)
+            security delete-keychain "$NODEA_INSTALLER_KEYCHAIN" 2>/dev/null || true
+          fi
           rm -f "${NODEA_NOTARY_KEY:-}"
-          echo "signing keychain and notary key removed"
+          echo "signing keychains and notary key removed"
 
       # The one way the Linux Vulkan bundle breaks only on a user's machine:
       # a bundled Vulkan loader, which cannot find the user's GPU driver, so
@@ -552,6 +644,23 @@ jobs:
           cp "$UPDATER.sig" "bundles/${{ matrix.updater_filename }}.sig"
           echo "Staged $UPDATER and its signature as ${{ matrix.updater_filename }}"
 
+          # The installer package for managed deployment (macOS).
+          if [ -n "${NODEA_PKG:-}" ]; then
+            cp "$NODEA_PKG" bundles/Nodea-mac.pkg
+            echo "Staged $NODEA_PKG as Nodea-mac.pkg"
+          fi
+
+          # The Linux desktop packages, which also install the XDG autostart
+          # entry (/etc/xdg/autostart/nodea.desktop, --autostart).
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            for kind in deb rpm; do
+              FILE=$(scripts/select_bundle.sh "$kind/*.$kind" src-tauri/target/release/bundle)
+              cp "$FILE" "bundles/Nodea-linux.$kind"
+              echo "Staged $FILE as Nodea-linux.$kind"
+            done
+            dpkg -c bundles/Nodea-linux.deb | grep -E ' (\./)?etc/xdg/autostart/nodea\.desktop$'
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.platform }}
@@ -559,10 +668,85 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The headless node for Linux servers, from the same tag: tarballs with
+  # Vulkan and with CUDA, and a Debian package (Vulkan) that runs it under
+  # systemd as the nodea user (packaging/linux/nodea-node/).
+  headless:
+    needs: version
+    environment:
+      name: release
+      deployment: false
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [vulkan, cuda]
+    steps:
+      - name: Install base tooling
+        run: |
+          apt-get update
+          apt-get install -y curl wget file git ca-certificates build-essential pkg-config \
+            cmake clang libclang-dev gnupg dpkg-dev libssl-dev
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.version.outputs.version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the Vulkan SDK
+        if: matrix.gpu == 'vulkan'
+        run: |
+          set -eu
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc \
+            | gpg --dearmor -o /usr/share/keyrings/lunarg.gpg
+          echo "deb [signed-by=/usr/share/keyrings/lunarg.gpg] https://packages.lunarg.com/vulkan jammy main" \
+            > /etc/apt/sources.list.d/lunarg-vulkan-jammy.list
+          apt-get update
+          apt-get install -y vulkan-sdk
+
+      - name: Install the CUDA toolkit
+        if: matrix.gpu == 'cuda'
+        run: |
+          set -eu
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          dpkg -i cuda-keyring_1.1-1_all.deb
+          apt-get update
+          apt-get install -y cuda-nvcc-12-6 cuda-cudart-dev-12-6 libcublas-dev-12-6 cuda-driver-dev-12-6
+          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+
+      # The package's /etc/nodea/nodea-node.env points at the production
+      # backend, as the desktop build does.
+      - name: Build
+        shell: bash
+        env:
+          GRPC_SERVER: ${{ vars.GRPC_SERVER }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          packaging/linux/nodea-node/build_release.sh ${{ matrix.gpu }} "${{ needs.version.outputs.version }}" \
+            "$GRPC_SERVER" "$VITE_API_BASE_URL" out
+          mkdir -p bundles
+          cp out/nodea-node-linux-x86_64-${{ matrix.gpu }}.tar.gz bundles/
+          if [ -f "out/nodea-node_${{ needs.version.outputs.version }}_amd64.deb" ]; then
+            cp "out/nodea-node_${{ needs.version.outputs.version }}_amd64.deb" bundles/nodea-node-linux-amd64.deb
+          fi
+          ls -l bundles
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-headless-${{ matrix.gpu }}
+          path: bundles/
+          if-no-files-found: error
+          retention-days: 7
+
   # One job publishes everything, so the release never holds a partial set
   # and the platforms cannot race each other to create it.
   release:
-    needs: [version, build]
+    needs: [version, build, headless]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -598,7 +782,7 @@ jobs:
       - name: Write checksums
         working-directory: bundles
         run: |
-          sha256sum Nodea-* latest.json > SHA256SUMS
+          sha256sum Nodea-* nodea-node-* latest.json > SHA256SUMS
           cat SHA256SUMS
 
       # Lets anyone check with `gh attestation verify` that a download was
@@ -610,6 +794,7 @@ jobs:
         with:
           subject-path: |
             bundles/Nodea-*
+            bundles/nodea-node-*
             bundles/latest.json
 
       - name: Publish the release

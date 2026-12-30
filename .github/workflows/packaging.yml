@@ -1,0 +1,294 @@
+name: Packaging
+
+# Builds the installers and packages for managed deployment unsigned, from
+# the same scripts and configuration as the release, and checks what is in
+# them. Nothing is published: the packages are this run's artifacts, kept 7
+# days. The release workflow builds them again from the release tag and signs
+# them when its secrets are set.
+#
+# Opt-in: it builds the whole app on three platforms and the headless node
+# twice (the CUDA build takes over an hour). Runs on a manual dispatch, or on
+# a pull request labelled `packaging` (on every push while the label is on).
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize, opened, reopened]
+
+permissions:
+  contents: read
+
+# Whether this event builds anything is part of the group, so a pull request
+# event that builds nothing (no label, or another label added) never cancels
+# a build in progress.
+concurrency:
+  group: packaging-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging')) }}
+  cancel-in-progress: true
+
+jobs:
+  macos-pkg:
+    if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging'))
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-packaging-mac-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-packaging-mac-
+
+      # A release build reads .env.production at compile time; the local-stack
+      # values are enough for a package nobody installs.
+      - name: Provide compile-time env
+        run: cp .env.test .env.production
+
+      - run: npm ci
+
+      # Unsigned, and without the updater artifacts, which need the release's
+      # signing key.
+      - name: Build the app
+        run: npm run tauri build -- --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Build the package
+        run: |
+          set -euo pipefail
+          APP=$(scripts/select_bundle.sh 'macos/*.app' src-tauri/target/release/bundle)
+          packaging/macos/build_pkg.sh "$APP" 0.1.0 out/Nodea-mac.pkg
+
+      - name: Check the package and the sample profile
+        run: |
+          set -euo pipefail
+          pkgutil --payload-files out/Nodea-mac.pkg > payload.txt
+          grep -v '/Contents/' payload.txt
+          grep -qx './Applications/Nodea.app/Contents/MacOS/Nodea' payload.txt
+          grep -qx './Library/LaunchAgents/com.getnodea.app.plist' payload.txt
+          pkgutil --expand out/Nodea-mac.pkg expanded
+          test -x expanded/*/Scripts/postinstall
+          pkgutil --check-signature out/Nodea-mac.pkg || true
+          plutil -lint packaging/macos/com.getnodea.app.plist packaging/macos/nodea-managed.sample.mobileconfig
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging-macos
+          path: |
+            out/Nodea-mac.pkg
+            packaging/macos/nodea-managed.sample.mobileconfig
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-msi:
+    if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging'))
+    runs-on: windows-latest
+    env:
+      # As in release.yml: the image's STL refuses its own libclang's version.
+      BINDGEN_EXTRA_CLANG_ARGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+    steps:
+      - uses: actions/checkout@v4
+
+      # The llama.cpp submodule has paths over MAX_PATH (as in ci.yml).
+      - name: Enable long paths
+        shell: pwsh
+        run: git config --system core.longpaths true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-packaging-windows-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-packaging-windows-
+
+      - name: Provide compile-time env
+        shell: bash
+        run: cp .env.test .env.production
+
+      - run: npm ci
+
+      # WiX's light runs the ICE validation on the MSI as it links it, the
+      # managed-install fragment included; a failing ICE fails this step.
+      - name: Build the MSI
+        shell: bash
+        run: npm run tauri build -- --bundles msi --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Check the MSI, install it with properties and uninstall it
+        shell: pwsh
+        run: |
+          $found = @(Get-ChildItem src-tauri/target/release/bundle/msi/*.msi)
+          if ($found.Count -ne 1) { Write-Host "::error::expected one MSI, found $($found.Count)"; exit 1 }
+          $msi = $found[0].FullName
+          pwsh -File packaging/windows/check_msi.ps1 -Msi $msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $msi out/Nodea-windows.msi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging-windows
+          path: out/Nodea-windows.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-desktop:
+    if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging'))
+    runs-on: ubuntu-latest
+    # The release's base, so the packages link the same system libraries.
+    container: ubuntu:22.04
+    steps:
+      - name: Install base tooling and Tauri's dependencies
+        run: |
+          apt-get update
+          apt-get install -y curl wget file git ca-certificates build-essential pkg-config \
+            cmake clang libclang-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev libxdo-dev librsvg2-dev patchelf libssl-dev \
+            desktop-file-utils rpm
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-packaging-linux-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-packaging-linux-
+
+      - name: Provide compile-time env
+        run: cp .env.test .env.production
+
+      - run: npm ci
+
+      - name: Build the .deb and .rpm
+        run: npm run tauri build -- --bundles deb,rpm --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Check the packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEB=$(scripts/select_bundle.sh 'deb/*.deb' src-tauri/target/release/bundle)
+          RPM=$(scripts/select_bundle.sh 'rpm/*.rpm' src-tauri/target/release/bundle)
+          dpkg -c "$DEB"
+          dpkg -c "$DEB" | grep -E ' (\./)?etc/xdg/autostart/nodea\.desktop$'
+          dpkg -c "$DEB" | grep -E ' (\./)?usr/bin/Nodea$'
+          rpm -qlp "$RPM"
+          rpm -qlp "$RPM" | grep -x /etc/xdg/autostart/nodea.desktop
+          rpm -qlp "$RPM" | grep -x /usr/bin/Nodea
+          desktop-file-validate packaging/linux/nodea-autostart.desktop
+          dpkg-deb -x "$DEB" unpacked
+          grep -x 'Exec=/usr/bin/Nodea --autostart' unpacked/etc/xdg/autostart/nodea.desktop
+          mkdir -p out
+          cp "$DEB" out/Nodea-linux.deb
+          cp "$RPM" out/Nodea-linux.rpm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging-linux-desktop
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  headless:
+    name: headless (${{ matrix.gpu }})
+    if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'packaging') || (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'packaging'))
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [vulkan, cuda]
+    steps:
+      - name: Install base tooling
+        run: |
+          apt-get update
+          apt-get install -y curl wget file git ca-certificates build-essential pkg-config \
+            cmake clang libclang-dev gnupg dpkg-dev libssl-dev
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-packaging-headless-${{ matrix.gpu }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-packaging-headless-${{ matrix.gpu }}-
+
+      # As in release.yml: LunarG's jammy packages (glslc, SPIRV-Headers).
+      - name: Install the Vulkan SDK
+        if: matrix.gpu == 'vulkan'
+        run: |
+          set -eu
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc \
+            | gpg --dearmor -o /usr/share/keyrings/lunarg.gpg
+          echo "deb [signed-by=/usr/share/keyrings/lunarg.gpg] https://packages.lunarg.com/vulkan jammy main" \
+            > /etc/apt/sources.list.d/lunarg-vulkan-jammy.list
+          apt-get update
+          apt-get install -y vulkan-sdk
+
+      # The compiler, runtime, cuBLAS and the driver stub to link against;
+      # not the whole toolkit.
+      - name: Install the CUDA toolkit
+        if: matrix.gpu == 'cuda'
+        run: |
+          set -eu
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          dpkg -i cuda-keyring_1.1-1_all.deb
+          apt-get update
+          apt-get install -y cuda-nvcc-12-6 cuda-cudart-dev-12-6 libcublas-dev-12-6 cuda-driver-dev-12-6
+          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+
+      # Placeholder backend addresses: this package is never installed
+      # anywhere but the check below.
+      - name: Build
+        shell: bash
+        run: |
+          packaging/linux/nodea-node/build_release.sh ${{ matrix.gpu }} 0.1.0 \
+            http://localhost:50051 http://localhost:8081/site out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging-headless-${{ matrix.gpu }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  # On the runner itself, which runs systemd (a container does not).
+  headless-deb:
+    needs: headless
+    # The CUDA build has no bearing on the package; skipped with the rest.
+    if: ${{ !cancelled() && needs.headless.result != 'skipped' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaging-headless-vulkan
+          path: out
+
+      - name: Install and check the package
+        run: sudo packaging/linux/nodea-node/check_deb.sh out/nodea-node_0.1.0_amd64.deb

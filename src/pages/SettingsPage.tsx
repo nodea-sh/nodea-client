@@ -13,6 +13,8 @@ import {
 } from '@/components/ui/dialog'
 import { maskToken, snippet, SNIPPET_LABELS, type SnippetKind, useLocalApi } from '@/hooks/useLocalApi'
 import { apiClient } from '@/lib/api'
+import { canPause, canSelfUpdate, showPauseControl } from '@/lib/managed'
+import { useDeviceSelf } from '@/hooks/useDeviceSelf'
 import { isDemoMode, mockInvoke } from '@/lib/mockTauri'
 import { isTauriApp } from '@/lib/platform'
 import { useShell } from '@/hooks/useShell'
@@ -32,7 +34,7 @@ function formatGB(bytes: number): string {
 
 export function SettingsPage() {
   const { node } = useShell()
-  const { user, logout } = useAuth()
+  const { user, logout, managedStatus, isManaged } = useAuth()
   const [cache, setCache] = useState<ModelCacheInfo | null>(null)
   const power = usePower()
   const [atLogin, setAtLogin] = useOpenAtLogin()
@@ -62,20 +64,27 @@ export function SettingsPage() {
     <div className="mx-auto grid max-w-[860px] grid-cols-2 items-start gap-x-3 px-6 py-4">
       <div className="flex flex-col gap-4">
         <Group title="Sharing">
-          <Row title="Share compute" description="Offer spare capacity to your organization."
-               control={<Switch label="Share compute" on={node.sharing}
-                                onChange={(on) => (on ? node.setSharing(true) : node.requestPause())} />} />
-          <Row title="Only while plugged in"
-               description={power.view && !power.view.has_battery ? 'No battery on this device.' : 'Pause on battery, resume on power.'}
-               control={<Switch label="Only while plugged in" on={power.view?.plugged_in_only ?? false}
-                                disabled={!power.view?.has_battery} onChange={power.setPluggedInOnly} />} />
-          <Row title="Open at login" description="Start in the menu bar so sharing resumes."
-               control={<Switch label="Open at login" on={atLogin ?? false} disabled={atLogin === null}
-                                onChange={setAtLogin} />} />
+          {showPauseControl(managedStatus, node.sharing)
+            ? <Row title="Share compute" description="Offer spare capacity to your organization."
+                   control={<Switch label="Share compute" on={node.sharing}
+                                    onChange={(on) => (on ? node.setSharing(true) : node.requestPause())} />} />
+            : <Row title="Share compute" description="Always on: your organization manages this device." control={null} />}
+          {/* Pausing on battery is a pause too. */}
+          {canPause(managedStatus) && (
+            <Row title="Only while plugged in"
+                 description={power.view && !power.view.has_battery ? 'No battery on this device.' : 'Pause on battery, resume on power.'}
+                 control={<Switch label="Only while plugged in" on={power.view?.plugged_in_only ?? false}
+                                  disabled={!power.view?.has_battery} onChange={power.setPluggedInOnly} />} />
+          )}
+          {!isManaged && (
+            <Row title="Open at login" description="Start in the menu bar so sharing resumes."
+                 control={<Switch label="Open at login" on={atLogin ?? false} disabled={atLogin === null}
+                                  onChange={setAtLogin} />} />
+          )}
         </Group>
 
         <Group title="This device">
-          <NodeNameRow />
+          {isManaged ? <ManagedNodeNameRow /> : <NodeNameRow />}
           <Row title="Model cache"
                description={cache ? <span title={cache.path}>{formatGB(cache.size_bytes)} · {cache.path}</span> : 'Calculating…'}
                control={<GhostButton onClick={revealCache} disabled={!cache}>Reveal</GhostButton>} />
@@ -85,12 +94,22 @@ export function SettingsPage() {
       <div className="flex flex-col gap-4">
         <LocalApiSection model={node.orgModelRef} />
 
-        <Group title="Account">
-          <Row title={user?.email ?? 'Signed in'} description="Team, models and keys live on the web."
-               control={<GhostButton onClick={() => openInBrowser(WEB_CONSOLE_URL)}>Web console</GhostButton>} />
-          <Row title={`Nodea ${appVersion}`} description="Updates install when you restart."
-               control={<GhostButton onClick={logout}>Sign out</GhostButton>} />
-        </Group>
+        {isManaged ? (
+          <Group title="Organization">
+            <Row title={`Managed by ${managedStatus?.org_name ?? 'your organization'}`}
+                 description={managedStatus?.member ?? 'This device connects as itself.'} control={null} />
+            <Row title={`Nodea ${appVersion}`}
+                 description={canSelfUpdate(managedStatus) ? 'Updates install when you restart.' : 'Updates are managed by your organization.'}
+                 control={null} />
+          </Group>
+        ) : (
+          <Group title="Account">
+            <Row title={user?.email ?? 'Signed in'} description="Team, models and keys live on the web."
+                 control={<GhostButton onClick={() => openInBrowser(WEB_CONSOLE_URL)}>Web console</GhostButton>} />
+            <Row title={`Nodea ${appVersion}`} description="Updates install when you restart."
+                 control={<GhostButton onClick={logout}>Sign out</GhostButton>} />
+          </Group>
+        )}
       </div>
     </div>
   )
@@ -137,14 +156,21 @@ function LocalApiSection({ model }: { model: string | null }) {
   const [copied, setCopied] = useState<string | null>(null)
   const [served, setServed] = useState<string | null>(null)
   const [codeOpen, setCodeOpen] = useState(false)
+  const { isManaged } = useAuth()
+  // A managed device reads them with its own token (GET /device/v1/self).
+  const deviceSelf = useDeviceSelf(isManaged)
 
   // The snippet names a model by its registry ref, as the API expects; one a
   // device serves right now answers it, an enabled one not yet loaded may not.
   useEffect(() => {
+    if (isManaged) {
+      setServed(deviceSelf?.available_models[0] ?? null)
+      return
+    }
     apiClient.getAvailableModels()
       .then((models) => setServed(models[0] ?? null))
       .catch(() => setServed(null))
-  }, [model])
+  }, [model, isManaged, deviceSelf])
 
   if (!view) return null
   const modelRef = served ?? model ?? 'your-model'
@@ -352,6 +378,12 @@ function NodeNameRow() {
            } />
     </form>
   )
+}
+
+/* A managed device's name is its organization's to change. */
+function ManagedNodeNameRow() {
+  const deviceSelf = useDeviceSelf(true)
+  return <Row title="Node name" description={deviceSelf?.device.name ?? 'Loading…'} control={null} />
 }
 
 function Row({ title, description, control }: {

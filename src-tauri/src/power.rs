@@ -2,11 +2,15 @@
 // battery and resumes when it is plugged back in. Only the pauses this module
 // made are undone - a pause the user chose stays. The preference, and whether
 // the current pause is ours, outlive a restart in `power.json`.
+//
+// A managed device whose policy forbids pausing never pauses for the battery:
+// the stored preference is ignored (and reported off) while the policy holds.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const CONFIG_FILE: &str = "power.json";
+const NOT_ALLOWED: &str = "This device's organization does not allow pausing sharing";
 
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct Config {
@@ -71,6 +75,8 @@ pub fn read_on_battery() -> Option<bool> {
 pub struct PowerSettings {
     dir: PathBuf,
     config: Mutex<Config>,
+    /// False on a managed device whose policy forbids pausing.
+    pause_allowed: bool,
 }
 
 impl PowerSettings {
@@ -82,11 +88,25 @@ impl PowerSettings {
         Self {
             dir: dir.to_path_buf(),
             config: Mutex::new(config),
+            pause_allowed: true,
         }
     }
 
+    /// Settings that never pause sharing: a managed policy forbids it.
+    pub fn without_pause(mut self) -> Self {
+        self.pause_allowed = false;
+        self
+    }
+
+    /// The preference in effect: off whatever is stored when pausing is not
+    /// allowed.
     pub fn plugged_in_only(&self) -> bool {
-        self.config.lock().unwrap().plugged_in_only
+        self.pause_allowed && self.config.lock().unwrap().plugged_in_only
+    }
+
+    /// Whether a start on battery waits for power instead of sharing.
+    pub fn holds_at_start(&self, on_battery: Option<bool>) -> bool {
+        self.plugged_in_only() && on_battery == Some(true)
     }
 
     pub fn paused_for_battery(&self) -> bool {
@@ -94,10 +114,16 @@ impl PowerSettings {
     }
 
     pub fn set_plugged_in_only(&self, on: bool) -> Result<(), String> {
+        if on && !self.pause_allowed {
+            return Err(NOT_ALLOWED.to_string());
+        }
         self.update(|c| c.plugged_in_only = on)
     }
 
     pub fn set_paused_for_battery(&self, paused: bool) -> Result<(), String> {
+        if paused && !self.pause_allowed {
+            return Err(NOT_ALLOWED.to_string());
+        }
         self.update(|c| c.paused_for_battery = paused)
     }
 
@@ -106,7 +132,7 @@ impl PowerSettings {
         PowerView {
             has_battery: on_battery.is_some(),
             on_battery: on_battery.unwrap_or(false),
-            plugged_in_only: config.plugged_in_only,
+            plugged_in_only: self.pause_allowed && config.plugged_in_only,
             paused_for_battery: config.paused_for_battery,
         }
     }
@@ -179,5 +205,68 @@ mod tests {
         let view = PowerSettings::new(dir.path()).view(None);
         assert!(!view.has_battery);
         assert!(!view.on_battery);
+    }
+
+    #[test]
+    fn without_pause_the_stored_preference_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        PowerSettings::new(dir.path())
+            .set_plugged_in_only(true)
+            .unwrap();
+
+        let locked = PowerSettings::new(dir.path()).without_pause();
+        assert!(!locked.plugged_in_only());
+        assert!(!locked.view(Some(true)).plugged_in_only);
+        // So going on battery pauses nothing.
+        assert_eq!(
+            decide(locked.plugged_in_only(), true, true, false, true),
+            Action::None
+        );
+        assert!(!locked.holds_at_start(Some(true)));
+        // The stored preference is kept for when the policy changes.
+        assert!(PowerSettings::new(dir.path()).plugged_in_only());
+    }
+
+    #[test]
+    fn without_pause_nothing_can_turn_on_a_battery_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = PowerSettings::new(dir.path()).without_pause();
+        assert!(locked.set_plugged_in_only(true).is_err());
+        assert!(locked.set_paused_for_battery(true).is_err());
+        assert!(!locked.paused_for_battery());
+        // Turning things off stays possible.
+        assert!(locked.set_plugged_in_only(false).is_ok());
+        assert!(locked.set_paused_for_battery(false).is_ok());
+    }
+
+    #[test]
+    fn without_pause_an_earlier_battery_pause_is_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = PowerSettings::new(dir.path());
+        settings.set_plugged_in_only(true).unwrap();
+        settings.set_paused_for_battery(true).unwrap();
+
+        let locked = PowerSettings::new(dir.path()).without_pause();
+        assert_eq!(
+            decide(
+                locked.plugged_in_only(),
+                true,
+                false,
+                locked.paused_for_battery(),
+                false
+            ),
+            Action::Resume
+        );
+    }
+
+    #[test]
+    fn a_start_on_battery_holds_only_with_the_setting_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = PowerSettings::new(dir.path());
+        assert!(!settings.holds_at_start(Some(true)));
+        settings.set_plugged_in_only(true).unwrap();
+        assert!(settings.holds_at_start(Some(true)));
+        assert!(!settings.holds_at_start(Some(false)));
+        assert!(!settings.holds_at_start(None));
     }
 }

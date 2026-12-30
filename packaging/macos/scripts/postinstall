@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs as root after the payload is in place: /Applications/Nodea.app and
+# /Library/LaunchAgents/com.getnodea.app.plist. Makes the LaunchAgent
+# loadable and starts it for the user logged in at the console, so the app
+# runs now instead of at the next login. Never fails the install.
+AGENT=/Library/LaunchAgents/com.getnodea.app.plist
+LABEL=com.getnodea.app
+
+chown root:wheel "$AGENT"
+chmod 644 "$AGENT"
+
+USER_ID=$(stat -f %u /dev/console 2>/dev/null || echo 0)
+if [ "$USER_ID" -gt 0 ] 2>/dev/null; then
+  # An upgrade replaces a running agent.
+  launchctl bootout "gui/$USER_ID/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$USER_ID" "$AGENT" 2>/dev/null || true
+fi
+exit 0

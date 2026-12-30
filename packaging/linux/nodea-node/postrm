@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+# Purging forgets the device: its id, key and downloaded models. The
+# configuration in /etc/nodea and the nodea user stay.
+if [ "$1" = purge ]; then
+  rm -rf /var/lib/nodea
+fi
+
+exit 0

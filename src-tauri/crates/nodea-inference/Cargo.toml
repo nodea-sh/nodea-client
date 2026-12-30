@@ -12,6 +12,9 @@ default = []
 # Vulkan on Windows and Linux. Without either, llama.cpp runs on the CPU.
 metal = ["llama-cpp-4/metal"]
 vulkan = ["llama-cpp-4/vulkan"]
+# NVIDIA GPUs through CUDA, for the headless node on Linux (needs the CUDA
+# toolkit to build and its runtime libraries to run).
+cuda = ["llama-cpp-4/cuda"]
 
 [dependencies]
 nodea-proto = { path = "../nodea-proto" }

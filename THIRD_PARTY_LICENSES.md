@@ -3131,6 +3131,7 @@ Used by:
 - serde_spanned 0.6.9 (https://github.com/toml-rs/toml)
 - tokio-io-timeout 1.2.1 (https://github.com/sfackler/tokio-io-timeout)
 - toml 0.8.2 (https://github.com/toml-rs/toml)
+- toml 0.9.11+spec-1.1.0 (https://github.com/toml-rs/toml)
 - toml_datetime 0.7.5+spec-1.1.0 (https://github.com/toml-rs/toml)
 - toml_edit 0.19.15 (https://github.com/toml-rs/toml)
 - toml_edit 0.20.2 (https://github.com/toml-rs/toml)
@@ -12498,6 +12499,7 @@ SOFTWARE.
 Used by:
 
 - winreg 0.50.0 (https://github.com/gentoo90/winreg-rs)
+- winreg 0.55.0 (https://github.com/gentoo90/winreg-rs)
 
 ```text
 Copyright (c) 2015 Igor Shaula

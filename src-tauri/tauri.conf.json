@@ -28,8 +28,21 @@
     "windows": {
       "wix": {
         "upgradeCode": "c00cab28-27d5-5e3e-8e36-e12baad322b3",
-        "fragmentPaths": ["./windows/fragments/p2p-firewall.wxs"],
-        "componentRefs": ["NodeaP2PFirewall"]
+        "fragmentPaths": [
+          "./windows/fragments/p2p-firewall.wxs",
+          "./windows/fragments/managed-install.wxs"
+        ],
+        "componentRefs": ["NodeaP2PFirewall"],
+        "componentGroupRefs": ["NodeaManagedInstall"]
+      },
+      "webviewInstallMode": { "type": "embedBootstrapper" }
+    },
+    "linux": {
+      "deb": {
+        "files": { "/etc/xdg/autostart/nodea.desktop": "../packaging/linux/nodea-autostart.desktop" }
+      },
+      "rpm": {
+        "files": { "/etc/xdg/autostart/nodea.desktop": "../packaging/linux/nodea-autostart.desktop" }
       }
     }
   },

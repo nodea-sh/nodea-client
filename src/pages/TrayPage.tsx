@@ -9,6 +9,7 @@ import { useShellState } from '@/hooks/useShell'
 import { useServedTokens } from '@/hooks/useServedTokens'
 import { useUpdater } from '@/hooks/useUpdater'
 import { isDemoMode } from '@/lib/mockTauri'
+import { canSelfUpdate, managedCopy, showPauseControl } from '@/lib/managed'
 import { nodeHealth, type Tone } from '@/lib/nodeHealth'
 import { DemoSwitcher } from '@/components/DemoSwitcher'
 import { PausePoolDialog } from '@/components/NodeStatusWidget'
@@ -35,7 +36,9 @@ const KEYS = isMac ? { open: '⌘O', settings: '⌘,', quit: '⌘Q' } : null
 export function TrayPage() {
   const demo = isDemoMode()
   const { node } = useShellState({ passive: !demo })
-  const { accountInactive } = useAuth()
+  const { accountInactive, managedStatus } = useAuth()
+  // A managed device that is not active says why instead of a node status.
+  const managedState = managedCopy(managedStatus)
   const { update, restart } = useUpdater()
   const navigate = useNavigate()
   const health = nodeHealth(node, accountInactive)
@@ -91,31 +94,36 @@ export function TrayPage() {
     return () => window.removeEventListener('keydown', onKey)
   }, [demo])
 
-  const status = node.phase === 'downloading' ? `${health.headline} · ${Math.round(node.downloadProgress)}%` : health.headline
+  const status = managedState
+    ? managedState.label
+    : node.phase === 'downloading' ? `${health.headline} · ${Math.round(node.downloadProgress)}%` : health.headline
+  const dot = managedState ? DOT[managedState.tone] : DOT[health.tone]
 
   const popover = (
     <div ref={menu} className={`tray-menu ${demo ? 'floating' : ''}`}>
       <div className="tray-head">
         <span className="tray-title">Nodea</span>
-        <button role="switch" aria-label="Share compute" aria-checked={node.sharing} disabled={!ready}
-                className="tray-switch" onClick={() => (node.sharing ? pause() : node.setSharing(true))} />
+        {!managedState && showPauseControl(managedStatus, node.sharing) && (
+          <button role="switch" aria-label="Share compute" aria-checked={node.sharing} disabled={!ready}
+                  className="tray-switch" onClick={() => (node.sharing ? pause() : node.setSharing(true))} />
+        )}
       </div>
       <div className="tray-block">
         <div className="tray-line">
-          <span className="tray-dot" style={{ background: DOT[health.tone] }} />
+          <span className="tray-dot" style={{ background: dot }} />
           <span>{status}</span>
         </div>
-        {node.phase === 'serving' && node.sharing && served !== null && (
+        {!managedState && node.phase === 'serving' && node.sharing && served !== null && (
           <div className="tray-line quiet"><span>{compact.format(served)} tokens served in 24h</span></div>
         )}
-        {(node.phase === 'downloading' || node.phase === 'loading') && (
+        {!managedState && (node.phase === 'downloading' || node.phase === 'loading') && (
           <div className="tray-progress">
             {node.phase === 'downloading'
               ? <div style={{ width: `${node.downloadProgress}%` }} />
               : <div className="indeterminate" />}
           </div>
         )}
-        {(node.phase === 'offline' || node.phase === 'stalled') && (
+        {!managedState && (node.phase === 'offline' || node.phase === 'stalled') && (
           <button className="tray-retry" onClick={node.retry}>Retry</button>
         )}
       </div>
@@ -123,7 +131,7 @@ export function TrayPage() {
       <div className="tray-sep" />
       <MenuItem onClick={() => openApp()} hint={KEYS?.open}>Open Nodea</MenuItem>
       <MenuItem onClick={() => openApp('/settings')} hint={KEYS?.settings}>Settings…</MenuItem>
-      {(update.state === 'ready' || update.state === 'installing') && (
+      {canSelfUpdate(managedStatus) && (update.state === 'ready' || update.state === 'installing') && (
         <MenuItem onClick={restart} disabled={update.state === 'installing'}>
           {update.state === 'ready' ? 'Restart to Update' : 'Installing Update…'}
         </MenuItem>

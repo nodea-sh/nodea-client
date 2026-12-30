@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { apiClient, type TokenStatsResponse } from '@/lib/api'
+import { apiClient, deviceApiClient, type TokenStatsResponse } from '@/lib/api'
+import { useAuth } from '@/contexts/AuthContext'
 import { isReadyPhase } from '@/hooks/useNodePhase'
 import { useShell } from '@/hooks/useShell'
 import { useNodeEvents } from '@/hooks/useNodeEvents'
@@ -14,14 +15,17 @@ export function ActivityPage() {
   const { events } = useNodeEvents()
   const [range, setRange] = useState<ChartRange>('1d')
   const [stats, setStats] = useState<TokenStatsResponse[]>([])
+  // A managed device reads only its own figures, with its own token.
+  const { isManaged } = useAuth()
 
   useEffect(() => {
     let cancelled = false
-    const refresh = () => apiClient.getGeneratedTokens(range).then((s) => !cancelled && setStats(s)).catch(console.error)
+    const read = () => (isManaged ? deviceApiClient.getTokens(range) : apiClient.getGeneratedTokens(range))
+    const refresh = () => read().then((s) => !cancelled && setStats(s)).catch(console.error)
     refresh()
     const t = setInterval(refresh, 15_000)
     return () => { cancelled = true; clearInterval(t) }
-  }, [range])
+  }, [range, isManaged])
 
   const total = stats.reduce((s, x) => s + x.value, 0)
   const reconnects = events.filter((e) => e.text.startsWith('Reconnected')).length
@@ -38,7 +42,7 @@ export function ActivityPage() {
               <Kicker>Served · {RANGE_LABEL[range]}</Kicker>
               <div className="mt-1.5 flex items-baseline gap-1.5">
                 <span className="text-[22px] font-semibold leading-none tracking-[-0.02em] text-[var(--n-text)] tabular-nums">{fmt.format(total)}</span>
-                <span className="text-[12px] font-medium text-[var(--n-text-4)]">tokens, all your devices</span>
+                <span className="text-[12px] font-medium text-[var(--n-text-4)]">tokens, {isManaged ? 'this device' : 'all your devices'}</span>
               </div>
             </div>
           } />

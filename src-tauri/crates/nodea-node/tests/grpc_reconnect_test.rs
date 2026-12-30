@@ -156,3 +156,13 @@ fn a_connect_close_cycle_never_climbs_to_the_cap() {
         assert_eq!(retry_delay_secs(attempt), 2);
     }
 }
+
+#[test]
+fn a_device_limit_is_terminal_and_says_so() {
+    let limit = ConnectError::DeviceLimit("plan limit".to_string());
+    assert!(limit.is_terminal(), "terminal for a signed-in user");
+    assert!(limit.is_device_limit());
+    assert!(!limit.is_unauthenticated());
+    assert_eq!(limit.message(), "plan limit");
+    assert!(!ConnectError::Terminal("x".into()).is_device_limit());
+}

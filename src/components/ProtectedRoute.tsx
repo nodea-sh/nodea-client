@@ -1,8 +1,12 @@
-import { Navigate } from 'react-router-dom'
+import { Navigate, useLocation } from 'react-router-dom'
 import { useAuth } from '@/contexts/AuthContext'
+import { ManagedStateScreen } from '@/components/ManagedStateScreen'
 
-export function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated, isLoading, organization, organizationLoadError, refreshOrganization, wasAccountDeleted } = useAuth()
+/** `managedScreen`: show a managed device's state screen instead of the
+ * page while it is not active. The tray popover says it in its own status
+ * line instead. */
+export function ProtectedRoute({ children, managedScreen = true }: { children: React.ReactNode; managedScreen?: boolean }) {
+  const { isAuthenticated, isLoading, organization, organizationLoadError, refreshOrganization, wasAccountDeleted, managedStatus, isManaged } = useAuth()
 
   if (isLoading) {
     return (
@@ -13,6 +17,13 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
         </div>
       </div>
     )
+  }
+
+  // A managed device skips signing in, organizations and onboarding: the
+  // device connects as itself, once its organization has approved it.
+  if (isManaged && managedStatus) {
+    if (managedStatus.state !== 'active' && managedScreen) return <ManagedStateScreen status={managedStatus} />
+    return <>{children}</>
   }
 
   if (!isAuthenticated) {
@@ -61,5 +72,16 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
     return <Navigate to="/onboarding" replace />
   }
 
+  return <>{children}</>
+}
+
+/** Pages for a signed-in user's account (login, signup, password reset,
+ * invitations): none of them exist on a managed device. */
+export function UserOnly({ children }: { children: React.ReactNode }) {
+  const { managedStatus, isManaged } = useAuth()
+  const { search } = useLocation()
+  // Unknown only in the app, for the one call that asks the host.
+  if (!managedStatus) return null
+  if (isManaged) return <Navigate to={{ pathname: '/status', search }} replace />
   return <>{children}</>
 }

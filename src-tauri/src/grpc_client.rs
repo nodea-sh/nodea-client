@@ -11,6 +11,7 @@ use crate::{
     MessageLogEntry,
 };
 use ai4all_tauri::catalogue;
+use ai4all_tauri::credential::Credential;
 use ai4all_tauri::node::{self, NodeCore, NodeEvents, PoolPart};
 use futures::stream::{self, StreamExt};
 use std::sync::Arc;
@@ -79,8 +80,13 @@ async fn log_connection_error(
     .await;
 }
 
-/// Validate connection requirements before attempting to connect
-fn validate_connection_requirements(access_token: &str, device_id: &str) -> Result<(), String> {
+/// Validate connection requirements before attempting to connect. Only a
+/// user's token is known to be a JWT; a device access token is opaque here.
+fn validate_connection_requirements(
+    access_token: &str,
+    device_id: &str,
+    expect_jwt: bool,
+) -> Result<(), String> {
     // Check access token is present and not empty
     if access_token.is_empty() {
         return Err("Access token is empty".to_string());
@@ -88,7 +94,7 @@ fn validate_connection_requirements(access_token: &str, device_id: &str) -> Resu
 
     // Basic JWT format validation (should have 3 parts separated by dots)
     let parts: Vec<&str> = access_token.split('.').collect();
-    if parts.len() != 3 {
+    if expect_jwt && parts.len() != 3 {
         return Err("Access token format is invalid (not a valid JWT)".to_string());
     }
 
@@ -130,11 +136,22 @@ pub async fn connect_with_retry(
         // or anywhere else - could never reach it, and a node whose stream
         // dropped after its token expired retried the same dead credential
         // until the 60s backoff cap, forever.
-        let access_token = match state.access_token.lock().await.clone() {
-            Some(token) => token,
-            None => {
-                println!("No access token; nothing to connect with");
-                return Err("Not authenticated".into());
+        let access_token = match state.credential.as_ref() {
+            Credential::User(user) => match user.access_token.lock().await.clone() {
+                Some(token) => token,
+                None => {
+                    println!("No access token; nothing to connect with");
+                    return Err("Not authenticated".into());
+                }
+            },
+            // Enrolls, waits while pending and retries transient failures
+            // first; revoked or misconfigured ends the loop.
+            Credential::Device(_) => {
+                match crate::managed_mode::device_token(&state, &app_handle, &cancel_token).await {
+                    None => return Ok(()),
+                    Some(Ok(token)) => token,
+                    Some(Err(e)) => return Err(e.into()),
+                }
             }
         };
 
@@ -144,7 +161,7 @@ pub async fn connect_with_retry(
         // Attempt connection and immediately reduce the error to owned data
         // for Send safety.
         let mut established = false;
-        let (error_msg, terminal, unauthenticated) = {
+        let (error_msg, terminal, unauthenticated, device_limit) = {
             let result = connect_and_stream_with_server(
                 access_token,
                 device_id.clone(),
@@ -165,45 +182,74 @@ pub async fn connect_with_retry(
                     let msg = e.message().to_string();
                     println!("Connection failed on attempt {}: {}", attempt, msg);
                     debug_log(&format!("Connection attempt {} failed: {}", attempt, msg));
-                    (msg, e.is_terminal(), e.is_unauthenticated())
+                    (
+                        msg,
+                        e.is_terminal(),
+                        e.is_unauthenticated(),
+                        e.is_device_limit(),
+                    )
                 }
             }
         };
 
-        // Refused credentials: fetch a new token and try again at once. Only a
-        // refresh that *fails* is the user's problem.
-        if unauthenticated {
-            if !refreshed {
-                refreshed = true;
-                if crate::refresh_access_token_into_state(&state, &app_handle)
-                    .await
-                    .is_some()
+        if let Some(device) = state.credential.device() {
+            // A managed device at the plan's device limit waits for room.
+            if device_limit {
+                println!(
+                    "Device limit reached; trying again in {:?}",
+                    crate::managed_session::CAPACITY_RETRY
+                );
+                if crate::managed_mode::wait_for_capacity(&state, &app_handle, &cancel_token).await
                 {
-                    log_message(
-                        &state.message_log,
-                        &app_handle,
-                        "Authentication",
-                        "Access token refreshed; reconnecting",
-                    )
-                    .await;
-                    continue;
+                    return Ok(());
                 }
+                attempt = 0;
+                continue;
             }
-            println!("Not retrying - {} (token refresh did not help)", error_msg);
-            return Err(error_msg.into());
-        }
-        refreshed = false;
-
-        // A device-limit rejection is terminal - another attempt presents the
-        // same plan.
-        {
-            let current_status = state.connection_status.lock().await;
-            let at_device_limit = should_skip_retry(&current_status);
-            drop(current_status);
-
-            if terminal || at_device_limit {
+            // Refused: the token endpoint says what changed (pending,
+            // revoked...) at the next attempt, after the backoff.
+            if unauthenticated {
+                device.invalidate().await;
+            } else if terminal {
                 println!("Not retrying - {}", error_msg);
                 return Err(error_msg.into());
+            }
+        } else {
+            // Refused credentials: fetch a new token and try again at once. Only a
+            // refresh that *fails* is the user's problem.
+            if unauthenticated {
+                if !refreshed {
+                    refreshed = true;
+                    if crate::refresh_access_token_into_state(&state, &app_handle)
+                        .await
+                        .is_some()
+                    {
+                        log_message(
+                            &state.message_log,
+                            &app_handle,
+                            "Authentication",
+                            "Access token refreshed; reconnecting",
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                println!("Not retrying - {} (token refresh did not help)", error_msg);
+                return Err(error_msg.into());
+            }
+            refreshed = false;
+
+            // A device-limit rejection is terminal - another attempt presents the
+            // same plan.
+            {
+                let current_status = state.connection_status.lock().await;
+                let at_device_limit = should_skip_retry(&current_status);
+                drop(current_status);
+
+                if terminal || at_device_limit {
+                    println!("Not retrying - {}", error_msg);
+                    return Err(error_msg.into());
+                }
             }
         }
 
@@ -280,7 +326,8 @@ pub async fn connect_and_stream_with_server(
     println!("Connecting to gRPC server: {}", grpc_server);
 
     // Validate connection requirements before attempting to connect
-    if let Err(e) = validate_connection_requirements(&access_token, &device_id) {
+    let managed = state.credential.is_managed();
+    if let Err(e) = validate_connection_requirements(&access_token, &device_id, !managed) {
         log_connection_error(&state, &app_handle, "Validation Failed", &e).await;
         set_connection_status(
             &state,
@@ -399,6 +446,24 @@ pub async fn connect_and_stream_with_server(
     println!("Initiating stream_events connection...");
     let response = match client.stream_events(request).await {
         Ok(response) => response,
+        Err(e) if is_device_limit_error(&e) && managed => {
+            // A managed device does not show the user's device-limit screen:
+            // it waits for room (see connect_with_retry).
+            let error_msg = format!(
+                "The organization has reached its plan's device limit: {}",
+                e.message()
+            );
+            log_connection_error(&state, &app_handle, "Device Limit Reached", &error_msg).await;
+            set_connection_status(
+                &state,
+                &app_handle,
+                status::ConnectionStatus::Error {
+                    message: error_msg.clone(),
+                },
+            )
+            .await;
+            return Err(ConnectError::DeviceLimit(error_msg));
+        }
         Err(e) if is_device_limit_error(&e) => {
             // The org has hit its plan's device limit - retrying won't help,
             // so this is surfaced as a distinct, non-retryable status.
@@ -412,7 +477,7 @@ pub async fn connect_and_stream_with_server(
                 },
             )
             .await;
-            return Err(ConnectError::Terminal(error_msg));
+            return Err(ConnectError::DeviceLimit(error_msg));
         }
         Err(e) if is_auth_error(&e) => {
             // Refusing the *token we hold* is not the same as refusing the
@@ -421,14 +486,16 @@ pub async fn connect_and_stream_with_server(
             // The retry loop refreshes and tries once more before giving up.
             let error_msg = format!("Authentication rejected by the server: {}", e.message());
             log_connection_error(&state, &app_handle, "Authentication Failed", &error_msg).await;
-            set_connection_status(
-                &state,
-                &app_handle,
+            // A managed device is not an account the server refused: the
+            // token endpoint decides what it is before the next attempt.
+            let new_status = if managed {
+                status::ConnectionStatus::Connecting
+            } else {
                 status::ConnectionStatus::Refused {
                     message: e.message().to_string(),
-                },
-            )
-            .await;
+                }
+            };
+            set_connection_status(&state, &app_handle, new_status).await;
             return Err(ConnectError::Unauthenticated(error_msg));
         }
         Err(e) => {
@@ -767,7 +834,7 @@ async fn device_identity(state: &AppState, device_id: &str) -> DeviceIdentity {
         // total_memory_mb. Total RAM is what macOS always sent here.
         free_memory_mb: memory.total_memory_mb,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: ai4all_tauri::node_capabilities(),
+        capabilities: capabilities(state.credential.is_managed()),
         total_memory_mb: memory.total_memory_mb,
         available_memory_mb: memory.available_memory_mb,
         accelerator_memory_mb: memory.accelerator_memory_mb,
@@ -777,6 +844,15 @@ async fn device_identity(state: &AppState, device_id: &str) -> DeviceIdentity {
         loaded_model_n_ctx: resident.n_ctx,
         loaded_models: resident.models,
     }
+}
+
+/// What this build can do, plus `managed_v1` on a managed device.
+fn capabilities(managed: bool) -> Vec<String> {
+    let mut capabilities = ai4all_tauri::node_capabilities();
+    if managed {
+        capabilities.push(crate::managed_session::MANAGED_CAPABILITY.to_string());
+    }
+    capabilities
 }
 
 /// After a load from the app itself (not the backend): update the Status
@@ -890,6 +966,21 @@ async fn log_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_managed_device_reports_managed_v1() {
+        assert!(capabilities(true).contains(&"managed_v1".to_string()));
+        assert!(!capabilities(false).contains(&"managed_v1".to_string()));
+        assert_eq!(capabilities(false), ai4all_tauri::node_capabilities());
+    }
+
+    #[test]
+    fn only_a_user_token_must_look_like_a_jwt() {
+        assert!(validate_connection_requirements("opaque", "dev", true).is_err());
+        assert!(validate_connection_requirements("opaque", "dev", false).is_ok());
+        assert!(validate_connection_requirements("a.b.c", "dev", true).is_ok());
+        assert!(validate_connection_requirements("", "dev", false).is_err());
+    }
 
     #[test]
     fn resource_exhausted_status_is_a_device_limit_error() {

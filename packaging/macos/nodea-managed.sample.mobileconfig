@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- A sample configuration profile for an MDM: replace the enrollment token
+     (and the email, usually an MDM variable such as $EMAIL) before use.
+     1. Custom settings for domain com.getnodea.app: the managed
+        configuration Nodea reads from /Library/Managed Preferences.
+     2. A managed login item rule for the package's LaunchAgent, so macOS 13
+        and later does not ask the user to allow it. -->
+<plist version="1.0">
+<dict>
+	<key>PayloadDisplayName</key>
+	<string>Nodea</string>
+	<key>PayloadDescription</key>
+	<string>Enrolls Nodea into your organization and starts it at login.</string>
+	<key>PayloadIdentifier</key>
+	<string>com.getnodea.app.profile</string>
+	<key>PayloadOrganization</key>
+	<string>Your organization</string>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>80224C48-E8DB-400B-887D-07610600FA92</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadDisplayName</key>
+			<string>Nodea managed configuration</string>
+			<key>PayloadIdentifier</key>
+			<string>com.getnodea.app.profile.settings</string>
+			<key>PayloadType</key>
+			<string>com.getnodea.app</string>
+			<key>PayloadUUID</key>
+			<string>36CD1A14-ED60-4EEF-B4A4-4E58090C0919</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>EnrollmentToken</key>
+			<string>REPLACE_WITH_YOUR_ENROLLMENT_TOKEN</string>
+			<key>UserEmail</key>
+			<string>user@example.com</string>
+			<key>SharingDefault</key>
+			<true/>
+			<key>AllowPause</key>
+			<true/>
+			<key>DisableSelfUpdate</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PayloadDisplayName</key>
+			<string>Nodea login item</string>
+			<key>PayloadIdentifier</key>
+			<string>com.getnodea.app.profile.loginitem</string>
+			<key>PayloadType</key>
+			<string>com.apple.servicemanagement</string>
+			<key>PayloadUUID</key>
+			<string>C778C89E-F3E0-49E8-9CF0-B0B6323206C1</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>Rules</key>
+			<array>
+				<dict>
+					<key>Comment</key>
+					<string>The package's LaunchAgent</string>
+					<key>RuleType</key>
+					<string>Label</string>
+					<key>RuleValue</key>
+					<string>com.getnodea.app</string>
+				</dict>
+				<dict>
+					<key>Comment</key>
+					<string>Nodea</string>
+					<key>RuleType</key>
+					<string>BundleIdentifier</string>
+					<key>RuleValue</key>
+					<string>com.getnodea.app</string>
+				</dict>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

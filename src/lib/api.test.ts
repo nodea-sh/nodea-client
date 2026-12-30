@@ -4,7 +4,7 @@ const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke }))
 vi.mock('./demoMode', () => ({ isDemoMode: () => false }))
 
-import { apiClient, ApiError } from './api'
+import { apiClient, deviceApiClient, ApiError } from './api'
 
 const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
 const unauthorized = (body: unknown = {}) => new Response(JSON.stringify(body), { status: 401 })
@@ -130,5 +130,47 @@ describe('ApiClient generated tokens', () => {
   it('narrows the series to one device', async () => {
     await apiClient.getGeneratedTokens('1d', 'dev 1')
     expect(url()).toMatch(/\/v1\/generated-tokens-ts\?range=1d&device_id=dev%201$/)
+  })
+})
+
+describe('DeviceApiClient', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    invoke.mockReset()
+    invoke.mockResolvedValue('device-token')
+    fetchMock = vi.fn().mockResolvedValue(ok({ device: { id: 'd1' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    apiClient.setToken('user-token')
+  })
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  const call = (n = 0) => fetchMock.mock.calls[n] as [string, RequestInit & { headers: Record<string, string> }]
+
+  it('reads /device/v1/self at the API root with the device access token, never the user token', async () => {
+    await expect(deviceApiClient.getSelf()).resolves.toEqual({ device: { id: 'd1' } })
+    expect(invoke).toHaveBeenCalledWith('device_access_token')
+    const [url, init] = call()
+    expect(url).toMatch(/\/device\/v1\/self$/)
+    expect(url).not.toContain('/site/')
+    expect(init.headers.Authorization).toBe('Bearer device-token')
+  })
+
+  it('reads this device\'s served tokens for a range', async () => {
+    fetchMock.mockResolvedValue(ok([]))
+    await deviceApiClient.getTokens('1w')
+    expect(call()[0]).toMatch(/\/device\/v1\/self\/tokens-ts\?range=1w$/)
+  })
+
+  it('carries the backend\'s error_code', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ error_code: 'device_revoked' }), { status: 403 }))
+    await expect(deviceApiClient.getSelf()).rejects.toMatchObject({ status: 403, code: 'device_revoked' })
+  })
+
+  it('sends nothing without a device access token', async () => {
+    invoke.mockResolvedValue(null)
+    await expect(deviceApiClient.getSelf()).rejects.toMatchObject({ status: 401, code: 'device_token_required' })
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

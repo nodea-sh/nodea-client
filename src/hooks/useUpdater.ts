@@ -22,6 +22,8 @@ export type CheckOutcome =
   | { outcome: 'ready'; version: string }
   | { outcome: 'busy' }
   | { outcome: 'failed'; error: string }
+  /** A managed device whose organization updates the app. */
+  | { outcome: 'disabled' }
 
 const LAST_VERSION_KEY = 'nodea.lastVersion'
 
@@ -47,6 +49,9 @@ export function showCheckOutcome(outcome: CheckOutcome) {
       break
     case 'failed':
       toast.error("Couldn't check for updates", { description: outcome.error })
+      break
+    case 'disabled':
+      toast('Updates are managed by your organization')
       break
   }
 }

@@ -31,6 +31,9 @@ pub enum ConnectError {
     Retryable(String),
     /// Retrying cannot change the outcome: the org's plan, say.
     Terminal(String),
+    /// RESOURCE_EXHAUSTED: the organization is at its plan's device limit.
+    /// Terminal for a signed-in user; a managed device waits and tries again.
+    DeviceLimit(String),
     /// The server refused the credentials. Terminal with the token in hand -
     /// but a *refreshed* token is a different credential, so the retry loop
     /// gets one chance to fetch one before giving up. Access tokens are
@@ -44,6 +47,7 @@ impl ConnectError {
         match self {
             ConnectError::Retryable(m)
             | ConnectError::Terminal(m)
+            | ConnectError::DeviceLimit(m)
             | ConnectError::Unauthenticated(m) => m,
         }
     }
@@ -54,8 +58,15 @@ impl ConnectError {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            ConnectError::Terminal(_) | ConnectError::Unauthenticated(_)
+            ConnectError::Terminal(_)
+                | ConnectError::DeviceLimit(_)
+                | ConnectError::Unauthenticated(_)
         )
+    }
+
+    /// The organization's plan device limit.
+    pub fn is_device_limit(&self) -> bool {
+        matches!(self, ConnectError::DeviceLimit(_))
     }
 
     /// Worth refreshing the token and trying once more.

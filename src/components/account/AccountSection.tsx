@@ -32,15 +32,17 @@ function openAccountInBrowser() {
  * the account is managed in the web console (spec D-8).
  */
 export function AccountSection() {
-  const { organizationLost, accountDeleted } = useAuth()
+  const { organizationLost, accountDeleted, isManaged } = useAuth()
   const [me, setMe] = useState<Me | null>(null)
   const [dialog, setDialog] = useState<'leave' | 'delete' | null>(null)
 
   useEffect(() => {
+    // A managed device has no account to leave or delete.
+    if (isManaged) return
     apiClient.getMe().then(setMe).catch(console.error)
-  }, [])
+  }, [isManaged])
 
-  if (!me) return null
+  if (isManaged || !me) return null
 
   const blocked = me.organization !== null && !me.can_leave
   const leaveText = me.leave_deletes_organization

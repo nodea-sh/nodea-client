@@ -6,6 +6,7 @@ import { isTauriApp } from '../lib/platform'
 import { isDemoMode } from '../lib/demoMode'
 import { providerNameFromToken, resolveDisplayName } from '../lib/displayName'
 import { demoSearch } from '@/lib/demoSearch'
+import { isManaged, knownManagedStatus, loadManagedStatus, onManagedStatusChanged, type ManagedStatus } from '@/lib/managed'
 
 // Initialize Supabase client for web mode
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || ''
@@ -49,6 +50,10 @@ interface AuthContextType {
   accountDeleted: () => Promise<void>
   /** Set once the account was deleted, so the login page can say so. */
   wasAccountDeleted: boolean
+  /** Managed or user mode (see src/lib/managed.ts); null until known. */
+  managedStatus: ManagedStatus | null
+  /** A managed device: nobody signs in, the device connects as itself. */
+  isManaged: boolean
 }
 
 // How often to re-check the account while the app is open. Nothing else the
@@ -73,6 +78,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [accountInactive, setAccountInactive] = useState(false)
   const [leftOrganizationName, setLeftOrganizationName] = useState<string | null>(null)
   const [wasAccountDeleted, setWasAccountDeleted] = useState(false)
+  const [managedStatus, setManagedStatus] = useState<ManagedStatus | null>(knownManagedStatus)
   const organizationRef = useRef<Organization | null>(null)
   const accountDeletedHandled = useRef(false)
   // The DEV check is repeated here so a production build drops the demo branches.
@@ -88,6 +94,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const stopSharing = useCallback(async () => {
     if (isTauriApp()) await invoke('disconnect_grpc').catch(console.error)
   }, [])
+
+  // The host reports every change of a managed device's state.
+  useEffect(() => onManagedStatusChanged(setManagedStatus), [])
 
   useEffect(() => {
     checkAuth()
@@ -245,6 +254,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [user?.uuid, isLoading])
 
   const checkAuth = async () => {
+    // A managed device has no user session: skip signing in entirely.
+    const managed = managedStatus ?? await loadManagedStatus()
+    setManagedStatus((s) => s ?? managed)
+    if (isManaged(managed)) {
+      setIsLoading(false)
+      return
+    }
+
     console.log('[checkAuth] Demo mode:', demoMode)
     if (demoMode) {
       console.log('[checkAuth] Setting up demo mode user and organization')
@@ -552,6 +569,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         organizationLost,
         accountDeleted,
         wasAccountDeleted,
+        managedStatus,
+        isManaged: isManaged(managedStatus),
       }}
     >
       {children}

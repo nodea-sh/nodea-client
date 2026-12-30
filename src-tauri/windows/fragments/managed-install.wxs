@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A managed install (an MDM or a script runs the MSI with properties):
+
+       msiexec /i Nodea-windows.msi /qn ENROLLMENT_TOKEN=nde_... USER_EMAIL=ana@example.com
+
+     ENROLLMENT_TOKEN and USER_EMAIL are hidden properties, never written to
+     the installer log. Each is written to the managed configuration key
+     HKLM\SOFTWARE\Policies\Nodea (EnrollmentToken, UserEmail) only when it
+     is set. They are written by custom actions whose command is hidden
+     (HideTarget), not by the Registry table, because the installer logs
+     every Registry table value it writes, hidden property or not. Nothing
+     removes them: an upgrade run without the properties (the in-app
+     updater's) keeps them, and uninstalling leaves them to the
+     administrator, like any policy value.
+
+     A managed device (a token given now, or already under the policy key)
+     also gets a machine-wide Run value that starts the app at login, in the
+     tray, for every user. The app sees it and turns off its own per-user
+     login entry. An unmanaged install gets no Run value. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <Property Id="ENROLLMENT_TOKEN" Secure="yes" Hidden="yes" />
+    <Property Id="USER_EMAIL" Secure="yes" Hidden="yes" />
+
+    <!-- The token an earlier managed install, or a policy, left. -->
+    <Property Id="NODEA_EXISTING_TOKEN" Secure="yes" Hidden="yes">
+      <RegistrySearch Id="NodeaExistingTokenSearch" Root="HKLM" Key="SOFTWARE\Policies\Nodea"
+        Name="EnrollmentToken" Type="raw" Win64="yes" />
+    </Property>
+
+    <CustomAction Id="NodeaWriteEnrollmentToken" Directory="INSTALLDIR" Execute="deferred" Impersonate="no"
+      HideTarget="yes" Return="check"
+      ExeCommand="&quot;[System64Folder]reg.exe&quot; add &quot;HKLM\SOFTWARE\Policies\Nodea&quot; /v EnrollmentToken /t REG_SZ /d &quot;[ENROLLMENT_TOKEN]&quot; /f /reg:64" />
+    <CustomAction Id="NodeaWriteUserEmail" Directory="INSTALLDIR" Execute="deferred" Impersonate="no"
+      HideTarget="yes" Return="check"
+      ExeCommand="&quot;[System64Folder]reg.exe&quot; add &quot;HKLM\SOFTWARE\Policies\Nodea&quot; /v UserEmail /t REG_SZ /d &quot;[USER_EMAIL]&quot; /f /reg:64" />
+
+    <InstallExecuteSequence>
+      <Custom Action="NodeaWriteEnrollmentToken" After="WriteRegistryValues">ENROLLMENT_TOKEN AND NOT REMOVE~="ALL"</Custom>
+      <Custom Action="NodeaWriteUserEmail" After="NodeaWriteEnrollmentToken">USER_EMAIL AND NOT REMOVE~="ALL"</Custom>
+    </InstallExecuteSequence>
+
+    <ComponentGroup Id="NodeaManagedInstall" Directory="INSTALLDIR">
+      <Component Id="NodeaMachineRun" Guid="4937c01b-d8c2-4c37-9990-b24af715703c" Win64="yes">
+        <Condition>ENROLLMENT_TOKEN OR NODEA_EXISTING_TOKEN</Condition>
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Nodea" Type="string"
+          Value="&quot;[INSTALLDIR]Nodea.exe&quot; --autostart" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
