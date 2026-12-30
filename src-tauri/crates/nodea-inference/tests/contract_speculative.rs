@@ -161,16 +161,16 @@ fn a_rejected_draft_leaves_the_cache_as_if_never_drafted() {
 
 #[test]
 fn a_stop_or_max_tokens_inside_a_draft_ends_the_reply_at_the_same_token() {
-    // Both serve the same requests in the same order, so each reply starts
-    // from the same cache on both.
-    let (Some(model), Some(plain)) = (load("tools", 1, false), load("tools", 1, false)) else {
-        return;
-    };
     for extra in [
         r#","max_tokens":77"#,
         r#","max_tokens":400,"stop":["cheapest(items)"]"#,
         r#","max_tokens":400"#,
     ] {
+        // Every reply starts from an empty cache, as in
+        // `same_with_and_without_drafts`.
+        let (Some(model), Some(plain)) = (load("tools", 1, false), load("tools", 1, false)) else {
+            return;
+        };
         let request = copy_request(extra);
 
         let alone = without_drafts(&plain, &request);
