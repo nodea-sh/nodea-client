@@ -1156,7 +1156,7 @@ impl Pool {
     async fn load(path: &std::path::Path, load: LoadOptions) -> Result<Self, String> {
         let header = nodea_inference::partial::gguf::read_header(path)
             .map_err(|e| format!("reading the GGUF header: {e}"))?;
-        let n_layer = header.block_count().ok_or("the GGUF has no block_count")?;
+        let n_layer = header.n_layer().ok_or("the GGUF has no block_count")?;
         let cut = n_layer / 2;
         let part = |start, end| ModelSlice::load(path, LayerRange { start, end }, load);
         Ok(Self {

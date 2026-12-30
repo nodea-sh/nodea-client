@@ -111,6 +111,15 @@ enum Classified {
     Skip,
 }
 
+/// Whether a part was written before every part kept the `rope_*` tensors, for
+/// an architecture whose models can have them. The file does not say whether
+/// they were left out, and the engine does not notice.
+fn may_lack_rope_tensors(header: &gguf::Header, is_tail: bool) -> bool {
+    header.get_u32("nodea.format_version") == Some(1)
+        && !is_tail
+        && matches!(header.arch(), Some("llama" | "phi3"))
+}
+
 fn classify_file(path: &Path, file_name: &str) -> Classified {
     let cand = match candidate(file_name) {
         Some(c) => c,
@@ -141,10 +150,13 @@ fn classify_file(path: &Path, file_name: &str) -> Classified {
         } => match gguf::read_header(path) {
             Ok(header) => {
                 let header_range = nodea_layer_range(&header);
-                let header_n = header.block_count();
+                let header_n = header.n_layer();
                 // The header's nodea.layer_range and block_count must agree with
                 // the name, or the file is corrupt (§9.2, §9.5).
-                if header_range == Some((start, end)) && header_n == Some(n_layer) {
+                if header_range == Some((start, end))
+                    && header_n == Some(n_layer)
+                    && !may_lack_rope_tensors(&header, end == n_layer)
+                {
                     Classified::Holding(Holding::Partial {
                         path: path.to_path_buf(),
                         file_name: file_name.to_string(),
@@ -267,6 +279,33 @@ mod tests {
         assert!(!d.join(&bad_n).exists(), "wrong-n partial not deleted");
         // Exactly the whole + the one good partial remain as holdings.
         assert_eq!(holdings.len(), 2, "{holdings:?}");
+    }
+
+    /// Version 1 left the rope tensors out of heads and middles, so a part of
+    /// a model that may have them is downloaded again.
+    #[test]
+    fn a_version_1_part_that_may_lack_rope_tensors_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        for (arch, start, end, kept) in [
+            ("llama", 0, 4, false),
+            ("phi3", 2, 6, false),
+            ("llama", 4, 8, true),
+            ("qwen3", 0, 4, true),
+        ] {
+            let mut kv = partial_kv(start, end);
+            for (key, value) in &mut kv {
+                match key.as_str() {
+                    "general.architecture" => *value = Value::String(arch.into()),
+                    "llama.block_count" => *key = format!("{arch}.block_count"),
+                    "nodea.format_version" => *value = Value::U32(1),
+                    _ => {}
+                }
+            }
+            let name = partial_file_name(arch, NameRange::from_half_open(start, end, 8));
+            write_gguf(&dir.path().join(&name), &kv);
+            scan(dir.path()).unwrap();
+            assert_eq!(dir.path().join(&name).exists(), kept, "{name}");
+        }
     }
 
     #[test]

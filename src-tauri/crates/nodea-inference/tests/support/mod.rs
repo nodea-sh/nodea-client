@@ -1126,6 +1126,15 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
             "contract_slice::the_relayed_tail_runs_the_same_sampler_chain",
         ],
     ),
+    // The wider list. Every architecture on it is checked by hand, by the
+    // ignored test of the same file.
+    (
+        "layer_split_v2",
+        &[
+            "contract_split_archs::a_model_with_multi_axis_positions_splits",
+            "contract_split_archs::a_model_with_learned_positions_splits",
+        ],
+    ),
     // A part holds one context of the size it was asked for and reuses it,
     // request after request; the node loads it with the placement's context
     // and reports it.

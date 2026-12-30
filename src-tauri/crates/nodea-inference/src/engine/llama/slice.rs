@@ -63,11 +63,144 @@ pub const N_BATCH: u32 = 512;
 /// `LoadShard` for an arch outside this set, and `ModelSlice::load` refuses one
 /// before it touches llama.cpp, so the error is ours and specific.
 ///
-/// A subset of the architectures the fork's layer-range test covers; a
-/// checked-in fixture shared with the backend guards against drift (§8.1).
+/// The architectures that write text and that the engine's layer-range test
+/// covers, each also checked through our own partial files
+/// (tests/contract_split_archs.rs). deepseek4, glm5-next and xing4_0 are
+/// missing because their hidden states have another axis, which
+/// `TensorCapture` does not copy. A checked-in fixture shared with the backend
+/// guards against drift (§8.1).
 pub const SPLITTABLE_ARCHS: &[&str] = &[
-    "llama", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "gemma3", "lfm2", "phi3",
+    "afmoe",
+    "aion",
+    "apertus",
+    "arcee",
+    "arctic",
+    "baichuan",
+    "bailingmoe",
+    "bailingmoe2",
+    "bailingmoe3",
+    "bienenelfe1",
+    "bloom",
+    "chatglm",
+    "clover_moe",
+    "codeshell",
+    "cohere2",
+    "cohere2moe",
+    "command-r",
+    "dbrx",
+    "deci",
+    "deepseek",
+    "deepseek2",
+    "deepseek32",
+    "domynedge",
+    "dots1",
+    "dots3note",
+    "ergo",
+    "ernie4_5",
+    "exaone",
+    "exaone-moe",
+    "exaone4",
+    "falcon",
+    "falcon-h1",
+    "flint",
+    "gemma",
+    "gemma2",
+    "gemma3",
+    "gemma4",
+    "glm-dsa",
+    "glm4",
+    "glm4moe",
+    "gpt-oss",
+    "gpt2",
+    "gptneox",
+    "granite",
+    "granite_swa",
+    "granitehybrid",
+    "granitemoe",
+    "grok",
+    "grovemoe",
+    "hunyuan-dense",
+    "hunyuan-moe",
+    "hy_v3",
+    "internlm2",
+    "jais",
+    "jais2",
+    "jamba",
+    "k2-horizon",
+    "kimi-linear",
+    "laguna",
+    "lfm2",
+    "lfm2moe",
+    "lfm3",
+    "llama",
+    "maincoder",
+    "mamba",
+    "mamba2",
+    "maple",
+    "mellum",
+    "mimo2",
+    "minicpm",
+    "minicpm5_moe",
+    "minimax-m2",
+    "minimax-m3",
+    "mistral3",
+    "mistral4",
+    "mpt",
+    "muse-glimmer",
+    "muse-spark",
+    "nemotron",
+    "nemotron_h",
+    "nemotron_h_moe",
+    "olmo",
+    "olmo2",
+    "olmoe",
+    "openelm",
+    "orion",
+    "pangu-embedded",
+    "phi2",
+    "phi3",
+    "phimoe",
+    "plamo",
+    "plamo3",
+    "qwen",
+    "qwen2",
+    "qwen2moe",
+    "qwen2vl",
+    "qwen3",
+    "qwen35",
+    "qwen35moe",
+    "qwen3moe",
+    "qwen3next",
+    "qwen3vl",
+    "qwen3vlmoe",
+    "refact",
+    "seed_oss",
+    "smallthinker",
+    "smollm3",
+    "spark2_5",
+    "stablelm",
+    "starcoder",
+    "starcoder2",
+    "xverse",
 ];
+
+/// Whether the model with this header can be split by layer range. Not every
+/// Gemma 4 can: the small ones feed each layer an embedding of its own and
+/// share caches between layers. Nor can Command R+: from 64 layers on, that
+/// family has other tensors, and the engine counts the layers of the part.
+/// Nor can models with Hadamard-folded weights: their metadata names layers.
+pub fn is_splittable(header: &crate::partial::gguf::Header) -> bool {
+    let is_set = |key| header.get_u32(key).is_some_and(|v| v > 0);
+    header
+        .arch()
+        .is_some_and(|arch| SPLITTABLE_ARCHS.contains(&arch))
+        && !is_set("gemma4.embedding_length_per_layer_input")
+        && !is_set("gemma4.attention.shared_kv_layers")
+        && !is_set("prism.hadamard.version")
+        && header
+            .get_u32("command-r.block_count")
+            .is_none_or(|n| n < 64)
+}
 
 /// Half-open layer range `[start, end)`. `end == 0` means "to the last layer".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,11 +570,11 @@ fn load_blocking(
     let header = crate::partial::gguf::read_header(path)
         .map_err(|e| SliceError::Load(format!("reading GGUF header: {e}")))?;
     let arch = header.arch().unwrap_or_default().to_string();
-    if !SPLITTABLE_ARCHS.contains(&arch.as_str()) {
+    if !is_splittable(&header) {
         return Err(SliceError::NotSplittable(arch));
     }
     let n_layer_all = header
-        .block_count()
+        .n_layer()
         .ok_or_else(|| SliceError::Load("header has no block_count".into()))?;
 
     let end = if range.end == 0 {
@@ -687,13 +820,18 @@ impl<'s> StageSession<'s> {
         }
         let mut batch =
             LlamaBatchExt::new(&self.ctx).map_err(|e| SliceError::Forward(e.to_string()))?;
+        // Some models take several positions per embedding (time, height, width
+        // and one unused): text has the same one on the first three.
+        let n_pos = batch.n_pos_per_embd();
         let mut last = None;
         for (i, row) in hidden.data.chunks_exact(n_embd).enumerate() {
+            let p = pos as i32 + i as i32;
+            let positions = [p, p, p, 0];
             let entry = batch
                 .add_embedding(EmbeddingRows::row(row), 0)
                 .map_err(|e| SliceError::Forward(format!("could not batch a hidden state: {e}")))?;
             batch
-                .set_pos(entry, pos as i32 + i as i32)
+                .set_positions(entry, &positions[..n_pos])
                 .map_err(|e| SliceError::Forward(e.to_string()))?;
             if !self.is_tail() || i + 1 == n_tokens {
                 batch
@@ -915,9 +1053,9 @@ mod tests {
         let kv = vec![
             (
                 "general.architecture".to_string(),
-                Value::String("gpt2".into()),
+                Value::String("bert".into()),
             ),
-            ("gpt2.block_count".to_string(), Value::U32(8)),
+            ("bert.block_count".to_string(), Value::U32(8)),
         ];
         let tensor = TensorInfo {
             name: "token_embd.weight".to_string(),
@@ -939,9 +1077,42 @@ mod tests {
         .await;
 
         match result {
-            Err(SliceError::NotSplittable(arch)) => assert_eq!(arch, "gpt2"),
+            Err(SliceError::NotSplittable(arch)) => assert_eq!(arch, "bert"),
             Err(other) => panic!("expected NotSplittable, got {other}"),
             Ok(_) => panic!("a non-splittable arch was loaded"),
+        }
+    }
+
+    /// The large Gemma 4 models set both keys to 0 or leave them out.
+    #[test]
+    fn some_models_of_a_splittable_arch_are_not() {
+        use crate::partial::gguf::{Header, Value};
+        for (arch, key, value, expected) in [
+            ("gemma4", "gemma4.embedding_length_per_layer_input", 0, true),
+            (
+                "gemma4",
+                "gemma4.embedding_length_per_layer_input",
+                256,
+                false,
+            ),
+            ("gemma4", "gemma4.attention.shared_kv_layers", 20, false),
+            ("command-r", "command-r.block_count", 40, true),
+            ("command-r", "command-r.block_count", 64, false),
+            ("qwen3", "prism.hadamard.version", 1, false),
+        ] {
+            let header = Header {
+                kv: vec![
+                    (
+                        "general.architecture".to_string(),
+                        Value::String(arch.into()),
+                    ),
+                    (key.to_string(), Value::U32(value)),
+                ],
+                tensors: Vec::new(),
+                data_offset: 0,
+                alignment: 32,
+            };
+            assert_eq!(is_splittable(&header), expected, "{key} = {value}");
         }
     }
 

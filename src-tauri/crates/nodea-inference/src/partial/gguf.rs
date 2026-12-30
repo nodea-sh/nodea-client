@@ -147,6 +147,17 @@ impl Header {
         self.get_u32(&format!("{arch}.block_count"))
     }
 
+    /// The layers a chain of parts runs, numbered from 0. Some models end in
+    /// extra prediction layers (`nextn_predict_layers`, counted in
+    /// `block_count`): plain generation does not use them and no part holds them.
+    pub fn n_layer(&self) -> Option<u32> {
+        let arch = self.arch()?;
+        let extra = self
+            .get_u32(&format!("{arch}.nextn_predict_layers"))
+            .unwrap_or(0);
+        Some(self.block_count()?.saturating_sub(extra))
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }
@@ -623,6 +634,9 @@ pub fn copy_tensor_bytes<R: Read + Seek>(
     Ok(())
 }
 
+/// Version 2 keeps the `rope_*` tensors in every part, not only in the tail.
+pub const FORMAT_VERSION: u32 = 2;
+
 /// The `nodea.*` KVs a partial carries (§9.1). `file_sha256` is the whole
 /// file's sha256 (the HF LFS ETag, §9.4 Q10); empty when unknown.
 pub struct NodeaKeys {
@@ -652,7 +666,10 @@ impl NodeaKeys {
         push("nodea.source.filename", &self.source_filename);
         push("nodea.source.header_sha256", &self.source_header_sha256);
         push("nodea.source.file_sha256", &self.source_file_sha256);
-        kv.push(("nodea.format_version".to_string(), Value::U32(1)));
+        kv.push((
+            "nodea.format_version".to_string(),
+            Value::U32(FORMAT_VERSION),
+        ));
         kv
     }
 }
@@ -757,6 +774,20 @@ mod tests {
         assert_eq!(header.tensor("blk.0.x").unwrap().n_bytes, 96);
     }
 
+    /// A chain of parts runs the layers before the extra prediction ones.
+    #[test]
+    fn prediction_layers_are_not_part_of_a_split() {
+        let mut kv = roundtrip_kv();
+        let count = |kv: &[(String, Value)]| {
+            let image = build_image(kv, &[t("blk.0.x", 32)], 32);
+            let header = read_header_from(&image[..]).unwrap();
+            (header.block_count(), header.n_layer())
+        };
+        assert_eq!(count(&kv), (Some(8), Some(8)));
+        kv.push(("llama.nextn_predict_layers".to_string(), Value::U32(1)));
+        assert_eq!(count(&kv), (Some(8), Some(7)));
+    }
+
     #[test]
     fn offsets_are_aligned_and_sizes_preserved() {
         // 64 is a multiple of 32; 40 is not, so the next offset must pad.
@@ -790,7 +821,7 @@ mod tests {
         fill_tensor_sizes(&mut header, image.len() as u64);
 
         assert_eq!(nodea_layer_range(&header), Some((2, 6)));
-        assert_eq!(header.get_u32("nodea.format_version"), Some(1));
+        assert_eq!(header.get_u32("nodea.format_version"), Some(FORMAT_VERSION));
         let src = nodea_source(&header);
         assert_eq!(src["nodea.source.repo"], "owner/Model-GGUF");
         assert_eq!(src["nodea.source.revision"], "abc123");
