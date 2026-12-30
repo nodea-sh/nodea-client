@@ -94,13 +94,15 @@ fn a_reply_that_copies_its_input_keeps_drafted_tokens() {
     );
 }
 
+/// Each side has its own model: a prompt read again from the cache may take
+/// another close word (accepted), whatever is drafted.
 fn same_with_and_without_drafts(gpu: bool) {
-    let Some(model) = load("tools", 1, gpu) else {
+    let (Some(model), Some(plain)) = (load("tools", 1, gpu), load("tools", 1, gpu)) else {
         return;
     };
     let request = copy_request(r#","max_tokens":400"#);
 
-    let alone = without_drafts(&model, &request);
+    let alone = without_drafts(&plain, &request);
     let (drafting, _, accepted) = counted(&model, &request);
 
     assert_invariants(&request, &drafting);
@@ -159,17 +161,19 @@ fn a_rejected_draft_leaves_the_cache_as_if_never_drafted() {
 
 #[test]
 fn a_stop_or_max_tokens_inside_a_draft_ends_the_reply_at_the_same_token() {
-    let Some(model) = load("tools", 1, false) else {
-        return;
-    };
     for extra in [
         r#","max_tokens":77"#,
         r#","max_tokens":400,"stop":["cheapest(items)"]"#,
         r#","max_tokens":400"#,
     ] {
+        // Every reply starts from an empty cache, as in
+        // `same_with_and_without_drafts`.
+        let (Some(model), Some(plain)) = (load("tools", 1, false), load("tools", 1, false)) else {
+            return;
+        };
         let request = copy_request(extra);
 
-        let alone = without_drafts(&model, &request);
+        let alone = without_drafts(&plain, &request);
         let (drafting, _, accepted) = counted(&model, &request);
 
         assert_invariants(&request, &drafting);

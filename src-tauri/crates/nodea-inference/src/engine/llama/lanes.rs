@@ -7,12 +7,11 @@
 //! 512-token chunk of one lane's prompt, or decodes one token for every lane
 //! that is generating, in one batch. Prompt chunks never share a batch with
 //! decode tokens: a chunk then runs exactly as it would with the model to
-//! itself, which keeps the prefix cache's whole-batch rule, and a recurrent
-//! or hybrid model never mixes the two.
+//! itself, and a recurrent or hybrid model never mixes the two.
 //!
 //! Each lane keeps its last conversation's KV cache, as one lane did before:
-//! a new request goes to the idle lane whose cache shares the longest
-//! whole-batch start with its prompt. While other requests run, a cache
+//! a request that continues one goes to its lane and reads only what is new;
+//! any other starts on an emptied lane. While other requests run, a cache
 //! unused for `IDLE_CACHE` is emptied: decoding reads past every cached
 //! conversation's cells.
 //! When a running lane holds a longer whole-batch start, the new lane
@@ -29,7 +28,9 @@
 //! with `overloaded` and when to retry.
 
 use super::generate::{ChoiceRun, Plan, Step, Tally};
-use super::logits_source::{context_params, prefix_reusable, reusable_prefix, Logits};
+use super::logits_source::{
+    context_params, prefix_reusable, reusable_prefix, shareable_prefix, Logits,
+};
 use super::slice::N_BATCH;
 use super::speculate::{Drafter, MAX_DRAFT};
 use super::{backend, Inner};
@@ -96,6 +97,20 @@ fn reserve(prompt: usize, max_tokens: usize, set: bool, n_ctx: usize, lanes: usi
     cells.min(n_ctx)
 }
 
+/// `shared`, the tokens a prompt shares with a lane's cache, or 0 when that
+/// is too little to be the lane's conversation: under a prefill batch, and
+/// not up to `last_message_end`, where its last prompt's last message ends.
+/// Every prompt shares the template's first tokens. Taking a lane for them
+/// drops the rest of its cache, and keeping them pins cells that may be far
+/// into the pool, which every step then reads up to.
+fn same_conversation(shared: usize, last_message_end: usize) -> usize {
+    if shared >= N_BATCH as usize || shared >= last_message_end {
+        shared
+    } else {
+        0
+    }
+}
+
 /// Whether a conversation unused for `idle` is no longer kept.
 fn stale(idle: Duration) -> bool {
     idle >= IDLE_CACHE
@@ -132,9 +147,8 @@ struct Lane {
     seq: i32,
     /// The tokens this sequence's cells hold, from position 0.
     cached: Vec<LlamaToken>,
-    /// How many of `cached` a prefill computed in whole batches from
-    /// position 0: the most a later prompt may keep.
-    whole_batches: usize,
+    /// Where its last prompt's last message ends.
+    last_message_end: usize,
     /// When it last finished a request, for least-recently-used choices.
     used_at: u64,
     /// When it last finished a request, for `IDLE_CACHE`.
@@ -223,7 +237,7 @@ impl<'m> Scheduler<'m> {
                 .map(|seq| Lane {
                     seq: seq as i32,
                     cached: Vec::new(),
-                    whole_batches: 0,
+                    last_message_end: 0,
                     used_at: 0,
                     idle_since: Instant::now(),
                     borrow: None,
@@ -296,7 +310,6 @@ impl<'m> Scheduler<'m> {
             self.ctx.clear_kv_cache();
             for lane in &mut self.lanes {
                 lane.cached.clear();
-                lane.whole_batches = 0;
                 lane.borrow = None;
             }
         }
@@ -386,6 +399,7 @@ impl<'m> Scheduler<'m> {
                 Some((lender, len)) => self.share(lender, lane, len),
                 None => self.cut(lane, start.keep),
             };
+            self.lanes[lane].last_message_end = req.plan.last_message_end(&self.inner.model);
             match ChoiceRun::new(&self.inner.model, &req.plan, 0) {
                 Ok(run) => {
                     let tally = Tally::with_cached(keep);
@@ -409,21 +423,19 @@ impl<'m> Scheduler<'m> {
     }
 
     /// Where `prompt` starts: the idle lane whose cache shares the longest
-    /// whole-batch start with it (ties to the one used least recently), or,
-    /// when a running lane shares a longer one, an idle lane to share it
-    /// on (an empty one first, then the one used least recently).
+    /// start with it, if long enough to be the same conversation; otherwise
+    /// the one used least recently, emptied. Or, when a running lane shares a
+    /// longer one, an idle lane to share it on (an empty one first, then the
+    /// one used least recently).
     fn pick_lane(&self, prompt: &[LlamaToken]) -> Option<Start> {
         let idle = || (0..self.lanes.len()).filter(move |&i| self.lanes[i].active.is_none());
-        let lane = idle().max_by_key(|&i| {
-            (
-                self.keepable(i, prompt),
-                std::cmp::Reverse(self.lanes[i].used_at),
-            )
-        })?;
-        let keep = self.keepable(lane, prompt);
+        let kept =
+            |i: usize| same_conversation(self.keepable(i, prompt), self.lanes[i].last_message_end);
+        let lane = idle().max_by_key(|&i| (kept(i), std::cmp::Reverse(self.lanes[i].used_at)))?;
+        let keep = kept(lane);
         let running = (0..self.lanes.len())
             .filter(|&i| self.lanes[i].active.is_some())
-            .map(|i| (i, self.keepable(i, prompt)))
+            .map(|i| (i, self.shareable(i, prompt)))
             .max_by_key(|&(_, len)| len)
             .filter(|&(_, len)| len > keep);
         Some(match running {
@@ -451,10 +463,8 @@ impl<'m> Scheduler<'m> {
                 let Some(active) = &lane.active else {
                     return false;
                 };
-                let theirs = active.req.plan.prompt();
-                let whole = theirs.len() / N_BATCH as usize * N_BATCH as usize;
                 matches!(active.state, State::Prefill(_))
-                    && reusable_prefix(theirs, whole, prompt) > reused
+                    && shareable_prefix(active.req.plan.prompt(), prompt) > reused
             })
     }
 
@@ -474,17 +484,23 @@ impl<'m> Scheduler<'m> {
         let cached = self.lanes[lender].cached[..len].to_vec();
         let state = &mut self.lanes[lane];
         state.cached = cached;
-        state.whole_batches = len;
         state.borrow = Some((lender, len));
         len
+    }
+
+    /// Tokens of `prompt` that running `lane` can share with it.
+    fn shareable(&self, lane: usize, prompt: &[LlamaToken]) -> usize {
+        if !self.reusable {
+            return 0;
+        }
+        shareable_prefix(&self.lanes[lane].cached, prompt)
     }
 
     fn keepable(&self, lane: usize, prompt: &[LlamaToken]) -> usize {
         if !self.reusable {
             return 0;
         }
-        let lane = &self.lanes[lane];
-        reusable_prefix(&lane.cached, lane.whole_batches, prompt)
+        reusable_prefix(&self.lanes[lane].cached, prompt)
     }
 
     /// Free cells for `need` on `lane`, which keeps its first `kept` tokens,
@@ -562,7 +578,6 @@ impl<'m> Scheduler<'m> {
         self.shrink_borrows(lane, keep);
         let lane = &mut self.lanes[lane];
         lane.cached.truncate(keep);
-        lane.whole_batches = keep;
         keep
     }
 
@@ -574,7 +589,6 @@ impl<'m> Scheduler<'m> {
         self.shrink_borrows(lane, 0);
         let lane = &mut self.lanes[lane];
         lane.cached.clear();
-        lane.whole_batches = 0;
     }
 
     /// One prompt chunk of the request that started first, or one decode
@@ -640,12 +654,7 @@ impl<'m> Scheduler<'m> {
         }
         let len = prompt.len();
         let chunk = prompt[from..to].to_vec();
-        let full = chunk.len() == N_BATCH as usize;
-        let lane_state = &mut self.lanes[lane];
-        lane_state.cached.extend_from_slice(&chunk);
-        if full {
-            lane_state.whole_batches = lane_state.cached.len();
-        }
+        self.lanes[lane].cached.extend_from_slice(&chunk);
         self.inner
             .prefilled
             .fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -903,6 +912,19 @@ mod tests {
         assert_eq!(reserve(7000, 25_768, false, 32_768, 4), 9048);
         // Never more than the context.
         assert_eq!(reserve(30_000, 5000, true, 32_768, 4), 32_768);
+    }
+
+    #[test]
+    fn a_few_shared_tokens_are_not_the_same_conversation() {
+        // The template's first tokens, or most of a short prompt.
+        assert_eq!(same_conversation(4, 60), 0);
+        assert_eq!(same_conversation(59, 60), 0);
+        // All its messages, or a whole batch of a long one.
+        assert_eq!(same_conversation(60, 60), 60);
+        assert_eq!(same_conversation(511, 6000), 0);
+        assert_eq!(same_conversation(512, 6000), 512);
+        // An empty lane.
+        assert_eq!(same_conversation(0, 0), 0);
     }
 
     #[test]

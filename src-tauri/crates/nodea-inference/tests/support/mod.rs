@@ -99,6 +99,15 @@ pub fn model(name: &str) -> Option<Arc<Model>> {
     Some(loaded)
 }
 
+/// `req` on a model that has served nothing before it. For replies compared
+/// word for word: on a shared fixture, what an earlier request left in the
+/// cache may change a close word (accepted).
+pub fn run_fresh(name: &str, req: &ChatCompletionRequest) -> Option<Run> {
+    let path = model_path(name)?;
+    let model = rt().block_on(Model::load(&path, FIXTURE_LOAD)).unwrap();
+    Some(run(&model, req))
+}
+
 /// A loaded model keeps its context's GPU memory, and exiting with it still
 /// held fails llama.cpp's Metal teardown (`GGML_ASSERT([rsets->data count] ==
 /// 0)`); the app unloads first (`release_for_exit`). Statics are never
