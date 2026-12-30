@@ -132,8 +132,8 @@ const USAGE: &str = "usage: nodea-bench --model <name|path.gguf>
                              request alone. Its first update against that of
                              concurrent_1, run just before, is what keeping them
                              costs. Needs four lanes: --n-ctx 32768
-                 one_off     only when named: three unrelated short prompts, of
-                             about 33, 165 and 375 tokens
+                 one_off     only when named: four unrelated prompts, of about 33,
+                             165, 375 and 600 tokens
   --end-tokens the model's end tokens, comma-separated ids, which decode_drop
                bans so that no reply ends early
   --repeats    measured runs per scenario (default 3)
@@ -936,11 +936,13 @@ fn scenario_steps(name: &str, run: usize) -> Vec<Vec<Value>> {
                 .map(|prompt| chat(vec![user(prompt)], 128, false))
                 .collect()]
         }
-        "one_off" => [0, 22, 57]
+        "one_off" => [0, 22, 57, 95]
             .iter()
             .map(|&notes| {
+                // Each prompt starts in its own way, so none continues another.
+                let start = format!("{run}-{notes}. ");
                 let notes = "Parcel left depot nine today. ".repeat(notes);
-                vec![chat(vec![user(&format!("{notes}Name one sea."))], 2, false)]
+                vec![chat(vec![user(&format!("{start}{notes}Name one sea."))], 2, false)]
             })
             .collect(),
         "kept_caches" => {
