@@ -361,6 +361,28 @@ fn a_new_conversation_leaves_the_others_their_caches() {
     assert_eq!(cached(&run(&model, &question("the moon", 4))), 0);
 }
 
+/// Nor when the conversations are so short that those tokens are most of
+/// their prompts.
+#[test]
+fn a_new_short_conversation_leaves_a_short_one_its_cache() {
+    let Some(model) = load("smoke", 2) else {
+        return;
+    };
+    let a = question("the sea", 60);
+
+    let a1 = run(&model, &a);
+    let b = run(&model, &question("the moon", 4));
+    let a2 = run(&model, &second_turn(&a, &a1.text(0)));
+
+    assert_eq!(cached(&b), 0);
+    assert!(
+        cached(&a2) >= a1.usage().prompt_tokens,
+        "the second turn reused {} of {} tokens",
+        cached(&a2),
+        a1.usage().prompt_tokens
+    );
+}
+
 /// Nor may it make a request wait for, or share, another one's prompt.
 #[test]
 fn unrelated_requests_sent_together_share_nothing() {

@@ -98,13 +98,13 @@ fn reserve(prompt: usize, max_tokens: usize, set: bool, n_ctx: usize, lanes: usi
 }
 
 /// `shared`, the tokens a prompt shares with a lane's cache, or 0 when that
-/// is too little to be the lane's conversation: under a prefill batch and
-/// under half of its last prompt. Every prompt shares the template's first
-/// tokens. Taking a lane for them drops the rest of its cache, and keeping
-/// them pins cells that may be far into the pool, which every step then reads
-/// up to.
-fn same_conversation(shared: usize, last_prompt: usize) -> usize {
-    if shared >= N_BATCH as usize || 2 * shared >= last_prompt {
+/// is too little to be the lane's conversation: under a prefill batch, and
+/// not up to `last_message_end`, where its last prompt's last message ends.
+/// Every prompt shares the template's first tokens. Taking a lane for them
+/// drops the rest of its cache, and keeping them pins cells that may be far
+/// into the pool, which every step then reads up to.
+fn same_conversation(shared: usize, last_message_end: usize) -> usize {
+    if shared >= N_BATCH as usize || shared >= last_message_end {
         shared
     } else {
         0
@@ -147,8 +147,8 @@ struct Lane {
     seq: i32,
     /// The tokens this sequence's cells hold, from position 0.
     cached: Vec<LlamaToken>,
-    /// The length of its last prompt.
-    prompt_len: usize,
+    /// Where its last prompt's last message ends.
+    last_message_end: usize,
     /// When it last finished a request, for least-recently-used choices.
     used_at: u64,
     /// When it last finished a request, for `IDLE_CACHE`.
@@ -237,7 +237,7 @@ impl<'m> Scheduler<'m> {
                 .map(|seq| Lane {
                     seq: seq as i32,
                     cached: Vec::new(),
-                    prompt_len: 0,
+                    last_message_end: 0,
                     used_at: 0,
                     idle_since: Instant::now(),
                     borrow: None,
@@ -399,7 +399,7 @@ impl<'m> Scheduler<'m> {
                 Some((lender, len)) => self.share(lender, lane, len),
                 None => self.cut(lane, start.keep),
             };
-            self.lanes[lane].prompt_len = req.plan.prompt().len();
+            self.lanes[lane].last_message_end = req.plan.last_message_end(&self.inner.model);
             match ChoiceRun::new(&self.inner.model, &req.plan, 0) {
                 Ok(run) => {
                     let tally = Tally::with_cached(keep);
@@ -429,7 +429,8 @@ impl<'m> Scheduler<'m> {
     /// one used least recently).
     fn pick_lane(&self, prompt: &[LlamaToken]) -> Option<Start> {
         let idle = || (0..self.lanes.len()).filter(move |&i| self.lanes[i].active.is_none());
-        let kept = |i: usize| same_conversation(self.keepable(i, prompt), self.lanes[i].prompt_len);
+        let kept =
+            |i: usize| same_conversation(self.keepable(i, prompt), self.lanes[i].last_message_end);
         let lane = idle().max_by_key(|&i| (kept(i), std::cmp::Reverse(self.lanes[i].used_at)))?;
         let keep = kept(lane);
         let running = (0..self.lanes.len())
@@ -915,10 +916,11 @@ mod tests {
 
     #[test]
     fn a_few_shared_tokens_are_not_the_same_conversation() {
-        // The template's first tokens, against a prompt of 60.
+        // The template's first tokens, or most of a short prompt.
         assert_eq!(same_conversation(4, 60), 0);
-        // Half of a short prompt, or a whole batch of a long one.
-        assert_eq!(same_conversation(30, 60), 30);
+        assert_eq!(same_conversation(59, 60), 0);
+        // All its messages, or a whole batch of a long one.
+        assert_eq!(same_conversation(60, 60), 60);
         assert_eq!(same_conversation(511, 6000), 0);
         assert_eq!(same_conversation(512, 6000), 512);
         // An empty lane.

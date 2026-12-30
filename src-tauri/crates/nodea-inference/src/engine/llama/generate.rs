@@ -160,6 +160,14 @@ impl Plan {
     pub(super) fn max_tokens_set(&self) -> bool {
         self.max_tokens_set
     }
+
+    /// Where the prompt's last message ends: before the tokens the template
+    /// adds for the reply to start, which the next turn may render
+    /// differently. At least the last token, which is always read again.
+    pub(super) fn last_message_end(&self, model: &LlamaModel) -> usize {
+        let reply_start = generation_prompt_tokens(&self.applied, model).len().max(1);
+        self.prompt.len().saturating_sub(reply_start)
+    }
 }
 
 /// A prompt fits when it leaves room for at least one generated token.
