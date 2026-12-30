@@ -17,6 +17,12 @@ WORKDIR /src
 COPY protos protos
 COPY src-tauri src-tauri
 ARG FEATURES=""
+# C/C++ flags for every native dependency, llama.cpp included. On x86,
+# llama-cpp-sys-4 builds llama.cpp for SSE4.2 only (scalar kernels, ~2.5x
+# slower); `--build-arg CFLAGS=-march=x86-64-v3 --build-arg
+# CXXFLAGS=-march=x86-64-v3` targets AVX2/FMA/F16C CPUs (2013 onwards).
+ARG CFLAGS=""
+ARG CXXFLAGS=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/src-tauri/target \
