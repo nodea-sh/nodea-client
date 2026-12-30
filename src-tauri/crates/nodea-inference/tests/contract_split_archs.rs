@@ -466,9 +466,13 @@ fn every_arch_on_the_list_splits_into_partial_files() {
         }
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         let result = if arch == "gemma4" {
-            check(&with_no_embedding_per_layer(&path, dir.path()))
-        } else {
+            check_every_cut(&with_no_embedding_per_layer(&path, dir.path()))
+        } else if arch == "qwen3next" {
+            // Known bug: the engine crashes on a part after the first that has
+            // only full-attention layers, so not every cut works yet.
             check(&path)
+        } else {
+            check_every_cut(&path)
         };
         match result {
             Ok(worst) => println!("OK    {name}: {worst:.1e}"),
