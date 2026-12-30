@@ -10,7 +10,7 @@
 //! exact same code against a local range server.
 
 use std::collections::BTreeSet;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -414,8 +414,11 @@ fn write_part(
 ) -> Result<(), DownloadError> {
     let mut sidecar = load_sidecar(part);
 
-    // A fresh download (or a sidecar for a different file) starts the .part over.
-    let fresh = !part.exists()
+    // A fresh download starts the .part over. So does one for a different file,
+    // or one that an older version laid out differently: its tensors are at
+    // other offsets.
+    let image = build_header_image(&layout.plan.kv, &layout.plan.kept, layout.plan.alignment);
+    let fresh = !starts_with(part, &image)
         || sidecar
             .linked_etag
             .as_ref()
@@ -425,7 +428,7 @@ fn write_part(
         sidecar = Sidecar::default();
     }
 
-    let mut file = open_part(part, fresh, layout)?;
+    let mut file = open_part(part, fresh, &image)?;
 
     let total: u64 = layout.plan.kept.iter().map(|k| k.info.n_bytes).sum();
     let mut done: u64 = layout
@@ -479,16 +482,18 @@ fn source_abs_offset(header: &Header, info: &TensorInfo) -> u64 {
     header.data_offset + info.offset
 }
 
-fn open_part(
-    part: &Path,
-    fresh: bool,
-    layout: &PartLayout,
-) -> Result<std::fs::File, DownloadError> {
+fn starts_with(path: &Path, image: &[u8]) -> bool {
+    let mut start = vec![0; image.len()];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut start))
+        .is_ok_and(|()| start == image)
+}
+
+fn open_part(part: &Path, fresh: bool, image: &[u8]) -> Result<std::fs::File, DownloadError> {
     if fresh {
         let mut f = std::fs::File::create(part).map_err(|e| DownloadError::Io(e.to_string()))?;
         // Write the header image up front; tensors are seeked into place after.
-        let image = build_header_image(&layout.plan.kv, &layout.plan.kept, layout.plan.alignment);
-        f.write_all(&image)
+        f.write_all(image)
             .map_err(|e| DownloadError::Io(e.to_string()))?;
         Ok(f)
     } else {
@@ -798,6 +803,33 @@ mod tests {
             n_tensor_fetches < 5,
             "resume refetched everything: {n_tensor_fetches}"
         );
+    }
+
+    /// An app update can lay a part out differently, and what was written
+    /// before it is then at the wrong offsets.
+    #[test]
+    fn resume_starts_over_when_the_part_was_laid_out_differently() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = whole_image("llama", 8);
+        let mut net1 = MemSource::new(image.clone());
+        *net1.etag_flip_after.get_mut().unwrap() = 2;
+        let dest = dir.path().join("M.layers-0-3-of-8.gguf");
+        let _ = download_partial(&src(&net1, None), 0, 4, &dest, &[]).unwrap_err();
+        // What another version left behind: same offsets, another header.
+        let part = part_file(&dest);
+        let mut bytes = std::fs::read(&part).unwrap();
+        let version = b"nodea.format_version";
+        let at = bytes
+            .windows(version.len())
+            .position(|w| w == version)
+            .unwrap();
+        bytes[at + version.len() + 4] = 1;
+        std::fs::write(&part, &bytes).unwrap();
+
+        download_partial(&src(&MemSource::new(image.clone()), None), 0, 4, &dest, &[]).unwrap();
+        let cold = dir.path().join("cold.gguf");
+        download_partial(&src(&MemSource::new(image), None), 0, 4, &cold, &[]).unwrap();
+        assert!(std::fs::read(&dest).unwrap() == std::fs::read(&cold).unwrap());
     }
 
     #[test]

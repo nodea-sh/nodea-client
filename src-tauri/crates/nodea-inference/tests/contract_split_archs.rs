@@ -21,7 +21,7 @@ use nodea_inference::partial::NodeaKeys;
 use nodea_inference::slice::{LayerRange, ModelSlice, StageOutput, SPLITTABLE_ARCHS};
 use nodea_inference::{ContextSize, LoadOptions};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use support::rt;
 
 const LOAD: LoadOptions = LoadOptions {
@@ -232,6 +232,28 @@ fn a_model_with_learned_positions_splits() {
     check(&path).unwrap();
 }
 
+/// The engine writes a generated model without the keys that are zero, but does
+/// not load a Gemma 4 without this one.
+fn with_no_embedding_per_layer(path: &Path, dir: &Path) -> PathBuf {
+    let mut header = read_header(path).unwrap();
+    header.kv.push((
+        "gemma4.embedding_length_per_layer_input".into(),
+        Value::U32(0),
+    ));
+    let (kept, _) = pack_offsets(&header.tensors, header.alignment);
+    let mut file = build_header_image(&header.kv, &kept, header.alignment);
+    let data_start = file.len();
+    let source = std::fs::read(path).unwrap();
+    for (old, new) in header.tensors.iter().zip(&kept) {
+        let from = (header.data_offset + old.offset) as usize;
+        file.resize(data_start + new.new_offset as usize, 0);
+        file.extend_from_slice(&source[from..from + old.n_bytes as usize]);
+    }
+    let fixed = dir.join(path.file_name().unwrap());
+    std::fs::write(&fixed, file).unwrap();
+    fixed
+}
+
 #[test]
 #[ignore = "needs generated models, see the top of this file"]
 fn every_arch_on_the_list_splits_into_partial_files() {
@@ -242,6 +264,7 @@ fn every_arch_on_the_list_splits_into_partial_files() {
         .collect();
     files.sort();
 
+    let dir = tempfile::tempdir().unwrap();
     let mut seen = BTreeSet::new();
     let mut failed = Vec::new();
     for path in files {
@@ -255,7 +278,12 @@ fn every_arch_on_the_list_splits_into_partial_files() {
             continue;
         }
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
-        match check(&path) {
+        let result = if arch == "gemma4" {
+            check(&with_no_embedding_per_layer(&path, dir.path()))
+        } else {
+            check(&path)
+        };
+        match result {
             Ok(worst) => println!("OK    {name}: {worst:.1e}"),
             Err(e) => {
                 println!("FAIL  {name}: {e}");

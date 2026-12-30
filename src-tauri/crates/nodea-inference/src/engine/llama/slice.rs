@@ -186,7 +186,8 @@ pub const SPLITTABLE_ARCHS: &[&str] = &[
 
 /// Whether the model with this header can be split by layer range. Not every
 /// Gemma 4 can: the small ones feed each layer an embedding of its own and
-/// share caches between layers.
+/// share caches between layers. Nor can Command R+: from 64 layers on, that
+/// family has other tensors, and the engine counts the layers of the part.
 pub fn is_splittable(header: &crate::partial::gguf::Header) -> bool {
     let is_set = |key| header.get_u32(key).is_some_and(|v| v > 0);
     header
@@ -194,6 +195,9 @@ pub fn is_splittable(header: &crate::partial::gguf::Header) -> bool {
         .is_some_and(|arch| SPLITTABLE_ARCHS.contains(&arch))
         && !is_set("gemma4.embedding_length_per_layer_input")
         && !is_set("gemma4.attention.shared_kv_layers")
+        && header
+            .get_u32("command-r.block_count")
+            .is_none_or(|n| n < 64)
 }
 
 /// Half-open layer range `[start, end)`. `end == 0` means "to the last layer".
@@ -1079,26 +1083,28 @@ mod tests {
 
     /// The large Gemma 4 models set both keys to 0 or leave them out.
     #[test]
-    fn a_gemma4_that_ties_its_layers_together_is_not_splittable() {
+    fn some_models_of_a_splittable_arch_are_not() {
         use crate::partial::gguf::{Header, Value};
-        for (key, value, expected) in [
-            ("embedding_length_per_layer_input", 0, true),
-            ("embedding_length_per_layer_input", 256, false),
-            ("attention.shared_kv_layers", 20, false),
+        for (arch, key, value, expected) in [
+            ("gemma4", "embedding_length_per_layer_input", 0, true),
+            ("gemma4", "embedding_length_per_layer_input", 256, false),
+            ("gemma4", "attention.shared_kv_layers", 20, false),
+            ("command-r", "block_count", 40, true),
+            ("command-r", "block_count", 64, false),
         ] {
             let header = Header {
                 kv: vec![
                     (
                         "general.architecture".to_string(),
-                        Value::String("gemma4".into()),
+                        Value::String(arch.into()),
                     ),
-                    (format!("gemma4.{key}"), Value::U32(value)),
+                    (format!("{arch}.{key}"), Value::U32(value)),
                 ],
                 tensors: Vec::new(),
                 data_offset: 0,
                 alignment: 32,
             };
-            assert_eq!(is_splittable(&header), expected, "{key} = {value}");
+            assert_eq!(is_splittable(&header), expected, "{arch}.{key} = {value}");
         }
     }
 
