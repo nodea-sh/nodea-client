@@ -4,7 +4,7 @@
 //! generation (§8.2, §8.3).
 //!
 //! The risk this settles: the llama.cpp fork loads a layer range in place
-//! (`with_layer_range`) instead of rewriting the GGUF, keeping the original
+//! (the `layer_range` override) instead of rewriting the GGUF, keeping the original
 //! layer numbers so layer-index-sensitive models (gemma3's sliding window)
 //! stay exact. Every pinned model the CI fetches is checked two ways:
 //!
@@ -27,7 +27,7 @@ use support::{
 };
 
 /// The models the suite can split, with the arch each reports. `smoke` (llama),
-/// `tools` (qwen3), `lfm2`, `gemma3` are all on the fork's allowlist.
+/// `tools` (qwen3), `lfm2`, `gemma3` are all in the fork's layer-range test.
 const SPLITTABLE: &[&str] = &["smoke", "tools", "lfm2", "gemma3"];
 
 /// A short greedy request: a few tokens, deterministic.
@@ -392,7 +392,7 @@ fn ranges_take_the_right_role() {
         ))
         .unwrap();
     assert_eq!(head.info().role, StageRole::Head);
-    // The fork renumbers the range, so the slice reports its own layer count.
+    // The slice reports the layers of its range, not of the whole model.
     assert_eq!(head.info().n_layer, n_layer / 2);
 }
 

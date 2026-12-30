@@ -1,8 +1,7 @@
 //! Which tensors a layer-range slice keeps (§9.1).
 //!
-//! With the range-aware fork (nodea-sh/llama.cpp @ `54d9c736`, crate rev
-//! `e110aeae`, verified by task 027) the loader gates the non-`blk` globals by
-//! role via `is_head`/`is_tail`:
+//! The fork's loader gates the non-`blk` globals by role via
+//! `is_head`/`is_tail`:
 //!
 //! - Every member keeps the repeating layer tensors `blk.{start}.*` …
 //!   `blk.{end-1}.*`. The loader adds `bid_offset = start` only to *repeating*
