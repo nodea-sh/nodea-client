@@ -26,9 +26,10 @@ const MAX_BYTES: usize = 1 << 30;
 /// The part of the machine's memory a copy must leave free.
 const FREE_SHARE: u64 = 16;
 
-/// The shortest start worth a checkpoint: stopping to save one splits a
-/// batch, which a short prompt feels.
-const MIN_TOKENS: usize = 64;
+/// The shortest start worth a checkpoint. Stopping to save one splits a
+/// batch, which a short prompt feels: with 256, a prompt of 375 tokens got its
+/// first token over 5% later.
+const MIN_TOKENS: usize = 512;
 
 /// How far from the prompt's end the batch boundary is looked for.
 const STRIDE: usize = 128;
@@ -61,12 +62,9 @@ pub(super) fn plan(inner: &Inner, inputs: &ChatInputs, prompt: &[LlamaToken]) ->
 
 fn positions(prompt: usize, history: Option<usize>, system: Option<usize>) -> Vec<usize> {
     let boundary = (prompt >= 2 * MIN_TOKENS).then(|| {
-        let near_end = (prompt / STRIDE * STRIDE).saturating_sub(STRIDE);
+        let near_end = prompt / STRIDE * STRIDE - STRIDE;
         let batch = N_BATCH as usize;
-        match near_end / batch * batch {
-            whole if whole >= MIN_TOKENS => whole,
-            _ => near_end,
-        }
+        near_end / batch * batch
     });
     let mut positions: Vec<usize> = [history, system, boundary]
         .into_iter()
@@ -278,8 +276,8 @@ mod tests {
             positions(5350, Some(5340), Some(700)),
             vec![700, 5120, 5340]
         );
-        // With no whole batch to go down to, one to two strides from the end.
-        assert_eq!(positions(500, Some(490), Some(100)), vec![100, 256, 490]);
+        // At least a stride before the end.
+        assert_eq!(positions(1100, Some(1090), None), vec![512, 1090]);
         // No system message, or a template that cannot render one.
         assert_eq!(positions(5350, Some(5340), None), vec![5120, 5340]);
         assert_eq!(positions(5350, None, None), vec![5120]);

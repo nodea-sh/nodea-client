@@ -968,13 +968,13 @@ mod tests {
         assert_eq!(queue_cap(4), 32);
     }
 
-    /// Answer `question` on `scheduler` after a system prompt of some 400
+    /// Answer `question` on `scheduler` after a system prompt of some 700
     /// tokens about `topic`, and return the prompt's tokens and the ones taken
     /// from the cache.
     fn ask(scheduler: &mut Scheduler<'_>, topic: &str, question: &str) -> (u32, u32) {
         let system = ChatTurn {
             role: "system".to_string(),
-            content: format!("Every {topic} was cleaned on day six. ").repeat(40),
+            content: format!("Every {topic} was cleaned on day six. ").repeat(70),
             tool_calls: None,
             tool_call_id: None,
         };
@@ -1031,7 +1031,7 @@ mod tests {
         let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
         ask(&mut scheduler, "harbour panel", "Which panel came first?");
         let (_, cached) = ask(&mut scheduler, "harbour panel", "Who cleaned them?");
-        assert!(cached > 300, "reused {cached}");
+        assert!(cached > 512, "reused {cached}");
 
         scheduler.checkpoints.damage();
         let before = model.prefilled_tokens();
@@ -1040,7 +1040,7 @@ mod tests {
         assert_eq!(cached, 0);
         assert_eq!(model.prefilled_tokens() - before, u64::from(prompt));
         // What that prompt saved works again.
-        assert!(ask(&mut scheduler, "harbour panel", "Who cleaned them?").1 > 300);
+        assert!(ask(&mut scheduler, "harbour panel", "Who cleaned them?").1 > 512);
     }
 
     #[test]
