@@ -6,7 +6,8 @@
 //! - `total_memory_mb` / `available_memory_mb` come from `sysinfo` on every
 //!   platform. On Windows `sysinfo` reads them with `GlobalMemoryStatusEx`
 //!   (and reports free memory as "available" there); on Linux from
-//!   `/proc/meminfo` (`MemTotal` / `MemAvailable`); on macOS from the kernel.
+//!   `/proc/meminfo` (`MemTotal` / `MemAvailable`); on macOS from the kernel's
+//!   page counts (see `available_bytes`).
 //! - `accelerator_memory_mb` is the inference backend's own ceiling, the only
 //!   figure that needs a per-platform probe:
 //!   - macOS: Metal `recommendedMaxWorkingSetSize` - the GPU's share of
@@ -37,9 +38,18 @@ pub fn probe() -> MemoryReport {
 
     MemoryReport {
         total_memory_mb: bytes_to_mb(system.total_memory()),
-        available_memory_mb: bytes_to_mb(system.available_memory()),
+        available_memory_mb: bytes_to_mb(available_bytes(&system)),
         accelerator_memory_mb: accelerator_memory_bytes().map(bytes_to_mb),
     }
+}
+
+/// The memory a program could take now without swapping. Linux and Windows:
+/// `sysinfo`'s own figure. macOS: what is not in active, wired, compressed or
+/// speculative pages. `sysinfo`'s figure there takes the compressor's pages
+/// off the free and inactive ones, which never held them, and so falls to 0 on
+/// a Mac in ordinary use.
+fn available_bytes(system: &sysinfo::System) -> u64 {
+    system.total_memory().saturating_sub(system.used_memory())
 }
 
 /// The share of its memory a node gives a model, as the backend plans it:
@@ -156,11 +166,37 @@ mod tests {
         let report = probe();
 
         assert!(report.total_memory_mb > 0, "{report:?}");
-        // Not `> 0`: on macOS sysinfo's figure is free + inactive + purgeable
-        // minus compressed pages, which saturates to 0 under memory pressure.
+        assert!(report.available_memory_mb > 0, "{report:?}");
         assert!(
             report.available_memory_mb <= report.total_memory_mb,
             "{report:?}"
+        );
+    }
+
+    /// Free and inactive pages are available, however many the compressor
+    /// holds.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_available_memory_counts_the_free_and_inactive_pages() {
+        let output = std::process::Command::new("vm_stat").output().unwrap();
+        let output = String::from_utf8(output.stdout).unwrap();
+        let number = |text: &str| -> u64 {
+            let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+            digits.parse().unwrap()
+        };
+        let mut lines = output.lines();
+        let page = number(lines.next().unwrap());
+        let pages: u64 = lines
+            .filter(|l| l.starts_with("Pages free") || l.starts_with("Pages inactive"))
+            .map(number)
+            .sum();
+        let expected = bytes_to_mb(pages * page);
+        let available = probe().available_memory_mb;
+
+        // The counts move between the two reads.
+        assert!(
+            available.abs_diff(expected) < 1024,
+            "{available} MB, vm_stat {expected} MB"
         );
     }
 
