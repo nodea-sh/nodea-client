@@ -88,8 +88,8 @@ vulkan = ["nodea-inference/vulkan", "nodea-node/vulkan"]
 # override). Pinned by tag; every tag is permanent. Removable once the engine
 # can load a layer range upstream.
 [patch.crates-io]
-llama-cpp-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", tag = "nodea-v0.13.0-5" }
-llama-cpp-sys-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", tag = "nodea-v0.13.0-5" }
+llama-cpp-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", tag = "nodea-v0.13.0-6" }
+llama-cpp-sys-4 = { git = "https://github.com/nodea-sh/llama-cpp-rs", tag = "nodea-v0.13.0-6" }
 
 # Keep debug builds small: line numbers in our crate's backtraces, no
 # debuginfo for dependencies, which otherwise grows target/ past what a

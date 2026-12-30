@@ -9,7 +9,8 @@
 //!   keeps them under their original names, unrenumbered.
 //! - A head (`start == 0`) also keeps the input tensors: `token_embd.*` (and any
 //!   per-arch input such as a `token_embd_norm`). The loader creates these only
-//!   under `is_head`.
+//!   under `is_head`. It also keeps `per_layer_token_embd.*`, a table read with
+//!   the text tokens, which only the head has.
 //! - A tail (`end == n_layer`) also keeps the output tensors `output_norm.*` and
 //!   `output.*`. When the model ties its output to its input embeddings (no
 //!   `output.weight`), the tail also keeps `token_embd.weight`, which the loader
@@ -72,6 +73,7 @@ fn side_of(name: &str, arch: Option<&str>) -> Side {
         || base == "token_embd"
         || base.starts_with("token_embd.")
         || base.starts_with("token_embd_")
+        || base.starts_with("per_layer_token_embd")
     {
         Side::Input
     } else {
@@ -345,6 +347,27 @@ mod tests {
         assert_eq!(side_of("token_embd.weight", Some("lfm2")), Side::Input);
         assert_eq!(side_of("output_norm.weight", Some("llama")), Side::Output);
         assert_eq!(side_of("output.weight", Some("llama")), Side::Output);
+    }
+
+    #[test]
+    fn only_the_head_keeps_the_table_read_with_the_tokens() {
+        let table = ["per_layer_token_embd.weight", "per_layer_token_embd.scale"];
+        let mut m = untied_model(8);
+        m.extend(table.map(t));
+        for (start, end, role) in [
+            (0, 4, StageRole::Head),
+            (2, 6, StageRole::Middle),
+            (4, 8, StageRole::Tail),
+        ] {
+            let kept = role_tensors(&m, start, end, role, true, Some("qwen4exp"));
+            for name in table {
+                assert_eq!(
+                    kept.contains(&name.to_string()),
+                    role == StageRole::Head,
+                    "{name} in a {role:?}"
+                );
+            }
+        }
     }
 
     /// Every layer reads the scaled rope frequencies, and the engine computes

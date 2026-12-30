@@ -21,6 +21,10 @@ use super::gguf::{
 use super::roles::{has_output_weight, role_of, role_tensors};
 use super::writer::{part_file, PartialPlan};
 
+/// The most one request asks for. A response is held in memory and has one
+/// timeout, and a single tensor can be over 10 GB.
+const MAX_REQUEST_BYTES: u64 = 64 << 20;
+
 /// A contiguous HTTP byte range `[start, end)` into the source file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ByteRange {
@@ -205,6 +209,9 @@ fn merge_ranges(mut ranges: Vec<ByteRange>) -> Vec<ByteRange> {
 pub struct Sidecar {
     /// Starts (absolute source offsets) of the ranges fully written.
     pub done: BTreeSet<u64>,
+    /// The tensor being written, as `(start, bytes written)`.
+    #[serde(default)]
+    pub partial: Option<(u64, u64)>,
     /// The linked ETag locked in on the first response, so a resumed download
     /// rejects a changed file.
     pub linked_etag: Option<String>,
@@ -306,13 +313,33 @@ pub fn download_partial(
 /// [`download_partial`], reporting `(done_bytes, total_bytes)` of this part's
 /// tensor data as it is written - the size of this device's share, not of
 /// the whole model. Called once the plan is known (resumed bytes count as
-/// done) and after every tensor.
+/// done) and after every request.
 pub fn download_partial_with_progress(
     source: &Source,
     start: u32,
     end: u32,
     dest_path: &Path,
     local: &[PathBuf],
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), DownloadError> {
+    download_in_requests(
+        source,
+        start,
+        end,
+        dest_path,
+        local,
+        MAX_REQUEST_BYTES,
+        on_progress,
+    )
+}
+
+fn download_in_requests(
+    source: &Source,
+    start: u32,
+    end: u32,
+    dest_path: &Path,
+    local: &[PathBuf],
+    max_request: u64,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), DownloadError> {
     // 1. Header.
@@ -346,7 +373,15 @@ pub fn download_partial_with_progress(
     let reuse = plan_reuse(&header, &layout.plan, start, end, local)?;
 
     // 3. Write the header image and fill the data section (from reuse + net).
-    write_part(source, &header, &layout, &part, &reuse, on_progress)?;
+    write_part(
+        source,
+        &header,
+        &layout,
+        &part,
+        &reuse,
+        max_request,
+        on_progress,
+    )?;
 
     // 4. Verify the written header hash matches what we fetched (§9.4 step 4).
     let written = read_header(&part).map_err(|e| DownloadError::Io(e.to_string()))?;
@@ -410,6 +445,7 @@ fn write_part(
     layout: &PartLayout,
     part: &Path,
     reuse: &Reuse,
+    max_request: u64,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), DownloadError> {
     let mut sidecar = load_sidecar(part);
@@ -438,6 +474,7 @@ fn write_part(
         .filter(|k| !fresh && sidecar.done.contains(&(layout.data_start + k.new_offset)))
         .map(|k| k.info.n_bytes)
         .sum();
+    done += sidecar.partial.map_or(0, |(_, written)| written);
     on_progress(done, total);
 
     for (i, k) in layout.plan.kept.iter().enumerate() {
@@ -454,24 +491,41 @@ fn write_part(
                     .map_err(|e| DownloadError::Io(e.to_string()))?;
                 gguf::copy_tensor_bytes(&mut src, *src_offset, k.info.n_bytes, &mut file)
                     .map_err(|e| DownloadError::Io(e.to_string()))?;
+                done += k.info.n_bytes;
             }
             None => {
                 let abs = source_abs_offset(_header, &k.info);
-                let bytes = fetch_checked(
-                    source.net,
-                    abs,
-                    abs + k.info.n_bytes,
-                    &mut sidecar.linked_etag,
-                )?;
-                file.write_all(&bytes)
+                let mut written = match sidecar.partial {
+                    Some((start, written)) if start == dest => written,
+                    _ => 0,
+                };
+                file.seek(SeekFrom::Start(dest + written))
                     .map_err(|e| DownloadError::Io(e.to_string()))?;
+                while written < k.info.n_bytes {
+                    let len = max_request.min(k.info.n_bytes - written);
+                    let bytes = fetch_checked(
+                        source.net,
+                        abs + written,
+                        abs + written + len,
+                        &mut sidecar.linked_etag,
+                    )?;
+                    file.write_all(&bytes)
+                        .map_err(|e| DownloadError::Io(e.to_string()))?;
+                    written += len;
+                    done += len;
+                    if written < k.info.n_bytes {
+                        sidecar.partial = Some((dest, written));
+                        save_sidecar(part, &sidecar)?;
+                        on_progress(done, total);
+                    }
+                }
             }
         }
+        sidecar.partial = None;
         sidecar.done.insert(dest);
         // Persist resume progress after each range.
         file.flush().map_err(|e| DownloadError::Io(e.to_string()))?;
         save_sidecar(part, &sidecar)?;
-        done += k.info.n_bytes;
         on_progress(done, total);
     }
     file.flush().map_err(|e| DownloadError::Io(e.to_string()))?;
@@ -803,6 +857,39 @@ mod tests {
             n_tensor_fetches < 5,
             "resume refetched everything: {n_tensor_fetches}"
         );
+    }
+
+    /// One tensor can be over 10 GB: too much to hold in memory or to fetch
+    /// again from the start after a failure.
+    #[test]
+    fn a_large_tensor_is_fetched_and_resumed_in_bounded_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = whole_image("llama", 8);
+        let cold = dir.path().join("cold.gguf");
+        download_partial(&src(&MemSource::new(image.clone()), None), 0, 4, &cold, &[]).unwrap();
+        let run = |net: &MemSource, dest: &Path, seen: &mut Vec<u64>| {
+            download_in_requests(&src(net, None), 0, 4, dest, &[], 40, &mut |d, _| {
+                seen.push(d)
+            })
+        };
+
+        // token_embd (64 bytes) takes two requests and each layer (96) three.
+        // The header is one; the fifth tensor request, inside blk.0, fails.
+        let mut net = MemSource::new(image.clone());
+        *net.etag_flip_after.get_mut().unwrap() = 5;
+        let dest = dir.path().join("M.layers-0-3-of-8.gguf");
+        let mut seen = Vec::new();
+        run(&net, &dest, &mut seen).unwrap_err();
+        assert_eq!(seen, [0, 40, 64, 104, 144]);
+
+        let net = MemSource::new(image);
+        let mut seen = Vec::new();
+        run(&net, &dest, &mut seen).unwrap();
+        assert_eq!(seen[..2], [144, 160], "resumes inside the tensor");
+        assert_eq!(seen.last(), Some(&(64 + 4 * 96)));
+        let requests = net.requests.lock().unwrap();
+        assert!(requests[1..].iter().all(|(start, end)| end - start <= 40));
+        assert!(std::fs::read(&dest).unwrap() == std::fs::read(&cold).unwrap());
     }
 
     /// An app update can lay a part out differently, and what was written
