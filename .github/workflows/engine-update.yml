@@ -1,0 +1,225 @@
+name: Engine update
+
+# Every day: move our engine changes to a new stable release of the engine, test
+# them, push the result to our two forks and open a pull request here.
+#
+# Secrets. The deploy keys of the two forks are secrets of the `engine-update`
+# environment, which only accepts runs from main, and only `publish` uses it:
+#   - no pull request and no other branch can read them;
+#   - `check` and `test` have no secrets and a read-only token, because `test`
+#     builds and runs code from outside;
+#   - `publish` runs git and this repo's script, nothing from the release. It makes
+#     the commits again itself, and stops if they differ from the tested ones.
+# Never add a pull_request, pull_request_target or workflow_run trigger here.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  # only people with write access to this repo can start it
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable release to move to (vX.Y.Z). Empty means the newest.
+        required: false
+
+concurrency:
+  group: engine-update
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.repository == 'nodea-sh/nodea-client' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.new.outputs.version }}
+      error: ${{ steps.check.outputs.error }}
+      master_error: ${{ steps.master.outputs.error }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - id: check
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 scripts/update_engine.py check --work "$RUNNER_TEMP/engine" ${VERSION:+--version "$VERSION"}
+
+      # A release is done once it has a pull request from this repo, open or closed.
+      - id: new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          [ -n "$VERSION" ] || exit 0
+          done=$(gh pr list --repo "$GITHUB_REPOSITORY" --state all --head "engine/$VERSION" \
+            --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')
+          [ "$done" != 0 ] || echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # Only a warning: the next release will conflict.
+      - id: master
+        continue-on-error: true
+        run: python3 scripts/update_engine.py replay --work "$RUNNER_TEMP/engine" --version master
+
+  test:
+    needs: check
+    if: needs.check.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      heads: ${{ steps.replay.outputs.heads }}
+      error: ${{ steps.replay.outputs.error || steps.test.outputs.error }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - id: replay
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: python3 scripts/update_engine.py replay --work "$RUNNER_TEMP/engine" --version "$VERSION"
+
+      - run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev libssl-dev
+
+      - id: test
+        run: python3 scripts/update_engine.py test --work "$RUNNER_TEMP/engine" --report "$RUNNER_TEMP/report.md"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: ${{ runner.temp }}/report.md
+
+  publish:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: engine-update
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      error: ${{ steps.replay.outputs.error || steps.push.outputs.error }}
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      # Pinned by commit: a moved tag must not reach the job that has the keys.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - id: replay
+        run: python3 scripts/update_engine.py replay --work "$RUNNER_TEMP/engine" --version "$VERSION"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: report
+          path: ${{ runner.temp }}/report
+
+      # Each key can write to one fork and nothing else. A host alias per fork
+      # picks its key.
+      - id: push
+        env:
+          ENGINE_KEY: ${{ secrets.ENGINE_FORK_DEPLOY_KEY }}
+          BINDINGS_KEY: ${{ secrets.BINDINGS_FORK_DEPLOY_KEY }}
+          EXPECT: ${{ needs.test.outputs.heads }}
+          ENGINE_PUSH_URL: git@engine-fork:nodea-sh/llama.cpp.git
+          BINDINGS_PUSH_URL: git@bindings-fork:nodea-sh/llama-cpp-rs.git
+        run: |
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$ENGINE_KEY" > "$keys/engine-fork"
+          printf '%s\n' "$BINDINGS_KEY" > "$keys/bindings-fork"
+          unset ENGINE_KEY BINDINGS_KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$keys/known_hosts"
+          for fork in engine-fork bindings-fork; do
+            printf 'Host %s\n  HostName github.com\n  HostKeyAlias github.com\n  IdentityFile %s\n  IdentitiesOnly yes\n  UserKnownHostsFile %s\n' \
+              "$fork" "$keys/$fork" "$keys/known_hosts" >> "$keys/config"
+          done
+          GIT_SSH_COMMAND="ssh -F $keys/config" \
+            python3 scripts/update_engine.py push --work "$RUNNER_TEMP/engine" --expect "$EXPECT"
+
+      # The CI of a pull request opened with this token starts when someone with
+      # write access chooses "Approve workflows to run".
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.replay.outputs.base }}
+          COMMITS: ${{ steps.replay.outputs.commits }}
+          ENGINE_TAG: ${{ steps.replay.outputs.engine_tag }}
+          BINDINGS_TAG: ${{ steps.replay.outputs.bindings_tag }}
+        run: |
+          title="chore(inference): move the engine to $VERSION"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "engine/$VERSION"
+          git commit -m "$title" -- src-tauri/Cargo.toml src-tauri/Cargo.lock
+          gh auth setup-git
+          # a branch without a pull request is left from a run that failed here
+          git push --force origin "engine/$VERSION"
+          {
+            echo "Moves the engine to its stable release $VERSION: $COMMITS commits after $BASE."
+            echo
+            echo "Tags: \`$ENGINE_TAG\` and \`$BINDINGS_TAG\`."
+            echo
+            head -c 20000 "$RUNNER_TEMP/report/report.md"
+            echo
+            echo "Before merging: choose **Approve workflows to run**, and compare speed on a Mac with \`make bench-compare\`."
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --title "$title" --body-file "$RUNNER_TEMP/body.md" --head "engine/$VERSION"
+
+  # Speed on a real GPU through Vulkan. It never runs yet: it needs a machine
+  # with a GPU, registered as a runner with these labels.
+  vulkan-speed:
+    needs: [check, publish]
+    if: false
+    runs-on: [self-hosted, linux, vulkan]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: engine/${{ needs.check.outputs.version }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 scripts/bench_compare.py run --model tools --base origin/main
+
+  # One issue per kind of problem, updated in place.
+  report:
+    needs: [check, test, publish]
+    # a job that runs out of time counts as cancelled
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || needs.check.outputs.master_error != '')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERSION: ${{ needs.check.outputs.version }}
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          ERROR: ${{ needs.check.outputs.error || needs.test.outputs.error || needs.publish.outputs.error || 'See the run.' }}
+          MASTER_ERROR: ${{ needs.check.outputs.master_error }}
+        run: |
+          upsert() {
+            number=$(gh issue list --state open --limit 200 --json number,title --jq "map(select(.title == \"$1\"))[0].number // empty")
+            if [ -n "$number" ]; then
+              gh issue edit "$number" --body "$2"
+            else
+              gh issue create --title "$1" --body "$2"
+            fi
+          }
+          if [ "$FAILED" = true ]; then
+            upsert "The engine update failed" "Release: ${VERSION:-none}"$'\n\n'"$ERROR"$'\n\n'"Run: $RUN"
+          fi
+          if [ -n "$MASTER_ERROR" ]; then
+            upsert "Our engine changes will conflict with the next release" "$MASTER_ERROR"$'\n\n'"Run: $RUN"
+          fi
