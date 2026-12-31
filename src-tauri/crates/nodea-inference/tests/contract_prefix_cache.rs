@@ -332,8 +332,10 @@ fn n_choices_read_the_prompt_once() {
     }
 }
 
-/// `b` on a hybrid model that has served `before`, checked against a fresh
-/// one: what it did not take from a checkpoint, it read.
+/// `b` on a hybrid model that has served `before`: what it did not take from a
+/// checkpoint, it read. That a checkpoint leaves the reply as it was is checked
+/// in `lanes`, against a full read in the same chunks: a fresh model reads in
+/// others, which on some machines changes a close word.
 fn after_on_hybrid(before: &[ChatCompletionRequest], b: &ChatCompletionRequest) -> Option<Run> {
     let model = own("lfm2")?;
     for request in before {
@@ -344,7 +346,7 @@ fn after_on_hybrid(before: &[ChatCompletionRequest], b: &ChatCompletionRequest) 
         ran,
         u64::from(reused.usage().prompt_tokens - cached(&reused))
     );
-    assert_same_answer(&reused, &fresh("lfm2", b));
+    assert_eq!(reused.outcome, Ok(GenerationOutcome::Completed));
     Some(reused)
 }
 

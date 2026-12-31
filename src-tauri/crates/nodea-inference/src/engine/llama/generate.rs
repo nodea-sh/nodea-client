@@ -160,6 +160,14 @@ impl Plan {
         &self.checkpoints
     }
 
+    /// Read the prompt in chunks that end at `at` too.
+    #[cfg(test)]
+    pub(super) fn also_stop_at(&mut self, at: &[usize]) {
+        self.checkpoints.extend(at);
+        self.checkpoints.sort_unstable();
+        self.checkpoints.dedup();
+    }
+
     /// Choices to generate, one after another.
     pub(super) fn n(&self) -> usize {
         self.n

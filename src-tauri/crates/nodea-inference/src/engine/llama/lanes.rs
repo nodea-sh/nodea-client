@@ -978,15 +978,25 @@ mod tests {
             tool_calls: None,
             tool_call_id: None,
         };
+        let plan = plan(scheduler.inner, &[system, ChatTurn::user(question)], 2);
+        let (_, prompt, cached) = serve(scheduler, plan);
+        (prompt, cached)
+    }
+
+    fn plan(inner: &Inner, turns: &[ChatTurn], max_tokens: usize) -> Plan {
         let options = GenerationOptions {
-            max_tokens: Some(2),
+            max_tokens: Some(max_tokens),
+            temperature: Some(0.0),
             ..GenerationOptions::default()
         };
-        let inner = scheduler.inner;
-        let inputs =
-            ChatInputs::from_request(&[system, ChatTurn::user(question)], &options).unwrap();
+        let inputs = ChatInputs::from_request(turns, &options).unwrap();
         let applied = inner.apply(&inputs).unwrap();
-        let plan = Plan::new(inner, &inputs, applied, &options).unwrap();
+        Plan::new(inner, &inputs, applied, &options).unwrap()
+    }
+
+    /// The reply to `plan`, its prompt's tokens and the ones taken from the
+    /// cache.
+    fn serve(scheduler: &mut Scheduler<'_>, plan: Plan) -> (String, u32, u32) {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let (reply, mut outcome) = oneshot::channel();
         scheduler.enqueue(Request {
@@ -1001,10 +1011,13 @@ mod tests {
         }
         let ended = outcome.try_recv().unwrap().map_err(|e| e.message);
         assert_eq!(ended, Ok(GenerationOutcome::Completed));
-        let usage = std::iter::from_fn(|| rx.try_recv().ok())
-            .find_map(|update| update.usage)
-            .unwrap();
-        (usage.prompt_tokens, usage.cached_tokens.unwrap())
+        let (mut text, mut usage) = (String::new(), None);
+        while let Ok(update) = rx.try_recv() {
+            text += &update.text;
+            usage = update.usage.or(usage);
+        }
+        let usage = usage.unwrap();
+        (text, usage.prompt_tokens, usage.cached_tokens.unwrap())
     }
 
     /// A hybrid model of the test's own, or None when it is not fetched.
@@ -1023,6 +1036,59 @@ mod tests {
             ..LoadOptions::default()
         };
         Some(super::super::load_blocking(&path, options).unwrap())
+    }
+
+    /// Where a prompt is cut into chunks moves its scores a little, so a
+    /// restored reply is compared with one read in full in the same chunks:
+    /// only a wrong checkpoint can tell them apart. The question's answer has
+    /// close words, which a small error changes.
+    #[test]
+    fn a_reply_from_a_checkpoint_is_the_reply_without_it() {
+        let Some(model) = hybrid() else { return };
+        let turn = |role: &str, content: &str| ChatTurn {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let notes: String = (1..=40)
+            .map(|i| {
+                format!(
+                    "Note {i}: row {i} of the harbour panels was inspected on day {i} and \
+                     cleaned on day {}.\n",
+                    i + 3
+                )
+            })
+            .collect();
+        let system = turn("system", &notes);
+        let asked = turn("user", "When was row 3 cleaned?");
+        let next_turn = [
+            system.clone(),
+            asked.clone(),
+            turn("assistant", "Row 3 was cleaned on day 6."),
+            turn("user", "And row 17?"),
+        ];
+        let new_chat = [
+            system.clone(),
+            turn("user", "Which row was inspected on day 12?"),
+        ];
+
+        for turns in [&next_turn[..], &new_chat[..]] {
+            let first = plan(&model.inner, &[system.clone(), asked.clone()], 48);
+            let mut stops = first.checkpoints().to_vec();
+            let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+            serve(&mut scheduler, first);
+            let (restored, _, cached) = serve(&mut scheduler, plan(&model.inner, turns, 48));
+            assert!(stops.contains(&(cached as usize)), "{cached} of {stops:?}");
+
+            stops.retain(|&at| at <= cached as usize);
+            let mut whole = plan(&model.inner, turns, 48);
+            whole.also_stop_at(&stops);
+            let mut fresh = Scheduler::new(&model.inner, 2048).unwrap();
+            let (read, _, cached) = serve(&mut fresh, whole);
+            assert_eq!(cached, 0);
+            assert_eq!(restored, read);
+        }
     }
 
     #[test]
