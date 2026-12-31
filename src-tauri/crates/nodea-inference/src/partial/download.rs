@@ -560,7 +560,7 @@ fn open_part(part: &Path, fresh: bool, image: &[u8]) -> Result<std::fs::File, Do
 }
 
 /// Fetch `[start, end)`, checking the ETag, Content-Range and length (§9.4).
-fn fetch_checked(
+pub(crate) fn fetch_checked(
     net: &dyn RangeSource,
     start: u64,
     end: u64,

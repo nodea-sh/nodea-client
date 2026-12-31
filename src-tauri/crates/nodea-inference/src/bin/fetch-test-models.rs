@@ -8,7 +8,6 @@
 
 use nodea_inference::download::{download_model_to, DownloadTimeouts};
 use nodea_inference::test_models::{self, models_dir, verify};
-use std::time::Duration;
 
 #[tokio::main]
 async fn main() {
@@ -36,12 +35,7 @@ async fn main() {
     std::fs::create_dir_all(&dir).expect("cannot create the test model directory");
     println!("test models directory: {}", dir.display());
 
-    // The default 15-minute total is for an app download with a UI behind it;
-    // a slow CI runner fetching 800 MB needs longer.
-    let timeouts = DownloadTimeouts {
-        total: Duration::from_secs(3600),
-        ..DownloadTimeouts::default()
-    };
+    let timeouts = DownloadTimeouts::default();
 
     let mut failed = false;
     for (name, model) in &manifest {
@@ -64,8 +58,9 @@ async fn main() {
         }
 
         println!("{name}: downloading {}", model.url());
-        let result = download_model_to(&dir, &model.url(), &model.file, timeouts, |_| {})
+        let result = download_model_to(&dir, &model.url(), &model.file, None, timeouts, |_| {})
             .await
+            .map_err(|e| e.to_string())
             .and_then(|path| verify(&path, model));
         match result {
             Ok(()) => println!("{name}: ok ({})", model.file),

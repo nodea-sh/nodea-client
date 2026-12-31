@@ -78,6 +78,7 @@ fn load_model_with(
             model_ref: model_ref.to_string(),
             model_key: model_key.to_string(),
             keep_others,
+            ..Default::default()
         })),
     }
 }

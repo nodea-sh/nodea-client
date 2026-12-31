@@ -6,7 +6,7 @@
 
 use crate::catalogue;
 use crate::generations::{DrainOutcome, Generations};
-use crate::model_manager::{self, SharedModelManager};
+use crate::model_manager::{self, SharedModelManager, INSUFFICIENT_DISK};
 use crate::proto::{
     stream_events_request, DeviceIdentity, LoadShard, ModelLoadStatus, PoolPlacement,
     StreamEventsRequest, StreamEventsResponse,
@@ -298,6 +298,8 @@ pub async fn handle_message<E: NodeEvents>(
             model_ref,
             model_key,
             keep_others,
+            revision,
+            file_sha256,
         } => {
             let content = format!(
                 "LoadModel: {} (ref: {}, key: {}, keep_others: {})",
@@ -320,6 +322,10 @@ pub async fn handle_message<E: NodeEvents>(
                     &model_ref,
                     &model_key,
                     keep_others,
+                    FilePin {
+                        revision: revision.as_deref(),
+                        file_sha256: file_sha256.as_deref(),
+                    },
                 )
                 .await
                 {
@@ -609,6 +615,7 @@ impl LoadStatusReporter {
                     error,
                     placement,
                     n_ctx: None,
+                    error_code: None,
                 },
             )),
             user_id: String::new(),
@@ -660,6 +667,26 @@ impl LoadStatusReporter {
         );
         if let Err(e) = self.tx.send(message).await {
             eprintln!("Could not report {} for {}: {}", status, model_ref, e);
+        }
+    }
+
+    /// "failed", with the error and, for a cause the backend acts on, its code.
+    async fn failed(&self, model_ref: Option<&str>, error: String, error_code: Option<&str>) {
+        let Some(model_ref) = model_ref else { return };
+        let mut message = Self::message(
+            model_ref,
+            "failed",
+            None,
+            None,
+            Some(error),
+            &self.device_id,
+            self.placement.clone(),
+        );
+        if let Some(stream_events_request::Msg::ModelLoadStatus(status)) = &mut message.msg {
+            status.error_code = error_code.map(str::to_string);
+        }
+        if let Err(e) = self.tx.send(message).await {
+            eprintln!("Could not report failed for {}: {}", model_ref, e);
         }
     }
 
@@ -752,6 +779,14 @@ async fn handle_unload_model<E: NodeEvents>(
     }
 }
 
+/// Which commit of a model file to download, and the sha256 it must have.
+#[derive(Clone, Copy, Debug, Default)]
+struct FilePin<'a> {
+    revision: Option<&'a str>,
+    file_sha256: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_load_model<E: NodeEvents>(
     core: &NodeCore,
     events: &E,
@@ -760,6 +795,7 @@ async fn handle_load_model<E: NodeEvents>(
     model_ref: &str,
     model_key: &str,
     keep_others: bool,
+    pin: FilePin<'_>,
 ) -> Result<(), String> {
     let _switch = core.model_switch.lock().await;
     // Replacing unloads any pool part; adding never loads next to one
@@ -867,10 +903,20 @@ async fn handle_load_model<E: NodeEvents>(
     // The ref should contain the repository path: {owner}/{repo}
     // Example: bartowski/Llama-3.2-1B-Instruct-GGUF
     // The model_name contains the filename: Llama-3.2-1B-Instruct-Q4_K_M.gguf
+    // Pinned to the commit the backend names; the main branch from a backend
+    // that names none. Either way the file is checked against a sha256.
+    let revision = pin
+        .revision
+        .filter(|r| model_manager::is_safe_segment(r))
+        .unwrap_or("main");
     let model_url = format!(
-        "https://huggingface.co/{}/resolve/main/{}",
-        model_ref, model_name
+        "https://huggingface.co/{}/resolve/{}/{}",
+        model_ref, revision, model_name
     );
+    // Set when the download is refused for disk space, so the failure
+    // carries the code the backend acts on.
+    let disk_refused = std::sync::atomic::AtomicBool::new(false);
+    let file_sha256 = pin.file_sha256.map(str::to_string);
     // No model_manager lock anywhere in here: the current model keeps serving
     // for the whole download (see reload.rs).
     let cache_dir = core.model_cache_dir.clone();
@@ -944,11 +990,18 @@ async fn handle_load_model<E: NodeEvents>(
             &cache_dir,
             &model_url,
             model_name,
+            file_sha256.as_deref(),
             model_manager::DownloadTimeouts::default(),
             progress_callback,
         )
         .await
         .map(LoadTarget::Whole)
+        .map_err(|e| {
+            if matches!(e, model_manager::WholeError::InsufficientDisk { .. }) {
+                disk_refused.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            e.to_string()
+        })
     };
 
     // reload() reports synchronously; the reports need awaiting, in order.
@@ -981,6 +1034,7 @@ async fn handle_load_model<E: NodeEvents>(
                 resident_key,
                 registry_key.as_deref(),
                 event,
+                &disk_refused,
             )
             .await;
         }
@@ -1071,6 +1125,8 @@ async fn handle_load_shard<E: NodeEvents>(
     // The context the backend planned for the pool; None from one that
     // predates it, and the part loads with the old fixed size.
     let n_ctx = plan.placement.n_ctx;
+    // A part's download is never refused for disk space (yet).
+    let disk_refused = std::sync::atomic::AtomicBool::new(false);
     let download = async {
         if dest.exists() {
             println!("Pool part found in cache: {}", plan.file_name);
@@ -1184,6 +1240,7 @@ async fn handle_load_shard<E: NodeEvents>(
                 resident_key,
                 registry_key.as_deref(),
                 event,
+                &disk_refused,
             )
             .await;
         }
@@ -1217,6 +1274,7 @@ fn local_sources(cache_dir: &Path, model_name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn report_reload_event<E: NodeEvents>(
     core: &NodeCore,
     events: &E,
@@ -1225,6 +1283,7 @@ async fn report_reload_event<E: NodeEvents>(
     resident_key: &str,
     registry_key: Option<&str>,
     event: ReloadEvent,
+    disk_refused: &std::sync::atomic::AtomicBool,
 ) {
     match event {
         ReloadEvent::Draining => {
@@ -1291,9 +1350,10 @@ async fn report_reload_event<E: NodeEvents>(
             if reporter.placement.is_some() {
                 events.pool_part(None).await;
             }
-            reporter
-                .send(registry_key, "failed", None, None, Some(error))
-                .await;
+            let code = disk_refused
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some(INSUFFICIENT_DISK);
+            reporter.failed(registry_key, error, code).await;
         }
         ReloadEvent::Restored { path, load_ms } => {
             let previous = file_name(&path);

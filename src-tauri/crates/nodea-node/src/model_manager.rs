@@ -28,7 +28,10 @@ use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-pub use nodea_inference::download::{download_model_to, DownloadProgress, DownloadTimeouts};
+pub use nodea_inference::download::whole::WholeError;
+pub use nodea_inference::download::{
+    download_model_to, is_safe_segment, DownloadProgress, DownloadTimeouts,
+};
 pub use nodea_inference::{
     describe_prompt, ChatTurn, ContextSize, GenerationError, GenerationOptions, GenerationOutcome,
     GenerationUsage, KvCacheType, LoadOptions, TokenUpdate, DEFAULT_SYSTEM_PROMPT,
@@ -38,6 +41,9 @@ pub use nodea_inference::{
 /// The error a load that does not fit next to the residents fails with
 /// (R2.3); the backend reads it in `ModelLoadStatus.error`.
 pub const INSUFFICIENT_MEMORY: &str = "insufficient_memory";
+/// The error code of a model download refused because it would leave less
+/// than 10 GB of free disk space (`ModelLoadStatus.error_code`).
+pub const INSUFFICIENT_DISK: &str = "insufficient_disk";
 
 /// What a resident holds: a whole model, or one pool member's layer range.
 pub enum Loaded {
@@ -860,10 +866,12 @@ impl ModelManager {
             &self.cache_dir,
             url,
             model_name,
+            None,
             timeouts,
             progress_callback,
         )
         .await
+        .map_err(|e| e.to_string())
     }
 }
 
