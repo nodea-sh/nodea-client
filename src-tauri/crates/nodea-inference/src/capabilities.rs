@@ -121,6 +121,11 @@ pub fn node_capabilities() -> Vec<String> {
         // the request took to read its prompt and to generate its reply. The
         // backend learns each node's speed from them.
         "timings_v1".to_string(),
+        // Takes pool hidden states as f32 or bf16, and sends them as bf16 when
+        // its PoolPlacement sets hidden_bf16: half the bytes, but a greedy
+        // reply may differ from the whole model's. The backend sets it only
+        // when every member of the pool reports this.
+        "hidden_bf16_v1".to_string(),
     ]
 }
 
@@ -163,6 +168,7 @@ mod tests {
             "reasoning_v1",
             "tool_call_deltas_v1",
             "lanes_v1",
+            "hidden_bf16_v1",
         ] {
             assert!(
                 capabilities.contains(&expected.to_string()),

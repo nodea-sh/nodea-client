@@ -118,6 +118,7 @@ async fn pool(path: &std::path::Path, bounds: &[u32], n_ctx: Option<u32>) -> Poo
                 outbox,
                 device_id: format!("member-{position}"),
                 p2p: P2pRuntime::disabled(),
+                recv_idle: nodea_node::stage::RECV_IDLE,
             },
             manager,
             placement: PoolPlacement {
@@ -131,6 +132,7 @@ async fn pool(path: &std::path::Path, bounds: &[u32], n_ctx: Option<u32>) -> Poo
                 pool_size: size,
                 n_layer: N_LAYER,
                 n_ctx,
+                hidden_bf16: None,
             },
             _cache: cache,
         });

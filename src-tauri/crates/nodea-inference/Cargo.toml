@@ -14,6 +14,7 @@ metal = ["llama-cpp-4/metal"]
 vulkan = ["llama-cpp-4/vulkan"]
 
 [dependencies]
+half = "2.7"
 nodea-proto = { path = "../nodea-proto" }
 # Pinned exactly: the API breaks between minor versions. No default
 # features: they add rpc, mtmd and dynamic-link, which we do not use, and

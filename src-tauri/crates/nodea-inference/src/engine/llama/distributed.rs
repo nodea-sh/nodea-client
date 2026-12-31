@@ -32,6 +32,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// Most prompt rows one prefill chunk carries (§11.2 `PREFILL_CHUNK_TOKENS`).
+/// Half the batch size: each part starts on a chunk as soon as it arrives, so
+/// on a slow link a 512-row chunk makes every later part wait twice as long
+/// before its first rows, and the first token comes later.
 pub const PREFILL_CHUNK_TOKENS: u32 = 256;
 
 /// Largest hidden-state payload one stage message carries, under gRPC's 4 MiB
@@ -42,10 +45,11 @@ pub const MAX_STAGE_MESSAGE_BYTES: usize = 3_500_000;
 /// its 16 MiB frame limit, so a 70B f32 chunk reaches the full 256 rows.
 pub const DIRECT_MAX_STAGE_MESSAGE_BYTES: usize = 16_000_000;
 
-/// Rows per prefill chunk for f32 hidden states of `row_width` values:
-/// `min(256, floor(limit / (row_width · 4)))`, and at least one (§11.2).
-pub fn prefill_chunk_tokens(row_width: u32, limit_bytes: usize) -> u32 {
-    let per_row = (row_width as usize).max(1) * std::mem::size_of::<f32>();
+/// Rows per prefill chunk for hidden states of `row_width` values of
+/// `value_bytes` each on the wire: `min(256, floor(limit / (row_width ·
+/// value_bytes)))`, and at least one (§11.2).
+pub fn prefill_chunk_tokens(row_width: u32, limit_bytes: usize, value_bytes: usize) -> u32 {
+    let per_row = (row_width as usize).max(1) * value_bytes.max(1);
     ((limit_bytes / per_row) as u32).clamp(1, PREFILL_CHUNK_TOKENS)
 }
 
@@ -90,6 +94,10 @@ pub trait StageLink {
     fn max_message_bytes(&self) -> usize {
         MAX_STAGE_MESSAGE_BYTES
     }
+    /// Bytes each hidden-state value takes on this link: 4 for f32, 2 for bf16.
+    fn hidden_value_bytes(&self) -> usize {
+        4
+    }
 }
 
 impl<T: StageLink + ?Sized> StageLink for Box<T> {
@@ -101,6 +109,9 @@ impl<T: StageLink + ?Sized> StageLink for Box<T> {
     }
     fn max_message_bytes(&self) -> usize {
         (**self).max_message_bytes()
+    }
+    fn hidden_value_bytes(&self) -> usize {
+        (**self).hidden_value_bytes()
     }
 }
 
@@ -117,7 +128,7 @@ fn check_role(slice: &ModelSlice, role: StageRole) -> Result<(), String> {
 fn hidden_of(out: StageOutput) -> Result<Hidden, String> {
     match out {
         StageOutput::Hidden(hidden) => Ok(hidden),
-        StageOutput::Logits(_) => Err("a non-tail stage produced logits".into()),
+        StageOutput::Logits => Err("a non-tail stage produced logits".into()),
     }
 }
 
@@ -162,8 +173,11 @@ fn head(
     // only after the head had prefilled the whole prompt through the pool.
     check_fits(prompt.len(), n_ctx.min(slice.n_ctx()))?;
 
-    let chunk_rows =
-        prefill_chunk_tokens(slice.info().row_width, link.max_message_bytes()) as usize;
+    let chunk_rows = prefill_chunk_tokens(
+        slice.info().row_width,
+        link.max_message_bytes(),
+        link.hidden_value_bytes(),
+    ) as usize;
     let n_chunks = prompt.len().div_ceil(chunk_rows);
     let mut pos = 0u32;
     for (i, chunk) in prompt.chunks(chunk_rows).enumerate() {
@@ -293,7 +307,7 @@ impl RemoteTail<'_, '_, '_> {
                     .forward_hidden(&hidden, pos)
                     .map_err(|e| e.to_string())?
                 {
-                    StageOutput::Logits(_) => {}
+                    StageOutput::Logits => {}
                     StageOutput::Hidden(_) => {
                         return Err("the tail stage produced no logits".into())
                     }
@@ -470,19 +484,25 @@ mod tests {
     #[test]
     fn prefill_chunks_fit_the_message_limit() {
         // Small models: the 256-row cap binds.
-        assert_eq!(prefill_chunk_tokens(1024, MAX_STAGE_MESSAGE_BYTES), 256);
+        assert_eq!(prefill_chunk_tokens(1024, MAX_STAGE_MESSAGE_BYTES, 4), 256);
         // 70B class (n_embd 8192, f32 = 32 KB/row): the byte limit binds.
-        let rows = prefill_chunk_tokens(8192, MAX_STAGE_MESSAGE_BYTES);
+        let rows = prefill_chunk_tokens(8192, MAX_STAGE_MESSAGE_BYTES, 4);
         assert_eq!(rows, 106);
         assert!(rows as usize * 8192 * 4 <= MAX_STAGE_MESSAGE_BYTES);
+        // bf16 rows are half as large, so twice as many fit.
+        assert_eq!(prefill_chunk_tokens(8192, MAX_STAGE_MESSAGE_BYTES, 2), 213);
         // Never zero, however wide the rows.
-        assert_eq!(prefill_chunk_tokens(u32::MAX, 16), 1);
+        assert_eq!(prefill_chunk_tokens(u32::MAX, 16, 4), 1);
     }
 
     #[test]
     fn a_direct_link_carries_full_chunks_of_a_70b_model() {
         assert_eq!(
-            prefill_chunk_tokens(8192, DIRECT_MAX_STAGE_MESSAGE_BYTES),
+            prefill_chunk_tokens(8192, DIRECT_MAX_STAGE_MESSAGE_BYTES, 4),
+            256
+        );
+        assert_eq!(
+            prefill_chunk_tokens(8192, DIRECT_MAX_STAGE_MESSAGE_BYTES, 2),
             256
         );
         const {

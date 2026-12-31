@@ -796,6 +796,7 @@ fn tools_shard_in_cache(
             pool_size: 2,
             n_layer: 28,
             n_ctx,
+            hidden_bf16: None,
         }),
         file_sha256: None,
     };

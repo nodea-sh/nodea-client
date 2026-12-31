@@ -50,10 +50,10 @@ fn run(parts: &[ModelSlice], steps: &[Vec<LlamaToken>]) -> Result<Vec<Vec<f32>>,
                 .forward_hidden(hidden, pos)
                 .map_err(|e| e.to_string())?;
         }
-        let StageOutput::Logits(row) = out else {
+        let StageOutput::Logits = out else {
             return Err("the tail gave no logits".into());
         };
-        logits.push(row);
+        logits.push(stages.last().unwrap().last_logits().to_vec());
         pos += tokens.len() as u32;
     }
     Ok(logits)

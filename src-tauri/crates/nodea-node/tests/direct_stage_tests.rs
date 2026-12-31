@@ -276,6 +276,7 @@ fn router(n: &Node, script: &Script) -> StageRouter {
         outbox: n.tx.clone() as Outbox,
         device_id: n.id.into(),
         p2p: n.rt.clone(),
+        recv_idle: nodea_node::stage::RECV_IDLE,
     }
 }
 
@@ -301,6 +302,7 @@ fn chat(request_id: &str, role: PoolRole, transport: StageTransport) -> StreamEv
                     pool_size: 2,
                     n_layer: 28,
                     n_ctx: None,
+                    hidden_bf16: None,
                 }),
                 stage_transport: Some(transport as i32),
                 ..Default::default()
@@ -486,6 +488,7 @@ async fn without_p2p_a_direct_request_fails_as_a_link_failure() {
         outbox: tx,
         device_id: "dev-x".into(),
         p2p: P2pRuntime::disabled(),
+        recv_idle: nodea_node::stage::RECV_IDLE,
     };
     router
         .route(classify(chat("r1", PoolRole::Tail, StageTransport::Direct)))
