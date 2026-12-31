@@ -32,7 +32,7 @@ use nodea_node::proto::ai4_all_service_client::Ai4AllServiceClient;
 use nodea_node::proto::{stream_events_request, DeviceIdentity, Heartbeat, StreamEventsRequest};
 use nodea_node::reconnect;
 use nodea_node::status::ModelStatus;
-use nodea_node::supabase_auth::{AuthError, PasswordLogin, SupabaseSession};
+use nodea_node::supabase_auth::{AuthError, LoginEndpoint, PasswordLogin, SupabaseSession};
 use nodea_p2p::keystore::DeviceKey;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,10 +53,12 @@ const USAGE: &str = "usage: nodea-node --backend <grpc url> --cache-dir <dir> [-
   --data-dir   where the device id and device key are kept (default ~/.nodea)
   --device-id  this node's device id; defaults to the one in --data-dir
   --token      the access token; defaults to $NODEA_ACCESS_TOKEN. Instead,
-               sign in unattended with $NODEA_EMAIL, $NODEA_PASSWORD,
-               $NODEA_SUPABASE_URL and $NODEA_SUPABASE_ANON_KEY: the token is
-               refreshed as needed and the session kept in
-               <data-dir>/supabase_session, readable by its owner only
+               sign in unattended with $NODEA_EMAIL and $NODEA_PASSWORD, plus
+               $NODEA_API_URL (the /site API base, Nodea sign-in) or
+               $NODEA_SUPABASE_URL and $NODEA_SUPABASE_ANON_KEY (Supabase):
+               the token is refreshed as needed and the session kept in
+               <data-dir>/nodea_session (or supabase_session), readable by
+               its owner only
   --memory-mb  total memory to report instead of the probed amount
   --quic-port  UDP port for P2P links (default: chosen by the OS)
   --mdns       announce and browse over mDNS when P2P is active (default on)
@@ -111,40 +113,62 @@ impl Credentials {
     }
 }
 
-/// The password sign-in, when all four variables are set; an error when only
-/// some are, so a typo is not mistaken for "no sign-in configured".
+/// The password sign-in, when its variables are set; an error when only some
+/// are, so a typo is not mistaken for "no sign-in configured". With
+/// NODEA_API_URL it signs in through Nodea's endpoints, otherwise through
+/// Supabase with NODEA_SUPABASE_URL and NODEA_SUPABASE_ANON_KEY.
 fn password_login() -> Result<Option<PasswordLogin>, String> {
-    const VARS: [&str; 4] = [
+    const VARS: [&str; 5] = [
         "NODEA_EMAIL",
         "NODEA_PASSWORD",
+        "NODEA_API_URL",
         "NODEA_SUPABASE_URL",
         "NODEA_SUPABASE_ANON_KEY",
     ];
-    let values: Vec<Option<String>> = VARS
-        .iter()
-        .map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
-        .collect();
-    if values.iter().all(Option::is_none) {
+    let var = |name: &str| std::env::var(name).ok().filter(|s| !s.is_empty());
+    if VARS.iter().all(|v| var(v).is_none()) {
         return Ok(None);
     }
-    let missing: Vec<&str> = VARS
-        .iter()
-        .zip(&values)
-        .filter(|(_, v)| v.is_none())
-        .map(|(n, _)| *n)
-        .collect();
+    let endpoint = match (
+        var("NODEA_API_URL"),
+        var("NODEA_SUPABASE_URL"),
+        var("NODEA_SUPABASE_ANON_KEY"),
+    ) {
+        (Some(api_url), _, _) => Ok(LoginEndpoint::Nodea { api_url }),
+        (None, Some(url), Some(anon_key)) => Ok(LoginEndpoint::Supabase { url, anon_key }),
+        (None, url, key) => Err([
+            url.is_none().then_some("NODEA_SUPABASE_URL"),
+            key.is_none().then_some("NODEA_SUPABASE_ANON_KEY"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")),
+    };
+    let missing: Vec<String> = [
+        ("NODEA_EMAIL", var("NODEA_EMAIL")),
+        ("NODEA_PASSWORD", var("NODEA_PASSWORD")),
+    ]
+    .iter()
+    .filter(|(_, v)| v.is_none())
+    .map(|(n, _)| n.to_string())
+    .chain(
+        endpoint
+            .as_ref()
+            .err()
+            .map(|m| format!("NODEA_API_URL (or {m})")),
+    )
+    .collect();
     if !missing.is_empty() {
         return Err(format!(
             "password sign-in also needs {}",
             missing.join(", ")
         ));
     }
-    let mut it = values.into_iter().map(Option::unwrap);
     Ok(Some(PasswordLogin {
-        email: it.next().unwrap(),
-        password: it.next().unwrap(),
-        supabase_url: it.next().unwrap(),
-        anon_key: it.next().unwrap(),
+        endpoint: endpoint.expect("checked above"),
+        email: var("NODEA_EMAIL").expect("checked above"),
+        password: var("NODEA_PASSWORD").expect("checked above"),
     }))
 }
 
@@ -244,12 +268,13 @@ fn parse_args() -> Result<Mode, String> {
     // An explicit token wins over the password sign-in.
     let credentials = match (token, password_login()?) {
         (Some(t), _) => Credentials::Token(t),
-        (None, Some(login)) => Credentials::Supabase(Box::new(SupabaseSession::new(
-            login,
-            nodea_p2p::secret::SecretStore::File(
-                data_dir.join(nodea_node::supabase_auth::SESSION_FILE),
-            ),
-        ))),
+        (None, Some(login)) => {
+            let file = data_dir.join(login.session_file());
+            Credentials::Supabase(Box::new(SupabaseSession::new(
+                login,
+                nodea_p2p::secret::SecretStore::File(file),
+            )))
+        }
         (None, None) => {
             return Err(
                 "--token, NODEA_ACCESS_TOKEN or NODEA_EMAIL/NODEA_PASSWORD is required".into(),

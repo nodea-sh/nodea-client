@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '@/contexts/AuthContext'
 import { apiClient } from '@/lib/api'
+import { isTauriApp } from '@/lib/platform'
+import { isDemoMode } from '@/lib/demoMode'
 import type { PasswordResetLoginState } from './ResetPasswordPage'
 import { AuthAlert, AuthField, AuthLayout, GoogleMark, authLink, authPrimaryButton, authSecondaryButton } from '@/components/AuthLayout'
 
@@ -29,7 +31,10 @@ export function LoginPage() {
     role: string
   } | null>(null)
   const [invitationToken, setInvitationToken] = useState<string | null>(null)
-  const { login, signupWithInvitation, loginWithGoogle } = useAuth()
+  const { login, signupWithInvitation, loginWithGoogle, loginWithSso } = useAuth()
+  // SSO needs the app's browser hand-off; the web build has no way to finish it.
+  const ssoAvailable = isTauriApp() || (import.meta.env.DEV && isDemoMode())
+  const [ssoStep, setSsoStep] = useState(false)
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const redirectTo = searchParams.get('redirect') || '/status'
@@ -117,6 +122,41 @@ export function LoginPage() {
     }
   }
 
+  const handleSsoLogin = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setError('')
+    setLoading(true)
+    try {
+      await loginWithSso(email)
+      navigate(redirectTo)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'SSO sign-in failed')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  if (ssoStep) {
+    return (
+      <AuthLayout title="Sign in with SSO"
+                  subtitle={error ? <AuthAlert>{error}</AuthAlert> : 'Use your work email. Your company sign-in opens in the browser.'}>
+        <form onSubmit={handleSsoLogin} className="flex flex-col gap-3">
+          <AuthField id="sso-email" label="Work email" type="email" value={email}
+                     onChange={(e) => setEmail(e.target.value)}
+                     required autoFocus autoComplete="email" placeholder="you@company.com" />
+          <button type="submit" disabled={loading} className={`mt-1 ${authPrimaryButton}`}>
+            {loading ? 'Waiting for your browser…' : 'Continue'}
+          </button>
+        </form>
+        <p className="mt-4 text-center text-[13px] text-[var(--n-text-3)]">
+          <button type="button" onClick={() => { setSsoStep(false); setError('') }} className={authLink}>
+            Back to other sign-in options
+          </button>
+        </p>
+      </AuthLayout>
+    )
+  }
+
   const subtitle = error ? <AuthAlert>{error}</AuthAlert>
     : searchParams.get('account') === 'deleted' ? <span role="status" className="text-[var(--n-text-2)]">This account was deleted. This device stopped sharing compute.</span>
     : resetState?.passwordReset ? <span role="status" className="text-[var(--n-text-2)]">Your password was changed. Sign in with your new password.</span>
@@ -131,6 +171,12 @@ export function LoginPage() {
           <button type="button" onClick={handleGoogleLogin} disabled={loading} className={authSecondaryButton}>
             <GoogleMark /> Continue with Google
           </button>
+          {ssoAvailable && (
+            <button type="button" onClick={() => { setSsoStep(true); setError('') }} disabled={loading}
+                    className={`mt-2 ${authSecondaryButton}`}>
+              Continue with SSO
+            </button>
+          )}
           <div className="my-3.5 flex items-center gap-2.5 text-[12px] text-[var(--n-text-4)] before:h-px before:flex-1 before:bg-[var(--n-line-strong)] after:h-px after:flex-1 after:bg-[var(--n-line-strong)]">
             or
           </div>

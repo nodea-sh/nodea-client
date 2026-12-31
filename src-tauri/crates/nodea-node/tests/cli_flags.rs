@@ -173,6 +173,7 @@ fn run_with_env(env: &[(&str, &str)]) -> (bool, String) {
     for var in [
         "NODEA_EMAIL",
         "NODEA_PASSWORD",
+        "NODEA_API_URL",
         "NODEA_SUPABASE_URL",
         "NODEA_SUPABASE_ANON_KEY",
     ] {
@@ -200,7 +201,7 @@ fn a_partial_password_sign_in_names_what_is_missing() {
     ]);
     assert!(!ok);
     assert!(
-        stderr.contains("NODEA_SUPABASE_URL, NODEA_SUPABASE_ANON_KEY"),
+        stderr.contains("NODEA_API_URL (or NODEA_SUPABASE_URL, NODEA_SUPABASE_ANON_KEY)"),
         "{stderr}"
     );
 }
@@ -229,6 +230,34 @@ fn a_refused_password_sign_in_exits_instead_of_retrying() {
         ("NODEA_PASSWORD", "wrong"),
         ("NODEA_SUPABASE_URL", &url),
         ("NODEA_SUPABASE_ANON_KEY", "anon"),
+    ]);
+    assert!(!ok);
+    assert!(stderr.contains("sign-in refused"), "{stderr}");
+}
+
+#[test]
+fn a_refused_nodea_password_sign_in_exits_instead_of_retrying() {
+    // A backend that refuses every sign-in.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = r#"{"error":"Invalid email or password","code":"invalid_credentials"}"#;
+            let _ = write!(
+                s,
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let (ok, stderr) = run_with_env(&[
+        ("NODEA_EMAIL", "demo+maya@nodea.ai"),
+        ("NODEA_PASSWORD", "wrong"),
+        ("NODEA_API_URL", &format!("{url}/site")),
     ]);
     assert!(!ok);
     assert!(stderr.contains("sign-in refused"), "{stderr}");

@@ -357,6 +357,34 @@ async fn login_oauth(
     Ok(auth_result.access_token)
 }
 
+/// Login with the organization's identity provider (SSO spec §13): the
+/// backend picks the connection from the email's domain.
+#[tauri::command]
+async fn login_sso(
+    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    email: String,
+) -> Result<String, String> {
+    let auth_result = auth::authenticate_sso(&email)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    *state.access_token.lock().await = Some(auth_result.access_token.clone());
+    *state.refresh_token.lock().await = Some(auth_result.refresh_token.clone());
+
+    if let Err(e) = save_tokens_to_store(
+        &app_handle,
+        &auth_result.access_token,
+        &auth_result.refresh_token,
+    )
+    .await
+    {
+        eprintln!("Failed to save tokens to store: {}", e);
+    }
+
+    Ok(auth_result.access_token)
+}
+
 /// Sign up a new user with email and password.
 ///
 /// No session is created or stored here - the backend creates the account
@@ -375,13 +403,13 @@ async fn logout(
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     // Clear in-memory state
-    let mut token = state.access_token.lock().await;
-    *token = None;
-    drop(token);
+    let access = state.access_token.lock().await.take();
+    let refresh = state.refresh_token.lock().await.take();
 
-    let mut refresh = state.refresh_token.lock().await;
-    *refresh = None;
-    drop(refresh);
+    // Ends the Nodea session on the backend too; best effort.
+    if let Some(refresh) = refresh {
+        auth::logout(access.as_deref(), &refresh).await;
+    }
 
     let mut log = state.message_log.lock().await;
     log.clear();
@@ -1119,8 +1147,9 @@ pub(crate) async fn refresh_access_token_into_state(
     app_handle: &tauri::AppHandle,
 ) -> Option<String> {
     let refresh_token = state.refresh_token.lock().await.clone()?;
+    let access_token = state.access_token.lock().await.clone();
 
-    match auth::refresh_access_token(refresh_token).await {
+    match auth::refresh_access_token(access_token.as_deref(), refresh_token).await {
         Ok(auth_result) => {
             *state.access_token.lock().await = Some(auth_result.access_token.clone());
             *state.refresh_token.lock().await = Some(auth_result.refresh_token.clone());
@@ -1138,7 +1167,7 @@ pub(crate) async fn refresh_access_token_into_state(
         }
         Err(e) => {
             // Deliberately does NOT clear the stored tokens: a refresh can
-            // fail because Supabase is unreachable, and throwing the refresh
+            // fail because the backend is unreachable, and throwing the refresh
             // token away would turn a blip into a forced sign-in.
             println!("Access token refresh failed: {}", e);
             None
@@ -1198,7 +1227,7 @@ async fn check_stored_auth_internal(
     // First, try to validate the access token
     let validation_result = auth::validate_access_token(access_token.clone()).await;
 
-    if let Ok(_user) = validation_result {
+    if validation_result.is_ok() {
         // Token is valid, update in-memory state
         let mut token = state.access_token.lock().await;
         *token = Some(access_token.clone());
@@ -1219,7 +1248,8 @@ async fn check_stored_auth_internal(
     }
 
     // Access token is invalid, try to refresh it
-    let refresh_result = auth::refresh_access_token(refresh_token.clone()).await;
+    let refresh_result =
+        auth::refresh_access_token(Some(&access_token), refresh_token.clone()).await;
 
     match refresh_result {
         Ok(auth_result) => {
@@ -1645,6 +1675,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             login_email_password,
             login_oauth,
+            login_sso,
             sign_up,
             logout,
             is_authenticated,
