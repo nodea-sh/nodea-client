@@ -12,6 +12,10 @@ default = []
 # Vulkan on Windows and Linux. Without either, llama.cpp runs on the CPU.
 metal = ["llama-cpp-4/metal"]
 vulkan = ["llama-cpp-4/vulkan"]
+# CUDA on Linux (NVIDIA): needs the CUDA toolkit at build time (CUDA_PATH,
+# CUDA_HOME or /usr/local/cuda). The kernels are compiled for the CMake CUDA
+# architectures, so set CMAKE_CUDA_ARCHITECTURES for a portable build.
+cuda = ["llama-cpp-4/cuda"]
 
 [dependencies]
 nodea-proto = { path = "../nodea-proto" }

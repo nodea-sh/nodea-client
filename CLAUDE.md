@@ -62,8 +62,9 @@ must keep is encoded in its contract suite (`tests/contract_*.rs`, checked by
 - **Templates and tool calls are llama.cpp's** (`llama_cpp_4::chat`). Do not
   parse model-specific markers in our code.
 - **GPU backends:** macOS always builds Metal (shaders embedded in the binary);
-  Windows and Linux release builds pass `--features vulkan`. Dev and CI builds
-  elsewhere are CPU only. A real GPU run (Metal, Vulkan on NVIDIA, AMD and
+  Windows and Linux release builds pass `--features vulkan`. nodea-node also
+  has `--features cuda` for Linux servers with NVIDIA GPUs (not in releases).
+  Dev and CI builds elsewhere are CPU only. A real GPU run (Metal, Vulkan on NVIDIA, AMD and
   Intel, and the no-GPU fallback) has to be checked by hand on a release
   build: `cargo test` cannot cover it.
 

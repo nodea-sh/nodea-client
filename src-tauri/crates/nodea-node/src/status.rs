@@ -74,6 +74,8 @@ pub fn inference_backend(has_accelerator: bool) -> &'static str {
         "Metal"
     } else if cfg!(feature = "vulkan") {
         "Vulkan"
+    } else if cfg!(feature = "cuda") {
+        "CUDA"
     } else {
         "CPU"
     }
