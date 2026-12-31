@@ -4,6 +4,7 @@
 //! so this uses reqwest's blocking client. URLs are always pinned to a commit
 //! SHA via `resolve/{revision}` — never `main` (§9.3, §9.4).
 
+use std::io::Read;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
@@ -21,6 +22,11 @@ const LINKED_ETAG: &str = "x-linked-etag";
 /// Redirects followed before giving up (HF uses one, to its CDN).
 const MAX_REDIRECTS: usize = 5;
 
+/// How long a request may wait for its headers or for the next piece of its
+/// body. The blocking client applies its timeout to each wait, not to the
+/// whole body, so a slow but steady transfer never times out.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A range source for `https://huggingface.co/{repo}/resolve/{revision}/{file}`.
 pub struct HttpRangeSource {
     client: Client,
@@ -36,14 +42,20 @@ impl HttpRangeSource {
         ))
     }
 
-    fn from_url(url: String) -> Result<Self, String> {
+    /// A source for any URL, such as an unpinned `resolve/main` one, with
+    /// `idle` as the longest wait for the next bytes.
+    pub fn from_url_with_idle(url: String, idle: Duration) -> Result<Self, String> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(300))
+            .timeout(idle)
             .redirect(Policy::none())
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self { client, url })
+    }
+
+    fn from_url(url: String) -> Result<Self, String> {
+        Self::from_url_with_idle(url, IDLE_TIMEOUT)
     }
 }
 
@@ -74,6 +86,15 @@ fn parse_linked_etag(headers: &HeaderMap) -> Option<String> {
 
 impl RangeSource for HttpRangeSource {
     fn fetch(&self, start: u64, end: u64) -> Result<RangeResponse, String> {
+        self.fetch_counted(start, end, &|_| {})
+    }
+
+    fn fetch_counted(
+        &self,
+        start: u64,
+        end: u64,
+        on_bytes: &dyn Fn(u64),
+    ) -> Result<RangeResponse, String> {
         // HTTP Range is inclusive on both ends; our `[start, end)` becomes
         // `start-(end-1)`.
         let range = format!("bytes={}-{}", start, end.saturating_sub(1));
@@ -115,7 +136,20 @@ impl RangeSource for HttpRangeSource {
         let headers = resp.headers().clone();
         let content_range = parse_content_range(&headers);
         let total_size = parse_total_size(&headers);
-        let bytes = resp.bytes().map_err(|e| format!("body: {e}"))?.to_vec();
+        // Read in pieces, so the timeout is per piece; and never more than
+        // was asked for, so a server that ignores Range cannot fill memory.
+        let want = end.saturating_sub(start);
+        let mut bytes = Vec::with_capacity(want as usize);
+        let mut body = resp.take(want + 1);
+        let mut piece = vec![0u8; 256 << 10];
+        loop {
+            let n = body.read(&mut piece).map_err(|e| format!("body: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&piece[..n]);
+            on_bytes(n as u64);
+        }
         Ok(RangeResponse {
             bytes,
             content_range,
@@ -216,5 +250,44 @@ mod tests {
         assert_eq!(resp.bytes, b"GGUF");
         assert_eq!(resp.content_range, Some((0, 3)));
         assert_eq!(resp.linked_etag.as_deref(), Some("cafef00d"));
+    }
+
+    #[test]
+    fn a_stalled_body_fails_after_the_idle_timeout_and_a_slow_one_does_not() {
+        use std::io::{Read as _, Write};
+        use std::net::TcpListener;
+
+        // Sends the headers and `sent` of 4 bytes, `gap` apart, then holds on.
+        fn server(sent: usize, gap: Duration) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\n\
+                      Content-Length: 4\r\n\r\n",
+                );
+                for b in &b"GGUF"[..sent] {
+                    std::thread::sleep(gap);
+                    let _ = stream.write_all(&[*b]);
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            });
+            base
+        }
+        let idle = Duration::from_millis(300);
+
+        let source = HttpRangeSource::from_url_with_idle(server(2, Duration::ZERO), idle).unwrap();
+        let started = std::time::Instant::now();
+        assert!(source.fetch(0, 4).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // 4 bytes 200 ms apart: longer than the idle timeout in all, never idle.
+        let source =
+            HttpRangeSource::from_url_with_idle(server(4, Duration::from_millis(200)), idle)
+                .unwrap();
+        assert_eq!(source.fetch(0, 4).unwrap().bytes, b"GGUF");
     }
 }

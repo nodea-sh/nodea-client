@@ -282,6 +282,10 @@ message ModelLoadStatus {
   // Set with status "ready" for a whole-model load or a pool part: the context
   // window, in tokens, the node loaded it with. Unset from a node that predates it.
   optional uint32 n_ctx = 7;
+  // Set with status "failed" when the failure has a known cause the backend
+  // acts on: "insufficient_disk" (the download would leave too little free
+  // disk space). Unset: any other failure, or a node that predates it.
+  optional string error_code = 8;
 }
 
 
@@ -561,6 +565,11 @@ message LoadModel {
   // Add next to the resident models instead of replacing them (R1.2). Unset:
   // replace, as before. The backend sets it only for multi_model_v1 nodes.
   optional bool keep_others = 4;
+  // The commit to download the file from, and the file's sha256, when the
+  // registry knows them. Unset: the node downloads from the repo's main
+  // branch and checks the file against the sha256 the server reports.
+  optional string revision = 5;
+  optional string file_sha256 = 6;
 }
 
 

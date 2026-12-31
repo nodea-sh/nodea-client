@@ -41,6 +41,11 @@ pub enum ServerAction {
         /// Add the model next to the residents. False (or unset, from an old
         /// backend): replace everything the node holds.
         keep_others: bool,
+        /// The commit to download from and the file's sha256, when the
+        /// backend knows them. None: the main branch, checked against the
+        /// sha256 the server reports.
+        revision: Option<String>,
+        file_sha256: Option<String>,
     },
     /// Run this node's stage of a pooled request (spec §8.4): the same
     /// request a whole-model node gets, plus where this node sits in the pool.
@@ -107,6 +112,8 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
             model_ref: load_model.model_ref,
             model_key: load_model.model_key,
             keep_others: load_model.keep_others.unwrap_or(false),
+            revision: load_model.revision.filter(|r| !r.is_empty()),
+            file_sha256: load_model.file_sha256.filter(|s| !s.is_empty()),
         },
         Some(stream_events_response::Msg::EmbeddingRequest(request)) => ServerAction::Embed {
             request_id,

@@ -6,7 +6,7 @@
 
 use crate::catalogue;
 use crate::generations::{DrainOutcome, Generations};
-use crate::model_manager::{self, SharedModelManager};
+use crate::model_manager::{self, SharedModelManager, INSUFFICIENT_DISK};
 use crate::proto::{
     stream_events_request, DeviceIdentity, LoadShard, ModelLoadStatus, PoolPlacement,
     StreamEventsRequest, StreamEventsResponse,
@@ -298,6 +298,8 @@ pub async fn handle_message<E: NodeEvents>(
             model_ref,
             model_key,
             keep_others,
+            revision,
+            file_sha256,
         } => {
             let content = format!(
                 "LoadModel: {} (ref: {}, key: {}, keep_others: {})",
@@ -320,6 +322,10 @@ pub async fn handle_message<E: NodeEvents>(
                     &model_ref,
                     &model_key,
                     keep_others,
+                    FilePin {
+                        revision: revision.as_deref(),
+                        file_sha256: file_sha256.as_deref(),
+                    },
                 )
                 .await
                 {
@@ -609,6 +615,7 @@ impl LoadStatusReporter {
                     error,
                     placement,
                     n_ctx: None,
+                    error_code: None,
                 },
             )),
             user_id: String::new(),
@@ -660,6 +667,26 @@ impl LoadStatusReporter {
         );
         if let Err(e) = self.tx.send(message).await {
             eprintln!("Could not report {} for {}: {}", status, model_ref, e);
+        }
+    }
+
+    /// "failed", with the error and, for a cause the backend acts on, its code.
+    async fn failed(&self, model_ref: Option<&str>, error: String, error_code: Option<&str>) {
+        let Some(model_ref) = model_ref else { return };
+        let mut message = Self::message(
+            model_ref,
+            "failed",
+            None,
+            None,
+            Some(error),
+            &self.device_id,
+            self.placement.clone(),
+        );
+        if let Some(stream_events_request::Msg::ModelLoadStatus(status)) = &mut message.msg {
+            status.error_code = error_code.map(str::to_string);
+        }
+        if let Err(e) = self.tx.send(message).await {
+            eprintln!("Could not report failed for {}: {}", model_ref, e);
         }
     }
 
@@ -752,6 +779,14 @@ async fn handle_unload_model<E: NodeEvents>(
     }
 }
 
+/// Which commit of a model file to download, and the sha256 it must have.
+#[derive(Clone, Copy, Debug, Default)]
+struct FilePin<'a> {
+    revision: Option<&'a str>,
+    file_sha256: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_load_model<E: NodeEvents>(
     core: &NodeCore,
     events: &E,
@@ -760,6 +795,7 @@ async fn handle_load_model<E: NodeEvents>(
     model_ref: &str,
     model_key: &str,
     keep_others: bool,
+    pin: FilePin<'_>,
 ) -> Result<(), String> {
     let _switch = core.model_switch.lock().await;
     // Replacing unloads any pool part; adding never loads next to one
@@ -775,23 +811,27 @@ async fn handle_load_model<E: NodeEvents>(
 
     // Both strings become a path and a URL below; refuse anything that is not
     // a plain file name and an owner/repo id before touching either.
-    if let Err(e) = catalogue::validate_model_file_name(model_name)
+    let model_url = match catalogue::validate_model_file_name(model_name)
         .and_then(|_| catalogue::validate_model_ref(model_ref))
+        .and_then(|_| whole_model_url(model_ref, model_name, pin.revision))
     {
-        events
-            .model_status(status::ModelStatus::Error { message: e.clone() })
-            .await;
-        reporter
-            .send(
-                registry_key.as_deref(),
-                "failed",
-                None,
-                None,
-                Some(e.clone()),
-            )
-            .await;
-        return Err(e);
-    }
+        Ok(url) => url,
+        Err(e) => {
+            events
+                .model_status(status::ModelStatus::Error { message: e.clone() })
+                .await;
+            reporter
+                .send(
+                    registry_key.as_deref(),
+                    "failed",
+                    None,
+                    None,
+                    Some(e.clone()),
+                )
+                .await;
+            return Err(e);
+        }
+    };
 
     if registry_key.is_none() {
         eprintln!(
@@ -863,14 +903,10 @@ async fn handle_load_model<E: NodeEvents>(
         )
         .await;
 
-    // Build HuggingFace URL from ref and model name
-    // The ref should contain the repository path: {owner}/{repo}
-    // Example: bartowski/Llama-3.2-1B-Instruct-GGUF
-    // The model_name contains the filename: Llama-3.2-1B-Instruct-Q4_K_M.gguf
-    let model_url = format!(
-        "https://huggingface.co/{}/resolve/main/{}",
-        model_ref, model_name
-    );
+    // Set when the download is refused for disk space, so the failure
+    // carries the code the backend acts on.
+    let disk_refused = std::sync::atomic::AtomicBool::new(false);
+    let file_sha256 = pin.file_sha256.map(str::to_string);
     // No model_manager lock anywhere in here: the current model keeps serving
     // for the whole download (see reload.rs).
     let cache_dir = core.model_cache_dir.clone();
@@ -944,11 +980,18 @@ async fn handle_load_model<E: NodeEvents>(
             &cache_dir,
             &model_url,
             model_name,
+            file_sha256.as_deref(),
             model_manager::DownloadTimeouts::default(),
             progress_callback,
         )
         .await
         .map(LoadTarget::Whole)
+        .map_err(|e| {
+            if failure_code(&e).is_some() {
+                disk_refused.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            e.to_string()
+        })
     };
 
     // reload() reports synchronously; the reports need awaiting, in order.
@@ -981,6 +1024,7 @@ async fn handle_load_model<E: NodeEvents>(
                 resident_key,
                 registry_key.as_deref(),
                 event,
+                &disk_refused,
             )
             .await;
         }
@@ -1071,6 +1115,8 @@ async fn handle_load_shard<E: NodeEvents>(
     // The context the backend planned for the pool; None from one that
     // predates it, and the part loads with the old fixed size.
     let n_ctx = plan.placement.n_ctx;
+    // A part's download is never refused for disk space (yet).
+    let disk_refused = std::sync::atomic::AtomicBool::new(false);
     let download = async {
         if dest.exists() {
             println!("Pool part found in cache: {}", plan.file_name);
@@ -1184,6 +1230,7 @@ async fn handle_load_shard<E: NodeEvents>(
                 resident_key,
                 registry_key.as_deref(),
                 event,
+                &disk_refused,
             )
             .await;
         }
@@ -1217,6 +1264,31 @@ fn local_sources(cache_dir: &Path, model_name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Where a whole model file downloads from: the commit the backend pins it
+/// to, or the main branch from a backend that names none. Either way the
+/// file is checked against a sha256.
+fn whole_model_url(
+    model_ref: &str,
+    model_name: &str,
+    revision: Option<&str>,
+) -> Result<String, String> {
+    let revision = match revision {
+        Some(r) if model_manager::is_safe_segment(r) => r,
+        Some(r) => return Err(format!("Invalid model revision {r:?}")),
+        None => "main",
+    };
+    Ok(format!(
+        "https://huggingface.co/{model_ref}/resolve/{revision}/{model_name}"
+    ))
+}
+
+/// The error_code a failed download reports, for the causes the backend
+/// acts on.
+fn failure_code(error: &model_manager::WholeError) -> Option<&'static str> {
+    matches!(error, model_manager::WholeError::InsufficientDisk { .. }).then_some(INSUFFICIENT_DISK)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn report_reload_event<E: NodeEvents>(
     core: &NodeCore,
     events: &E,
@@ -1225,6 +1297,7 @@ async fn report_reload_event<E: NodeEvents>(
     resident_key: &str,
     registry_key: Option<&str>,
     event: ReloadEvent,
+    disk_refused: &std::sync::atomic::AtomicBool,
 ) {
     match event {
         ReloadEvent::Draining => {
@@ -1291,9 +1364,10 @@ async fn report_reload_event<E: NodeEvents>(
             if reporter.placement.is_some() {
                 events.pool_part(None).await;
             }
-            reporter
-                .send(registry_key, "failed", None, None, Some(error))
-                .await;
+            let code = disk_refused
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some(INSUFFICIENT_DISK);
+            reporter.failed(registry_key, error, code).await;
         }
         ReloadEvent::Restored { path, load_ms } => {
             let previous = file_name(&path);
@@ -1375,6 +1449,55 @@ mod tests {
                 assert_eq!(status.progress_pct, Some(100));
                 assert_eq!(status.load_ms, Some(900));
                 assert_eq!(status.n_ctx, Some(40_960));
+            }
+            other => panic!("expected a ModelLoadStatus, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_whole_model_downloads_from_its_pinned_commit_or_main() {
+        assert_eq!(
+            whole_model_url("owner/Repo-GGUF", "m.gguf", Some("0123abcd")).unwrap(),
+            "https://huggingface.co/owner/Repo-GGUF/resolve/0123abcd/m.gguf"
+        );
+        assert_eq!(
+            whole_model_url("owner/Repo-GGUF", "m.gguf", None).unwrap(),
+            "https://huggingface.co/owner/Repo-GGUF/resolve/main/m.gguf"
+        );
+        // A revision that is not one path segment is refused, not replaced.
+        assert!(whole_model_url("owner/Repo-GGUF", "m.gguf", Some("../x")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_download_refused_for_disk_space_reports_insufficient_disk() {
+        let refused = model_manager::WholeError::InsufficientDisk {
+            remaining: 40_000_000_000,
+            free: 20_000_000_000,
+        };
+        assert_eq!(failure_code(&refused), Some(INSUFFICIENT_DISK));
+        assert_eq!(
+            failure_code(&model_manager::WholeError::Failed("reset".into())),
+            None
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let reporter = LoadStatusReporter {
+            tx,
+            device_id: "device-1".to_string(),
+            placement: None,
+        };
+        reporter
+            .failed(
+                Some("qwen3-8b"),
+                refused.to_string(),
+                failure_code(&refused),
+            )
+            .await;
+        match rx.try_recv().unwrap().msg {
+            Some(stream_events_request::Msg::ModelLoadStatus(status)) => {
+                assert_eq!(status.status, "failed");
+                assert_eq!(status.error_code.as_deref(), Some("insufficient_disk"));
+                assert!(status.error.unwrap().contains("Not enough disk space"));
             }
             other => panic!("expected a ModelLoadStatus, got {other:?}"),
         }

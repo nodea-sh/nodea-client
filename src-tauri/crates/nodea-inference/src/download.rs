@@ -1,9 +1,7 @@
 //! Downloading a model file into the cache directory.
 
-use futures::StreamExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use std::time::Duration;
 
 #[derive(Clone, serde::Serialize)]
 pub struct DownloadProgress {
@@ -44,57 +42,61 @@ pub fn validate_model_file_name(name: &str) -> Result<(), String> {
     }
 }
 
+pub mod whole;
+
 /// Timeouts for a model download.
 ///
-/// A single whole-request timeout used to cap the entire multi-GB download at
-/// 5 minutes, so any connection slower than ~15 MB/s failed partway through.
-/// `idle` catches a stalled connection without penalising a slow but steady
-/// one; `total` is only a backstop.
+/// There is no total timeout: a slow but steady link must finish, whatever
+/// the file's size. `idle` is the longest a range request may wait for its
+/// headers or its next bytes; a range that stalls is retried.
 #[derive(Clone, Copy, Debug)]
 pub struct DownloadTimeouts {
-    pub connect: Duration,
-    /// Max wait for the response headers or for the next body chunk.
     pub idle: Duration,
-    pub total: Duration,
 }
 
 impl Default for DownloadTimeouts {
     fn default() -> Self {
         Self {
-            connect: Duration::from_secs(30),
-            idle: Duration::from_secs(60),
-            total: Duration::from_secs(900),
+            idle: crate::partial::http::IDLE_TIMEOUT,
         }
     }
 }
 
-/// Download `url` to `dest_path` via a sibling `.tmp` file, renamed into place
-/// only once the whole body has arrived.
+fn progress(downloaded_bytes: u64, total_bytes: u64) -> DownloadProgress {
+    const GB: f64 = 1_073_741_824.0;
+    let percentage = if total_bytes > 0 {
+        (downloaded_bytes as f64 / total_bytes as f64 * 100.0) as f32
+    } else {
+        0.0
+    };
+    let status = if total_bytes > 0 && downloaded_bytes == total_bytes {
+        "Download complete".to_string()
+    } else {
+        format!(
+            "Downloading: {:.2} GB / {:.2} GB",
+            downloaded_bytes as f64 / GB,
+            total_bytes as f64 / GB
+        )
+    };
+    DownloadProgress {
+        downloaded_bytes,
+        total_bytes,
+        percentage,
+        status,
+    }
+}
+
+/// Download `url` to `dest_path` in ranges (`whole::download_whole`), on a
+/// blocking task.
 async fn download_to_path<F>(
     url: &str,
     dest_path: &Path,
+    expected_sha256: Option<&str>,
     timeouts: DownloadTimeouts,
     progress_callback: F,
-) -> Result<(), String>
+) -> Result<(), whole::WholeError>
 where
-    F: Fn(DownloadProgress),
-{
-    tokio::time::timeout(
-        timeouts.total,
-        fetch_to_path(url, dest_path, timeouts, progress_callback),
-    )
-    .await
-    .map_err(|_| format!("Download timed out after {}s", timeouts.total.as_secs()))?
-}
-
-async fn fetch_to_path<F>(
-    url: &str,
-    dest_path: &Path,
-    timeouts: DownloadTimeouts,
-    progress_callback: F,
-) -> Result<(), String>
-where
-    F: Fn(DownloadProgress),
+    F: Fn(DownloadProgress) + Send + 'static,
 {
     progress_callback(DownloadProgress {
         downloaded_bytes: 0,
@@ -102,93 +104,28 @@ where
         percentage: 0.0,
         status: "Starting download...".to_string(),
     });
-
-    // reqwest 0.11 has no read timeout, so the idle timeout wraps each await below.
-    let client = reqwest::Client::builder()
-        .connect_timeout(timeouts.connect)
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let stalled = || format!("Download stalled: no data for {}s", timeouts.idle.as_secs());
-
-    let response = tokio::time::timeout(timeouts.idle, client.get(url).send())
-        .await
-        .map_err(|_| stalled())?
-        .map_err(|e| format!("Failed to start download: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("HTTP error: {}", response.status()));
-    }
-
-    let total_bytes = response.content_length().unwrap_or(0);
-    println!(
-        "Total download size: {} bytes ({:.2} GB)",
-        total_bytes,
-        total_bytes as f64 / 1_073_741_824.0
-    );
-
-    let temp_path = dest_path.with_extension("tmp");
-    let mut file = tokio::fs::File::create(&temp_path)
-        .await
-        .map_err(|e| format!("Failed to create file: {}", e))?;
-
-    let mut downloaded_bytes = 0u64;
-    let mut stream = response.bytes_stream();
-    let mut last_update = Instant::now();
-
-    // Download chunks and report progress (throttled to once per second)
-    while let Some(chunk_result) = tokio::time::timeout(timeouts.idle, stream.next())
-        .await
-        .map_err(|_| stalled())?
-    {
-        let chunk = chunk_result.map_err(|e| format!("Download error: {}", e))?;
-
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("Failed to write to file: {}", e))?;
-
-        downloaded_bytes += chunk.len() as u64;
-
-        // Only send progress updates once per second
-        let now = Instant::now();
-        if now.duration_since(last_update) >= Duration::from_secs(1) {
-            let percentage = if total_bytes > 0 {
-                (downloaded_bytes as f64 / total_bytes as f64 * 100.0) as f32
-            } else {
-                0.0
-            };
-
-            progress_callback(DownloadProgress {
-                downloaded_bytes,
-                total_bytes,
-                percentage,
-                status: format!(
-                    "Downloading: {:.2} GB / {:.2} GB",
-                    downloaded_bytes as f64 / 1_073_741_824.0,
-                    total_bytes as f64 / 1_073_741_824.0
-                ),
-            });
-
-            last_update = now;
-        }
-    }
-
-    file.flush()
-        .await
-        .map_err(|e| format!("Failed to flush file: {}", e))?;
-    drop(file);
-
-    tokio::fs::rename(&temp_path, dest_path)
-        .await
-        .map_err(|e| format!("Failed to finalize file: {}", e))?;
-
-    progress_callback(DownloadProgress {
-        downloaded_bytes: total_bytes,
-        total_bytes,
-        percentage: 100.0,
-        status: "Download complete".to_string(),
-    });
-    Ok(())
+    let url = url.to_string();
+    let dest = dest_path.to_path_buf();
+    let expected_sha256 = expected_sha256.map(str::to_string);
+    // An old download of this file in the previous format, never resumable.
+    let _ = std::fs::remove_file(dest.with_extension("tmp"));
+    let callback = std::sync::Mutex::new(progress_callback);
+    // The blocking HTTP client must be made and dropped off the runtime.
+    tokio::task::spawn_blocking(move || {
+        let source = crate::partial::http::HttpRangeSource::from_url_with_idle(url, timeouts.idle)
+            .map_err(whole::WholeError::Failed)?;
+        let options = whole::Options {
+            expected_sha256,
+            ..whole::Options::default()
+        };
+        whole::download_whole(&source, &dest, &options, &|done, total| {
+            if let Ok(callback) = callback.lock() {
+                callback(progress(done, total));
+            }
+        })
+    })
+    .await
+    .map_err(|e| whole::WholeError::Failed(format!("download task: {e}")))?
 }
 
 /// Download a model into `cache_dir`, unless it is already there.
@@ -196,17 +133,23 @@ where
 /// A free function so it needs no ModelManager - and therefore no
 /// model_manager lock. A node serves generations under that lock, so a
 /// download that held it would take the node out of service for minutes.
+///
+/// The file is checked against `expected_sha256` when given, else against the
+/// source's own sha256 (its linked ETag). A download that would leave less
+/// than 10 GB free is refused before it starts, as
+/// `whole::WholeError::InsufficientDisk`.
 pub async fn download_model_to<F>(
     cache_dir: &Path,
     url: &str,
     model_name: &str,
+    expected_sha256: Option<&str>,
     timeouts: DownloadTimeouts,
     progress_callback: F,
-) -> Result<PathBuf, String>
+) -> Result<PathBuf, whole::WholeError>
 where
     F: Fn(DownloadProgress) + Send + 'static,
 {
-    validate_model_file_name(model_name)?;
+    validate_model_file_name(model_name).map_err(whole::WholeError::Failed)?;
     let dest_path = cache_dir.join(model_name);
 
     // Check if already exists
@@ -221,7 +164,14 @@ where
     }
 
     println!("Downloading model from: {}", url);
-    download_to_path(url, &dest_path, timeouts, progress_callback).await?;
+    download_to_path(
+        url,
+        &dest_path,
+        expected_sha256,
+        timeouts,
+        progress_callback,
+    )
+    .await?;
     println!("Download complete: {:?}", dest_path);
     Ok(dest_path)
 }
@@ -239,6 +189,7 @@ mod tests {
             dir.path(),
             "http://127.0.0.1:9/unreachable",
             "model.gguf",
+            None,
             DownloadTimeouts::default(),
             |_| {},
         )

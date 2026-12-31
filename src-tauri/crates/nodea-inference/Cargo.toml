@@ -35,11 +35,17 @@ toml = "0.8"
 # Total/available RAM on all three platforms (GlobalMemoryStatusEx on Windows).
 sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
 
+# statvfs for free disk space before a model download (src/download/whole.rs),
+# and sysctlbyname for the performance-core count (src/engine/llama/context.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Metal recommendedMaxWorkingSetSize, the GPU's memory ceiling (src/memory.rs).
 objc2-metal = { version = "0.3.2", features = ["MTLDevice"] }
-# sysctlbyname for the performance-core count (src/engine/llama/context.rs).
-libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.8"
