@@ -22,6 +22,9 @@ use crate::proto::{
 /// A backend instruction, with the request id it applies to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerAction {
+    /// The scope this session's cached prompts belong to: a different one
+    /// drops them all (`CacheScope`).
+    CacheScope(String),
     /// Generate a completion. The OpenAI fields are already mapped.
     Generate {
         request_id: String,
@@ -163,6 +166,9 @@ pub fn classify(message: StreamEventsResponse) -> ServerAction {
         }
         Some(stream_events_response::Msg::LocalEmbeddingEvent(event)) => {
             ServerAction::P2p(P2pMessage::LocalEmbeddingEvent(event))
+        }
+        Some(stream_events_response::Msg::CacheScope(scope)) => {
+            ServerAction::CacheScope(scope.scope)
         }
         Some(stream_events_response::Msg::LocalModels(models)) => {
             ServerAction::P2p(P2pMessage::LocalModels(models))

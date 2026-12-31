@@ -131,6 +131,10 @@ pub(super) struct Request {
     pub(super) tx: Sender<TokenUpdate>,
     pub(super) reply: oneshot::Sender<Result<GenerationOutcome, GenerationError>>,
     pub(super) queued: Instant,
+    /// The `cache_epoch` when the request was made: one made before
+    /// `Model::forget_cached_prompts` reuses nothing, and nothing it leaves
+    /// is reused.
+    pub(super) epoch: u64,
 }
 
 /// Where a request starts: on `lane`, keeping `keep` tokens of its cache,
@@ -162,6 +166,8 @@ struct Lane {
     /// position 0: those cells are counted under that lane.
     borrow: Option<(usize, usize)>,
     active: Option<Active>,
+    /// The `cache_epoch` its cache was filled under.
+    epoch: u64,
 }
 
 struct Active {
@@ -249,6 +255,7 @@ impl<'m> Scheduler<'m> {
                     idle_since: Instant::now(),
                     borrow: None,
                     active: None,
+                    epoch: inner.cache_epoch.load(Ordering::SeqCst),
                 })
                 .collect(),
             queue: VecDeque::new(),
@@ -388,8 +395,12 @@ impl<'m> Scheduler<'m> {
     /// Start queued requests, oldest first, while a lane and the cells they
     /// reserve are free.
     fn admit(&mut self) {
+        self.forget_earlier_epochs();
         while let Some(front) = self.queue.front() {
-            let prompt = front.plan.prompt();
+            // A request made before the cache was forgotten matches nothing:
+            // it starts on an empty lane, its room counted in full.
+            let stale = front.epoch != self.epoch();
+            let prompt = if stale { &[] } else { front.plan.prompt() };
             let Some(start) = self.pick_lane(prompt) else {
                 return;
             };
@@ -404,7 +415,12 @@ impl<'m> Scheduler<'m> {
             }
             let req = self.queue.pop_front().expect("front was Some");
             let lane = start.lane;
+            self.lanes[lane].epoch = req.epoch;
             let keep = match start.borrow {
+                _ if stale => {
+                    self.forget(lane);
+                    0
+                }
                 Some((lender, len)) => self.share(lender, lane, len),
                 None => self.cut(lane, start.keep),
             };
@@ -427,6 +443,22 @@ impl<'m> Scheduler<'m> {
                     eprintln!("{error}");
                     let _ = req.reply.send(Err(error.into()));
                 }
+            }
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.inner.cache_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Empty idle lanes whose cache was filled before the last
+    /// `Model::forget_cached_prompts`; a running one is emptied once it ends.
+    fn forget_earlier_epochs(&mut self) {
+        let now = self.epoch();
+        for i in 0..self.lanes.len() {
+            if self.lanes[i].active.is_none() && self.lanes[i].epoch != now {
+                self.forget(i);
+                self.lanes[i].epoch = now;
             }
         }
     }
@@ -472,7 +504,8 @@ impl<'m> Scheduler<'m> {
                 let Some(active) = &lane.active else {
                     return false;
                 };
-                matches!(active.state, State::Prefill(_))
+                lane.epoch == self.epoch()
+                    && matches!(active.state, State::Prefill(_))
                     && shareable_prefix(active.req.plan.prompt(), prompt) > reused
             })
     }
@@ -499,7 +532,7 @@ impl<'m> Scheduler<'m> {
 
     /// Tokens of `prompt` that running `lane` can share with it.
     fn shareable(&self, lane: usize, prompt: &[LlamaToken]) -> usize {
-        if !self.reusable {
+        if !self.reusable || self.lanes[lane].epoch != self.epoch() {
             return 0;
         }
         shareable_prefix(&self.lanes[lane].cached, prompt)
@@ -1005,6 +1038,7 @@ mod tests {
             tx,
             reply,
             queued: Instant::now(),
+            epoch: scheduler.epoch(),
         });
         while !scheduler.idle() {
             scheduler.tick(true);
@@ -1022,11 +1056,16 @@ mod tests {
 
     /// A hybrid model of the test's own, or None when it is not fetched.
     fn hybrid() -> Option<super::super::Model> {
-        let path = crate::test_models::get("lfm2").unwrap().path();
+        two_lanes("lfm2")
+    }
+
+    /// Test model `name` with two lanes, or None when it is not fetched.
+    fn two_lanes(name: &str) -> Option<super::super::Model> {
+        let path = crate::test_models::get(name).unwrap().path();
         if !path.exists() {
             let require = std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1");
             assert!(!require, "no test model at {}", path.display());
-            eprintln!("SKIP lfm2: not fetched");
+            eprintln!("SKIP {name}: not fetched");
             return None;
         }
         let options = LoadOptions {
@@ -1124,5 +1163,177 @@ mod tests {
         scheduler.lanes[old].idle_since = Instant::now().checked_sub(IDLE_CACHE).unwrap();
         ask(&mut scheduler, "wooden boat", "Which came last?");
         assert!(!kept(&scheduler, old) && kept(&scheduler, 1 - old));
+    }
+    #[test]
+    fn a_forgotten_cache_is_read_again_in_full() {
+        for name in ["smoke", "lfm2"] {
+            let Some(model) = two_lanes(name) else {
+                continue;
+            };
+            let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+            ask(&mut scheduler, "harbour panel", "Which panel came first?");
+            assert!(ask(&mut scheduler, "harbour panel", "Who cleaned them?").1 > 0);
+
+            let old = (0..2)
+                .find(|&i| !scheduler.lanes[i].cached.is_empty())
+                .unwrap();
+            model.forget_cached_prompts();
+            let (_, cached) = ask(&mut scheduler, "harbour panel", "Who cleaned them?");
+            assert_eq!(cached, 0, "{name}");
+            // The new request ran on the other lane; the old one kept nothing.
+            assert!(scheduler.lanes[old].cached.is_empty(), "{name}");
+            assert_eq!(scheduler.checkpoints.longest(old, usize::MAX), 0, "{name}");
+            // What that prompt saved is reused again.
+            assert!(ask(&mut scheduler, "harbour panel", "Who cleaned them?").1 > 0);
+        }
+    }
+
+    #[test]
+    fn a_request_running_when_the_cache_is_forgotten_leaves_nothing_to_reuse() {
+        let Some(model) = two_lanes("smoke") else {
+            return;
+        };
+        let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+        let system = ChatTurn {
+            role: "system".to_string(),
+            content: "Every harbour panel was cleaned on day six. ".repeat(70),
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let turns = [system, ChatTurn::user("Who cleaned them?")];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (reply, mut outcome) = oneshot::channel();
+        scheduler.enqueue(Request {
+            plan: plan(scheduler.inner, &turns, 8),
+            cancel: CancellationToken::new(),
+            tx,
+            reply,
+            queued: Instant::now(),
+            epoch: scheduler.epoch(),
+        });
+        scheduler.tick(true);
+        assert!(scheduler.running());
+        model.forget_cached_prompts();
+        while !scheduler.idle() {
+            scheduler.tick(true);
+        }
+        assert_eq!(
+            outcome.try_recv().unwrap().map_err(|e| e.message),
+            Ok(GenerationOutcome::Completed)
+        );
+        while rx.try_recv().is_ok() {}
+
+        let again = plan(scheduler.inner, &turns, 8);
+        let (_, _, cached) = serve(&mut scheduler, again);
+        assert_eq!(cached, 0);
+    }
+
+    /// The prompt every lane test below asks about, long enough to take two
+    /// chunks.
+    fn harbour_turns() -> [ChatTurn; 2] {
+        let system = ChatTurn {
+            role: "system".to_string(),
+            content: "Every harbour panel was cleaned on day six. ".repeat(70),
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        [system, ChatTurn::user("Who cleaned them?")]
+    }
+
+    #[test]
+    fn a_request_queued_when_the_cache_is_forgotten_leaves_nothing_to_reuse() {
+        let Some(model) = two_lanes("smoke") else {
+            return;
+        };
+        let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+        let turns = harbour_turns();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (reply, mut outcome) = oneshot::channel();
+        scheduler.enqueue(Request {
+            plan: plan(scheduler.inner, &turns, 8),
+            cancel: CancellationToken::new(),
+            tx,
+            reply,
+            queued: Instant::now(),
+            epoch: scheduler.epoch(),
+        });
+        // Still queued: it has not started.
+        model.forget_cached_prompts();
+        while !scheduler.idle() {
+            scheduler.tick(true);
+        }
+        assert_eq!(
+            outcome.try_recv().unwrap().map_err(|e| e.message),
+            Ok(GenerationOutcome::Completed)
+        );
+        while rx.try_recv().is_ok() {}
+
+        let again = plan(scheduler.inner, &turns, 8);
+        let (_, _, cached) = serve(&mut scheduler, again);
+        assert_eq!(cached, 0);
+    }
+
+    #[test]
+    fn a_new_request_never_shares_a_prompt_read_before_the_cache_was_forgotten() {
+        let Some(model) = two_lanes("smoke") else {
+            return;
+        };
+        let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+        let turns = harbour_turns();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let (reply, _outcome) = oneshot::channel();
+        scheduler.enqueue(Request {
+            plan: plan(scheduler.inner, &turns, 8),
+            cancel: CancellationToken::new(),
+            tx,
+            reply,
+            queued: Instant::now(),
+            epoch: scheduler.epoch(),
+        });
+        scheduler.tick(true);
+        assert!(scheduler.running());
+        model.forget_cached_prompts();
+
+        // The same prompt while the first is still reading it.
+        let same = plan(scheduler.inner, &turns, 8);
+        let (_, _, cached) = serve(&mut scheduler, same);
+        assert_eq!(cached, 0);
+    }
+
+    #[test]
+    fn a_request_made_before_the_cache_was_forgotten_reuses_nothing() {
+        let Some(model) = two_lanes("smoke") else {
+            return;
+        };
+        let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+        let turns = harbour_turns();
+        model.forget_cached_prompts();
+        // What the new scope's request leaves...
+        let first = plan(scheduler.inner, &turns, 8);
+        assert_eq!(serve(&mut scheduler, first).2, 0);
+
+        // ...is not reused by one made before the change.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (reply, mut outcome) = oneshot::channel();
+        scheduler.enqueue(Request {
+            plan: plan(scheduler.inner, &turns, 8),
+            cancel: CancellationToken::new(),
+            tx,
+            reply,
+            queued: Instant::now(),
+            epoch: scheduler.epoch() - 1,
+        });
+        while !scheduler.idle() {
+            scheduler.tick(true);
+        }
+        assert_eq!(
+            outcome.try_recv().unwrap().map_err(|e| e.message),
+            Ok(GenerationOutcome::Completed)
+        );
+        let mut cached = None;
+        while let Ok(update) = rx.try_recv() {
+            cached = update.usage.and_then(|u| u.cached_tokens).or(cached);
+        }
+        assert_eq!(cached, Some(0));
     }
 }

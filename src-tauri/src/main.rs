@@ -266,6 +266,8 @@ struct AppState {
     // the download outside the model_manager lock nothing else would stop two
     // switches downloading the same file at once.
     model_switch: Arc<Mutex<()>>,
+    // The scope the residents' cached prompts were filled under (`NodeCore`).
+    cache_scope: Arc<std::sync::Mutex<Option<String>>>,
     // The pool part this device holds, while it holds one (see
     // ai4all_tauri::node::PoolPart): the Node page's pool_placement, and what a
     // pause reports as draining.
@@ -1613,6 +1615,7 @@ fn main() {
                 stage_sessions,
                 model_cache_dir: Arc::new(model_cache_dir),
                 model_switch: Arc::new(Mutex::new(())),
+                cache_scope: Arc::default(),
                 pool_part: Arc::new(Mutex::new(None)),
                 loaded_models: Arc::new(Mutex::new(Vec::new())),
                 usage_sampler: Arc::new(std::sync::Mutex::new(None)),

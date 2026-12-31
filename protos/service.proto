@@ -365,6 +365,8 @@ message StreamEventsResponse {
     // embedding_request with one embedding_result carrying the same request_id.
     EmbeddingRequest embedding_request = 23;
     LocalEmbeddingEvent local_embedding_event = 24;
+    // First on the stream, to nodes with cache_scope_v1.
+    CacheScope cache_scope = 25;
     // Test only (Revision 3.1): sent only with P2P_TEST_PURPOSES=1, to a node
     // started with --p2p-test.
     P2PTestCommand p2p_test_command = 99;
@@ -870,6 +872,16 @@ message LocalChatAccepted {
   string completion_id = 1;   // chatcmpl-...
   int64  created = 2;
   repeated string ignored_params = 3;
+}
+
+// backend -> node (= 25): who the node's cached prompts may serve, sent
+// first on every stream to nodes with cache_scope_v1. An opaque value: the
+// lowercase hex sha256 of "org:<organization id>", or "user:<user id>" for a
+// user with no organization. When it differs from the last one, the node
+// drops every cached conversation and checkpoint before it reads the next
+// message, so one organization never reuses another's cached prompt.
+message CacheScope {
+  string scope = 1;
 }
 
 // node -> backend (= 23): the local endpoint's GET /openai/v1/models. Nodea
