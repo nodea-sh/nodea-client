@@ -20,6 +20,10 @@
 //! waits for it at the front of the queue. A shared cell counts once
 //! towards the pool.
 //!
+//! A hybrid or recurrent model's cache cannot be cut back, so it continues
+//! from a checkpoint saved while an earlier prompt was read (`checkpoints`),
+//! and shares nothing with a running lane.
+//!
 //! A request reserves the cells it may need before it starts: its prompt and
 //! its `max_tokens`. One that sets no `max_tokens` reserves a fair share and
 //! grows while cells are free; when the pool is full it ends with `length`,
@@ -27,6 +31,7 @@
 //! and cells; a full queue, or a wait longer than `QUEUE_WAIT`, is answered
 //! with `overloaded` and when to retry.
 
+use super::checkpoints::Checkpoints;
 use super::generate::{ChoiceRun, Plan, Step, Tally};
 use super::logits_source::{
     context_params, prefix_reusable, reusable_prefix, shareable_prefix, Logits,
@@ -210,8 +215,10 @@ pub(super) struct Scheduler<'m> {
     n_ctx: usize,
     lanes: Vec<Lane>,
     queue: VecDeque<Request>,
-    /// Whether a sequence's cache can be cut back to any position.
+    /// Whether a sequence's cache can be cut back to any position. If not,
+    /// it goes back to one of its `checkpoints`.
     reusable: bool,
+    checkpoints: Checkpoints,
     clock: u64,
     last_was_prefill: bool,
     /// Decode steps per second, as last measured, for `retry_after_ms`.
@@ -246,6 +253,7 @@ impl<'m> Scheduler<'m> {
                 .collect(),
             queue: VecDeque::new(),
             reusable: prefix_reusable(&inner.model),
+            checkpoints: Checkpoints::default(),
             clock: 0,
             last_was_prefill: false,
             steps_per_s: 0.0,
@@ -308,6 +316,7 @@ impl<'m> Scheduler<'m> {
                 }
             }
             self.ctx.clear_kv_cache();
+            self.checkpoints.clear();
             for lane in &mut self.lanes {
                 lane.cached.clear();
                 lane.borrow = None;
@@ -496,11 +505,14 @@ impl<'m> Scheduler<'m> {
         shareable_prefix(&self.lanes[lane].cached, prompt)
     }
 
+    /// Tokens of `prompt` that idle `lane` can keep.
     fn keepable(&self, lane: usize, prompt: &[LlamaToken]) -> usize {
-        if !self.reusable {
-            return 0;
+        let shared = reusable_prefix(&self.lanes[lane].cached, prompt);
+        if self.reusable {
+            shared
+        } else {
+            self.checkpoints.longest(lane, shared)
         }
-        reusable_prefix(&self.lanes[lane].cached, prompt)
     }
 
     /// Free cells for `need` on `lane`, which keeps its first `kept` tokens,
@@ -563,18 +575,23 @@ impl<'m> Scheduler<'m> {
     /// Cut `lane`'s cache back to its first `keep` tokens. Returns what was
     /// kept: nothing when the cut cannot be made.
     fn cut(&mut self, lane: usize, keep: usize) -> usize {
-        let seq = self.lanes[lane].seq as u32;
+        let seq = self.lanes[lane].seq;
         let len = self.lanes[lane].cached.len();
         let cut = keep > 0
-            && (keep == len
-                || self
-                    .ctx
-                    .clear_kv_cache_seq(Some(seq), Some(keep as u32), None)
-                    .unwrap_or(false));
+            && if self.reusable {
+                keep == len
+                    || self
+                        .ctx
+                        .clear_kv_cache_seq(Some(seq as u32), Some(keep as u32), None)
+                        .unwrap_or(false)
+            } else {
+                self.checkpoints.restore(&mut self.ctx, lane, seq, keep)
+            };
         if !cut {
             self.forget(lane);
             return 0;
         }
+        self.checkpoints.truncate(lane, keep);
         self.shrink_borrows(lane, keep);
         let lane = &mut self.lanes[lane];
         lane.cached.truncate(keep);
@@ -586,6 +603,7 @@ impl<'m> Scheduler<'m> {
     fn forget(&mut self, lane: usize) {
         let seq = self.lanes[lane].seq as u32;
         let _ = self.ctx.clear_kv_cache_seq(Some(seq), None, None);
+        self.checkpoints.truncate(lane, 0);
         self.shrink_borrows(lane, 0);
         let lane = &mut self.lanes[lane];
         lane.cached.clear();
@@ -624,7 +642,8 @@ impl<'m> Scheduler<'m> {
         }
     }
 
-    /// Run the next chunk of `lane`'s prompt, in a batch of its own.
+    /// Run the next chunk of `lane`'s prompt, in a batch of its own. A chunk
+    /// ends where a checkpoint is to be saved.
     fn prefill(&mut self, lane: usize) {
         let active = self.lanes[lane].active.as_ref().expect("prefilling");
         if active.req.cancel.is_cancelled() {
@@ -636,7 +655,11 @@ impl<'m> Scheduler<'m> {
             return;
         };
         let prompt = active.req.plan.prompt();
-        let to = (from + N_BATCH as usize).min(prompt.len());
+        let checkpoint = active.req.plan.checkpoints().iter().find(|&&at| at > from);
+        let to = (from + N_BATCH as usize)
+            .min(prompt.len())
+            .min(checkpoint.copied().unwrap_or(usize::MAX));
+        let checkpoint = checkpoint == Some(&to);
         let seq = self.lanes[lane].seq;
         let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
         for (pos, &token) in prompt.iter().enumerate().take(to).skip(from) {
@@ -658,6 +681,9 @@ impl<'m> Scheduler<'m> {
         self.inner
             .prefilled
             .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        if checkpoint {
+            self.checkpoints.save(&mut self.ctx, lane, seq, to);
+        }
         if to < len {
             self.lanes[lane].active.as_mut().expect("prefilling").state = State::Prefill(to);
         } else {
@@ -888,7 +914,9 @@ impl<'m> Scheduler<'m> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::chat::ChatInputs;
     use super::*;
+    use crate::types::{ChatTurn, ContextSize, GenerationOptions, LoadOptions};
 
     #[test]
     fn one_lane_per_8192_tokens_of_context_up_to_four() {
@@ -938,5 +966,163 @@ mod tests {
         assert_eq!(queue_cap(1), 8);
         assert_eq!(queue_cap(2), 16);
         assert_eq!(queue_cap(4), 32);
+    }
+
+    /// Answer `question` on `scheduler` after a system prompt of some 700
+    /// tokens about `topic`, and return the prompt's tokens and the ones taken
+    /// from the cache.
+    fn ask(scheduler: &mut Scheduler<'_>, topic: &str, question: &str) -> (u32, u32) {
+        let system = ChatTurn {
+            role: "system".to_string(),
+            content: format!("Every {topic} was cleaned on day six. ").repeat(70),
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let plan = plan(scheduler.inner, &[system, ChatTurn::user(question)], 2);
+        let (_, prompt, cached) = serve(scheduler, plan);
+        (prompt, cached)
+    }
+
+    fn plan(inner: &Inner, turns: &[ChatTurn], max_tokens: usize) -> Plan {
+        let options = GenerationOptions {
+            max_tokens: Some(max_tokens),
+            temperature: Some(0.0),
+            ..GenerationOptions::default()
+        };
+        let inputs = ChatInputs::from_request(turns, &options).unwrap();
+        let applied = inner.apply(&inputs).unwrap();
+        Plan::new(inner, &inputs, applied, &options).unwrap()
+    }
+
+    /// The reply to `plan`, its prompt's tokens and the ones taken from the
+    /// cache.
+    fn serve(scheduler: &mut Scheduler<'_>, plan: Plan) -> (String, u32, u32) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (reply, mut outcome) = oneshot::channel();
+        scheduler.enqueue(Request {
+            plan,
+            cancel: CancellationToken::new(),
+            tx,
+            reply,
+            queued: Instant::now(),
+        });
+        while !scheduler.idle() {
+            scheduler.tick(true);
+        }
+        let ended = outcome.try_recv().unwrap().map_err(|e| e.message);
+        assert_eq!(ended, Ok(GenerationOutcome::Completed));
+        let (mut text, mut usage) = (String::new(), None);
+        while let Ok(update) = rx.try_recv() {
+            text += &update.text;
+            usage = update.usage.or(usage);
+        }
+        let usage = usage.unwrap();
+        (text, usage.prompt_tokens, usage.cached_tokens.unwrap())
+    }
+
+    /// A hybrid model of the test's own, or None when it is not fetched.
+    fn hybrid() -> Option<super::super::Model> {
+        let path = crate::test_models::get("lfm2").unwrap().path();
+        if !path.exists() {
+            let require = std::env::var("NODEA_REQUIRE_TEST_MODELS").is_ok_and(|v| v == "1");
+            assert!(!require, "no test model at {}", path.display());
+            eprintln!("SKIP lfm2: not fetched");
+            return None;
+        }
+        let options = LoadOptions {
+            n_ctx: ContextSize::Fixed(2048),
+            n_gpu_layers: 0,
+            lanes: Some(2),
+            ..LoadOptions::default()
+        };
+        Some(super::super::load_blocking(&path, options).unwrap())
+    }
+
+    /// Where a prompt is cut into chunks moves its scores a little, so a
+    /// restored reply is compared with one read in full in the same chunks:
+    /// only a wrong checkpoint can tell them apart. The question's answer has
+    /// close words, which a small error changes.
+    #[test]
+    fn a_reply_from_a_checkpoint_is_the_reply_without_it() {
+        let Some(model) = hybrid() else { return };
+        let turn = |role: &str, content: &str| ChatTurn {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let notes: String = (1..=40)
+            .map(|i| {
+                format!(
+                    "Note {i}: row {i} of the harbour panels was inspected on day {i} and \
+                     cleaned on day {}.\n",
+                    i + 3
+                )
+            })
+            .collect();
+        let system = turn("system", &notes);
+        let asked = turn("user", "When was row 3 cleaned?");
+        let next_turn = [
+            system.clone(),
+            asked.clone(),
+            turn("assistant", "Row 3 was cleaned on day 6."),
+            turn("user", "And row 17?"),
+        ];
+        let new_chat = [
+            system.clone(),
+            turn("user", "Which row was inspected on day 12?"),
+        ];
+
+        for turns in [&next_turn[..], &new_chat[..]] {
+            let first = plan(&model.inner, &[system.clone(), asked.clone()], 48);
+            let mut stops = first.checkpoints().to_vec();
+            let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+            serve(&mut scheduler, first);
+            let (restored, _, cached) = serve(&mut scheduler, plan(&model.inner, turns, 48));
+            assert!(stops.contains(&(cached as usize)), "{cached} of {stops:?}");
+
+            stops.retain(|&at| at <= cached as usize);
+            let mut whole = plan(&model.inner, turns, 48);
+            whole.also_stop_at(&stops);
+            let mut fresh = Scheduler::new(&model.inner, 2048).unwrap();
+            let (read, _, cached) = serve(&mut fresh, whole);
+            assert_eq!(cached, 0);
+            assert_eq!(restored, read);
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_that_cannot_be_restored_means_reading_it_all() {
+        let Some(model) = hybrid() else { return };
+        let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+        ask(&mut scheduler, "harbour panel", "Which panel came first?");
+        let (_, cached) = ask(&mut scheduler, "harbour panel", "Who cleaned them?");
+        assert!(cached > 512, "reused {cached}");
+
+        scheduler.checkpoints.damage();
+        let before = model.prefilled_tokens();
+        let (prompt, cached) = ask(&mut scheduler, "harbour panel", "Is any panel left?");
+
+        assert_eq!(cached, 0);
+        assert_eq!(model.prefilled_tokens() - before, u64::from(prompt));
+        // What that prompt saved works again.
+        assert!(ask(&mut scheduler, "harbour panel", "Who cleaned them?").1 > 512);
+    }
+
+    #[test]
+    fn an_expired_conversation_takes_its_checkpoints_with_it() {
+        let Some(model) = hybrid() else { return };
+        let mut scheduler = Scheduler::new(&model.inner, 2048).unwrap();
+        ask(&mut scheduler, "harbour panel", "Which came first?");
+        let kept = |s: &Scheduler<'_>, lane| s.checkpoints.longest(lane, usize::MAX) > 0;
+        let old = (0..2).find(|&lane| kept(&scheduler, lane)).unwrap();
+
+        // Still fresh: another conversation, on the other lane, leaves it.
+        ask(&mut scheduler, "wooden boat", "Which came first?");
+        assert!(kept(&scheduler, old) && kept(&scheduler, 1 - old));
+
+        scheduler.lanes[old].idle_since = Instant::now().checked_sub(IDLE_CACHE).unwrap();
+        ask(&mut scheduler, "wooden boat", "Which came last?");
+        assert!(!kept(&scheduler, old) && kept(&scheduler, 1 - old));
     }
 }

@@ -51,7 +51,7 @@ METRICS = {
 RAW_SPEED = {"prefill_tps", "decode_tps"}
 # Scenarios whose requests run one after another and differ in kind: each turn's
 # time to first update gets its own row, and their sum one more.
-PER_TURN = {"agent_replay", "kept_caches"}
+PER_TURN = {"agent_replay", "kept_caches", "one_off"}
 
 
 class BenchError(Exception):

@@ -44,6 +44,7 @@ uses only the crate's public API.
 | `concurrent_1`, `concurrent_4`, `concurrent_8` | 1, 4 or 8 requests at once | Gap 1 (batching): TTFT p95 and wall s down, output tok/s up |
 | `decode_drop` | only when named: decode tok/s around token 100 and token 8,000 of one 8,192-token reply. Needs `--n-ctx` above 8,192; if the model stops early, ban its end tokens with `--end-tokens ID,ID` | per-token cost that grows with the reply |
 | `kept_caches` | only when named: three ~6k-token conversations, each kept on a lane, then `concurrent_1`'s request alone (turn 4). Needs `--n-ctx 32768` for four lanes. Run `--scenarios concurrent_1,kept_caches --reasoning` with `nodea-bench` and compare turn 4's first update with `concurrent_1`'s | what kept conversations cost a lone request |
+| `one_off` | only when named: unrelated prompts of about 33, 165, 375 and 600 tokens (turns 1-4), and one of 570 that is nearly all system message (turn 5) | what the prefix cache costs a prompt that reuses nothing: every turn should stay `~`, except turn 5 on a hybrid model (5-9% later: it saves two checkpoints) |
 | `(load)` row | model load seconds | Gap 3 |
 
 ## 3. Run

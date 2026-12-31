@@ -44,6 +44,25 @@ impl ChatInputs {
         self.tools.is_some()
     }
 
+    /// The request with its leading system messages and an empty user turn, or
+    /// None when it has no system message or nothing else.
+    pub fn system_only(&self) -> Option<Self> {
+        let messages = self.messages.as_array()?;
+        let system = messages
+            .iter()
+            .take_while(|message| message["role"] == "system")
+            .count();
+        if system == 0 || system == messages.len() {
+            return None;
+        }
+        let mut leading = messages[..system].to_vec();
+        leading.push(json!({"role": "user", "content": ""}));
+        Some(Self {
+            messages: Value::Array(leading),
+            ..self.clone()
+        })
+    }
+
     /// `add_bos`/`add_eos` come from the model's vocabulary: llama.cpp strips a
     /// template-rendered BOS when the tokenizer will add one itself.
     pub fn apply_params(&self, add_bos: bool, add_eos: bool) -> ChatApplyParams {
@@ -303,6 +322,33 @@ mod tests {
         let theirs = roles_and_content(&[turn("system", "Be terse."), ChatTurn::user("Hi")]);
         assert_eq!(theirs.len(), 2);
         assert!(!theirs.iter().any(|(_, text)| text == DEFAULT_SYSTEM_PROMPT));
+    }
+
+    #[test]
+    fn the_leading_system_messages_stand_alone_with_an_empty_user_turn() {
+        let inputs = |turns: &[ChatTurn]| {
+            ChatInputs::from_request(turns, &GenerationOptions::default()).unwrap()
+        };
+        let system = inputs(&[
+            turn("system", "Be terse."),
+            turn("developer", "Be kind."),
+            ChatTurn::user("Hi"),
+            turn("system", "Later."),
+        ])
+        .system_only()
+        .unwrap();
+        assert_eq!(
+            system.messages,
+            json!([
+                {"role": "system", "content": "Be terse."},
+                {"role": "system", "content": "Be kind."},
+                {"role": "user", "content": ""},
+            ])
+        );
+        // Nothing follows them, or none lead.
+        assert_eq!(inputs(&[turn("system", "Be terse.")]).system_only(), None);
+        let late = inputs(&[ChatTurn::user("Hi"), turn("system", "Later.")]);
+        assert_eq!(late.system_only(), None);
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub fn probe() -> MemoryReport {
 /// speculative pages. `sysinfo`'s figure there takes the compressor's pages
 /// off the free and inactive ones, which never held them, and so falls to 0 on
 /// a Mac in ordinary use.
-fn available_bytes(system: &sysinfo::System) -> u64 {
+pub(crate) fn available_bytes(system: &sysinfo::System) -> u64 {
     system.total_memory().saturating_sub(system.used_memory())
 }
 

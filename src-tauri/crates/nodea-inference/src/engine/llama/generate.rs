@@ -7,7 +7,8 @@
 //! within one token.
 
 use super::chat::{self, ChatInputs};
-use super::logits_source::{Logits, LogitsSource};
+use super::checkpoints;
+use super::logits_source::{prefix_reusable, Logits, LogitsSource};
 use super::logprobs::{self, MAX_TOP_LOGPROBS};
 use super::sampling::{self, SamplerConfig};
 use super::stop::StopMatcher;
@@ -32,6 +33,9 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Plan {
     applied: ChatParams,
     prompt: Vec<LlamaToken>,
+    /// Where reading the prompt saves checkpoints, in order: only for a model
+    /// whose cache cannot be cut back.
+    checkpoints: Vec<usize>,
     sampler: SamplerConfig,
     max_tokens: usize,
     /// Whether the request set `max_tokens`, rather than leaving it to the
@@ -71,14 +75,18 @@ impl Plan {
         let prompt = applied
             .tokenize_prompt(&inner.model, add_bos)
             .map_err(|e| format!("Could not tokenize the prompt: {e}"))?;
-        Self::with_prompt(
+        let mut plan = Self::with_prompt(
             &inner.model,
             inner.n_ctx(),
             inputs,
             applied,
             options,
             prompt,
-        )
+        )?;
+        if !prefix_reusable(&inner.model) {
+            plan.checkpoints = checkpoints::plan(inner, inputs, &plan.prompt);
+        }
+        Ok(plan)
     }
 
     /// Build a plan over `model`'s vocabulary with the prompt already
@@ -137,6 +145,7 @@ impl Plan {
             stops: options.stop.clone(),
             sampler,
             prompt,
+            checkpoints: Vec::new(),
             applied,
         })
     }
@@ -145,6 +154,18 @@ impl Plan {
 impl Plan {
     pub(super) fn prompt(&self) -> &[LlamaToken] {
         &self.prompt
+    }
+
+    pub(super) fn checkpoints(&self) -> &[usize] {
+        &self.checkpoints
+    }
+
+    /// Read the prompt in chunks that end at `at` too.
+    #[cfg(test)]
+    pub(super) fn also_stop_at(&mut self, at: &[usize]) {
+        self.checkpoints.extend(at);
+        self.checkpoints.sort_unstable();
+        self.checkpoints.dedup();
     }
 
     /// Choices to generate, one after another.
