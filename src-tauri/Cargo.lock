@@ -2890,6 +2890,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures",
+ "half",
  "libc",
  "llama-cpp-4",
  "llama-cpp-sys-4",

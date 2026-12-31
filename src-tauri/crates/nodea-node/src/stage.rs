@@ -41,6 +41,88 @@ pub type Outbox = tokio::sync::mpsc::Sender<StreamEventsRequest>;
 /// How often a stage blocked on its inbox re-checks for a cancel.
 const RECV_POLL: Duration = Duration::from_millis(50);
 
+/// How long a stage waits for its next input before it gives up on a silent
+/// member: the request fails as `pool_member_lost`, which the backend answers
+/// with 503 and Retry-After, and the part is free for the next request.
+pub const RECV_IDLE: Duration = Duration::from_secs(30);
+
+/// The error code of a request that failed because a member went silent.
+pub const POOL_MEMBER_LOST: &str = "pool_member_lost";
+
+/// How long a stage waits for its next input: `RECV_IDLE` for each message it
+/// has sent since its last input of a new step, and at least once. A head or
+/// middle that has sent a long prompt in many chunks waits for the members
+/// after it to read them all before the next step comes back; each chunk gets
+/// its own allowance.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdleWait {
+    idle: Duration,
+    sent: u32,
+    step: u32,
+}
+
+impl IdleWait {
+    pub(crate) fn new(idle: Duration) -> Self {
+        Self {
+            idle,
+            sent: 0,
+            step: 0,
+        }
+    }
+
+    pub(crate) fn sent(&mut self) {
+        self.sent = self.sent.saturating_add(1);
+    }
+
+    fn limit(&self) -> Duration {
+        self.idle.saturating_mul(self.sent.max(1))
+    }
+}
+
+/// Wait on `inbox` for the next input, re-checking `cancel` (and `failed`,
+/// for a DIRECT link) every `RECV_POLL`. After `wait`'s limit with nothing,
+/// the failure is recorded as `pool_member_lost` and returned.
+pub(crate) fn recv_input(
+    inbox: &mpsc::Receiver<StageInput>,
+    cancel: &CancellationToken,
+    failure: &LinkFailure,
+    wait: &mut IdleWait,
+) -> Result<Option<StageInput>, String> {
+    let started = std::time::Instant::now();
+    let limit = wait.limit();
+    loop {
+        if let Some((_, error)) = failure.get() {
+            return Err(error);
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        match inbox.recv_timeout(RECV_POLL) {
+            Ok(input) => {
+                let step = match &input {
+                    StageInput::Hidden { step, .. } | StageInput::Token { step, .. } => *step,
+                };
+                if step > wait.step {
+                    wait.step = step;
+                    wait.sent = 0;
+                }
+                return Ok(Some(input));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= limit => {
+                let message = format!(
+                    "a pool member sent nothing for {} s; retry the request",
+                    limit.as_secs()
+                );
+                failure.set(Some(POOL_MEMBER_LOST), message);
+                return Err(failure.get().map(|(_, m)| m).unwrap_or_default());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            // The session was dropped: EndStage, cancel, or an order error.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+}
+
 /// A `(step, chunk)` out of order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderError {
@@ -113,8 +195,7 @@ impl OrderMachine {
 }
 
 /// `StageForward` → the engine's input. Hidden states arrive as little-endian
-/// f32 bytes; f16 is a Phase 5 capability (`hidden_f16_v1`) this node does not
-/// claim.
+/// f32 or bf16 bytes (`hidden_bf16_v1`).
 pub fn stage_input(forward: &StageForward) -> Result<StageInput, String> {
     match &forward.payload {
         Some(stage_forward::Payload::Hidden(hidden)) => Ok(StageInput::Hidden {
@@ -134,46 +215,26 @@ pub fn stage_input(forward: &StageForward) -> Result<StageInput, String> {
 }
 
 pub fn hidden_from_wire(hidden: &HiddenStates) -> Result<Hidden, String> {
-    if hidden.dtype != HiddenDtype::F32 as i32 {
-        return Err(format!(
-            "hidden states in dtype {}; this node takes f32 only",
-            hidden.dtype
-        ));
-    }
-    let expected = hidden.n_tokens as usize * hidden.n_embd as usize * 4;
-    if hidden.data.len() != expected {
-        return Err(format!(
-            "hidden states are {} bytes, expected {} × {} f32 = {expected}",
-            hidden.data.len(),
-            hidden.n_tokens,
-            hidden.n_embd
-        ));
-    }
-    Ok(Hidden {
-        n_tokens: hidden.n_tokens,
-        n_embd: hidden.n_embd,
-        dtype: slice::HiddenDtype::F32,
-        data: hidden
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect(),
-    })
+    wire::hidden_from_states(hidden)
 }
 
-pub fn hidden_to_wire(hidden: &Hidden) -> HiddenStates {
-    HiddenStates {
-        n_tokens: hidden.n_tokens,
-        n_embd: hidden.n_embd,
-        dtype: HiddenDtype::F32 as i32,
-        data: hidden.data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+/// `hidden` as `dtype` on the wire: f32, or bf16 when the pool's placement asks
+/// for it (`hidden_bf16_v1`).
+pub fn hidden_to_wire(hidden: &Hidden, dtype: HiddenDtype) -> HiddenStates {
+    wire::hidden_states(hidden, dtype)
+}
+
+/// The wire format a pool part sends its hidden states in, from its placement.
+pub fn wire_dtype(placement: &PoolPlacement) -> HiddenDtype {
+    if placement.hidden_bf16 == Some(true) {
+        HiddenDtype::Bf16
+    } else {
+        HiddenDtype::F32
     }
 }
 
 /// The engine's output → `StageResult` for the relay.
-pub fn stage_result(request_id: &str, emit: StageEmit) -> StageResult {
+pub fn stage_result(request_id: &str, emit: StageEmit, dtype: HiddenDtype) -> StageResult {
     match emit {
         StageEmit::Hidden {
             step,
@@ -186,7 +247,9 @@ pub fn stage_result(request_id: &str, emit: StageEmit) -> StageResult {
             step,
             chunk,
             last_chunk,
-            payload: Some(stage_result::Payload::Hidden(hidden_to_wire(&hidden))),
+            payload: Some(stage_result::Payload::Hidden(hidden_to_wire(
+                &hidden, dtype,
+            ))),
             prompt_tokens,
             error: None,
             error_code: None,
@@ -251,31 +314,42 @@ pub struct ClientLink {
     inbox: mpsc::Receiver<StageInput>,
     outbox: Outbox,
     cancel: CancellationToken,
+    failure: LinkFailure,
+    dtype: HiddenDtype,
+    wait: IdleWait,
 }
 
 impl StageLink for ClientLink {
     fn recv(&mut self) -> Result<Option<StageInput>, String> {
-        loop {
-            if self.cancel.is_cancelled() {
-                return Ok(None);
-            }
-            match self.inbox.recv_timeout(RECV_POLL) {
-                Ok(input) => return Ok(Some(input)),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                // The session was dropped: EndStage, cancel, or an order error.
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-            }
-        }
+        recv_input(&self.inbox, &self.cancel, &self.failure, &mut self.wait)
     }
 
     fn send(&mut self, out: StageEmit) -> Result<(), String> {
+        self.wait.sent();
         let message = envelope(
             &self.device_id,
-            stream_events_request::Msg::StageResult(stage_result(&self.request_id, out)),
+            stream_events_request::Msg::StageResult(stage_result(
+                &self.request_id,
+                out,
+                self.dtype,
+            )),
         );
         self.outbox
             .blocking_send(message)
             .map_err(|_| "the connection to the backend is gone".to_string())
+    }
+
+    fn hidden_value_bytes(&self) -> usize {
+        value_bytes(self.dtype)
+    }
+}
+
+/// Bytes per hidden-state value in `dtype` on the wire.
+pub fn value_bytes(dtype: HiddenDtype) -> usize {
+    match dtype {
+        HiddenDtype::Bf16 => 2,
+        // `wire::hidden_states` writes anything but bf16 as f32.
+        HiddenDtype::F32 | HiddenDtype::F16 => 4,
     }
 }
 
@@ -289,6 +363,8 @@ pub struct StageJob {
     pub options: GenerationOptions,
     /// Set for a DIRECT request: where its inputs come from.
     pub direct: Option<DirectTarget>,
+    /// How long the stage waits for an input (`RECV_IDLE`; shorter in tests).
+    pub recv_idle: Duration,
 }
 
 /// Runs one request's stage to its end. The real one drives the loaded slice;
@@ -544,6 +620,9 @@ pub async fn start_stage(
             inbox,
             outbox: outbox.clone(),
             cancel: cancel.clone(),
+            failure: failure.clone(),
+            dtype: wire_dtype(&job.placement),
+            wait: IdleWait::new(job.recv_idle),
         }),
         (Some(target), Some(deps)) => Box::new(crate::direct::DirectLink::start(
             &deps,
@@ -554,6 +633,8 @@ pub async fn start_stage(
             cancel.clone(),
             failure.clone(),
             outbox.clone(),
+            wire_dtype(&job.placement),
+            job.recv_idle,
         )),
         (Some(_), None) => {
             sessions.end(&request_id);
@@ -668,6 +749,8 @@ pub struct StageRouter {
     pub device_id: String,
     /// The P2P link, for DIRECT requests (P2P project 1).
     pub p2p: crate::p2p::P2pRuntime,
+    /// How long a stage waits for its next input: `RECV_IDLE`.
+    pub recv_idle: Duration,
 }
 
 impl StageRouter {
@@ -716,6 +799,7 @@ impl StageRouter {
                     role,
                     turns,
                     options: *options,
+                    recv_idle: self.recv_idle,
                 };
                 if let Err(error) = start_stage(
                     self.sessions.clone(),
@@ -936,7 +1020,7 @@ mod tests {
             dtype: slice::HiddenDtype::F32,
             data: vec![0.0, -1.5, 2.25, f32::MAX, f32::MIN_POSITIVE, 7.0],
         };
-        let wire = hidden_to_wire(&hidden);
+        let wire = hidden_to_wire(&hidden, HiddenDtype::F32);
         assert_eq!(wire.data.len(), 2 * 3 * 4);
         assert_eq!(&wire.data[4..8], &(-1.5f32).to_le_bytes());
         assert_eq!(hidden_from_wire(&wire).unwrap(), hidden);
@@ -944,30 +1028,40 @@ mod tests {
 
     #[test]
     fn malformed_hidden_states_are_refused() {
-        let mut wire = hidden_to_wire(&Hidden {
-            n_tokens: 1,
-            n_embd: 2,
-            dtype: slice::HiddenDtype::F32,
-            data: vec![1.0, 2.0],
-        });
+        let mut wire = hidden_to_wire(
+            &Hidden {
+                n_tokens: 1,
+                n_embd: 2,
+                dtype: slice::HiddenDtype::F32,
+                data: vec![1.0, 2.0],
+            },
+            HiddenDtype::F32,
+        );
         wire.data.pop();
         assert!(hidden_from_wire(&wire).unwrap_err().contains("bytes"));
 
         let f16 = HiddenStates {
             dtype: HiddenDtype::F16 as i32,
-            ..hidden_to_wire(&Hidden {
-                n_tokens: 1,
-                n_embd: 2,
-                dtype: slice::HiddenDtype::F32,
-                data: vec![1.0, 2.0],
-            })
+            ..hidden_to_wire(
+                &Hidden {
+                    n_tokens: 1,
+                    n_embd: 2,
+                    dtype: slice::HiddenDtype::F32,
+                    data: vec![1.0, 2.0],
+                },
+                HiddenDtype::F32,
+            )
         };
         assert!(hidden_from_wire(&f16).unwrap_err().contains("f32"));
     }
 
     #[test]
     fn a_sampled_token_becomes_a_last_chunk_token_result() {
-        let result = stage_result("r1", StageEmit::Token { step: 3, token: 42 });
+        let result = stage_result(
+            "r1",
+            StageEmit::Token { step: 3, token: 42 },
+            HiddenDtype::F32,
+        );
         assert_eq!(result.request_id, "r1");
         assert_eq!((result.step, result.chunk, result.last_chunk), (3, 0, true));
         assert_eq!(result.payload, Some(stage_result::Payload::TokenId(42)));
@@ -1059,6 +1153,7 @@ mod tests {
                 outbox,
                 device_id: "device-1".into(),
                 p2p: crate::p2p::P2pRuntime::disabled(),
+                recv_idle: RECV_IDLE,
             },
             sent,
             received,
@@ -1076,6 +1171,7 @@ mod tests {
             pool_size: 2,
             n_layer: 28,
             n_ctx: None,
+            hidden_bf16: None,
         }
     }
 
@@ -1097,12 +1193,15 @@ mod tests {
     }
 
     fn hidden_forward(request_id: &str, step: u32, chunk: u32, last: bool) -> StreamEventsResponse {
-        let hidden = hidden_to_wire(&Hidden {
-            n_tokens: 1,
-            n_embd: 2,
-            dtype: slice::HiddenDtype::F32,
-            data: vec![step as f32, chunk as f32],
-        });
+        let hidden = hidden_to_wire(
+            &Hidden {
+                n_tokens: 1,
+                n_embd: 2,
+                dtype: slice::HiddenDtype::F32,
+                data: vec![step as f32, chunk as f32],
+            },
+            HiddenDtype::F32,
+        );
         StreamEventsResponse {
             request_id: request_id.into(),
             msg: Some(stream_events_response::Msg::StageForward(StageForward {
@@ -1357,6 +1456,142 @@ mod tests {
         assert!(failure.error.as_deref().unwrap().contains("9000"));
         assert_eq!(failure.prompt_tokens, Some(9000));
         h.until_closed("r1").await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_peer_fails_the_request_as_member_lost_and_the_part_takes_the_next() {
+        let mut h = harness(FakeEngine::default());
+        h.router.recv_idle = Duration::from_millis(200);
+        h.deliver(chat("r1", Some(placement(PoolRole::Tail)))).await;
+
+        // Nothing ever arrives for r1.
+        let failure = h.next_result().await;
+        assert_eq!(failure.request_id, "r1");
+        assert_eq!(failure.error_code.as_deref(), Some(POOL_MEMBER_LOST));
+        assert!(failure.error.as_deref().unwrap().contains("sent nothing"));
+        h.until_closed("r1").await;
+
+        h.deliver(chat("r2", Some(placement(PoolRole::Tail)))).await;
+        assert!(h.router.sessions.is_open("r2"));
+    }
+
+    #[test]
+    fn a_stage_that_sent_several_chunks_waits_for_each_of_them() {
+        let idle = Duration::from_millis(200);
+        let failure = LinkFailure::default();
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel();
+        let late = |tx: mpsc::Sender<StageInput>| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = tx.send(StageInput::Token {
+                    step: 2,
+                    pos: 3,
+                    token: 7,
+                });
+            })
+        };
+
+        // A head that sent three chunks may wait three times the limit.
+        let mut wait = IdleWait::new(idle);
+        for _ in 0..3 {
+            wait.sent();
+        }
+        let sender = late(tx.clone());
+        assert!(matches!(
+            recv_input(&rx, &cancel, &failure, &mut wait),
+            Ok(Some(StageInput::Token { step: 2, .. }))
+        ));
+        sender.join().unwrap();
+
+        // After that input, one message sent: one limit, and it fails.
+        wait.sent();
+        let sender = late(tx);
+        let error = recv_input(&rx, &cancel, &failure, &mut wait).unwrap_err();
+        assert!(error.contains("sent nothing"), "{error}");
+        assert_eq!(failure.get().unwrap().0, Some(POOL_MEMBER_LOST));
+        sender.join().unwrap();
+    }
+
+    /// A middle part forwards every prompt chunk as it arrives, then waits for
+    /// the next step while the tail works through all of them: the chunks of
+    /// one step do not reset its allowance.
+    #[test]
+    fn a_middle_that_forwarded_a_long_prompt_waits_for_each_chunk() {
+        let idle = Duration::from_millis(200);
+        let failure = LinkFailure::default();
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel();
+        let input = |step: u32, chunk: u32| StageInput::Hidden {
+            step,
+            chunk,
+            last_chunk: false,
+            pos: chunk,
+            hidden: Hidden {
+                n_tokens: 1,
+                n_embd: 1,
+                dtype: slice::HiddenDtype::F32,
+                data: vec![0.0],
+            },
+        };
+        let late = |tx: mpsc::Sender<StageInput>, step: u32| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = tx.send(input(step, 0));
+            })
+        };
+
+        let mut wait = IdleWait::new(idle);
+        for chunk in 0..3 {
+            tx.send(input(1, chunk)).unwrap();
+            assert!(recv_input(&rx, &cancel, &failure, &mut wait).is_ok());
+            wait.sent();
+        }
+        // Three chunks forwarded: three limits for the next step.
+        let sender = late(tx.clone(), 2);
+        assert!(matches!(
+            recv_input(&rx, &cancel, &failure, &mut wait),
+            Ok(Some(StageInput::Hidden { step: 2, .. }))
+        ));
+        sender.join().unwrap();
+
+        // A new step resets it: one message forwarded, one limit.
+        wait.sent();
+        let sender = late(tx, 3);
+        let error = recv_input(&rx, &cancel, &failure, &mut wait).unwrap_err();
+        assert!(error.contains("sent nothing"), "{error}");
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn the_placement_picks_the_wire_dtype() {
+        let mut p = placement(PoolRole::Head);
+        assert_eq!(wire_dtype(&p), HiddenDtype::F32);
+        p.hidden_bf16 = Some(false);
+        assert_eq!(wire_dtype(&p), HiddenDtype::F32);
+        p.hidden_bf16 = Some(true);
+        assert_eq!(wire_dtype(&p), HiddenDtype::Bf16);
+
+        let emit = StageEmit::Hidden {
+            step: 1,
+            chunk: 0,
+            last_chunk: true,
+            hidden: Hidden {
+                n_tokens: 2,
+                n_embd: 3,
+                dtype: slice::HiddenDtype::F32,
+                data: vec![1.0; 6],
+            },
+            prompt_tokens: None,
+        };
+        let result = stage_result("r1", emit, HiddenDtype::Bf16);
+        match result.payload {
+            Some(stage_result::Payload::Hidden(h)) => {
+                assert_eq!(h.dtype, HiddenDtype::Bf16 as i32);
+                assert_eq!(h.data.len(), 2 * 3 * 2);
+            }
+            other => panic!("expected hidden states, got {other:?}"),
+        }
     }
 
     #[tokio::test]

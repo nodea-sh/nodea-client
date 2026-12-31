@@ -144,6 +144,7 @@ pub async fn handle_message<E: NodeEvents>(
         outbox: tx.clone(),
         device_id: device_id.to_string(),
         p2p: core.p2p.clone(),
+        recv_idle: crate::stage::RECV_IDLE,
     };
     let action = protocol::classify(message);
     // P2P project 2 §5.2: an org whose policy turns the public API off has
@@ -1409,6 +1410,7 @@ mod tests {
             pool_size: 2,
             n_layer: 28,
             n_ctx: None,
+            hidden_bf16: None,
         };
         let message = LoadStatusReporter::message(
             "qwen3-8b",
@@ -1451,6 +1453,7 @@ mod tests {
             pool_size: 2,
             n_layer: 28,
             n_ctx: None,
+            hidden_bf16: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let part = PoolPart {

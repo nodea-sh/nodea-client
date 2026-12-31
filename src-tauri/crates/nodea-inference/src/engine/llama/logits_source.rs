@@ -139,14 +139,14 @@ impl<'s> SplitModel<'s> {
         for stage in &mut self.stages[1..] {
             let hidden = match out {
                 StageOutput::Hidden(h) => h,
-                StageOutput::Logits(_) => return Err("a non-tail stage produced logits".into()),
+                StageOutput::Logits => return Err("a non-tail stage produced logits".into()),
             };
             out = stage
                 .forward_hidden(&hidden, pos)
                 .map_err(|e| e.to_string())?;
         }
         match out {
-            StageOutput::Logits(_) => {}
+            StageOutput::Logits => {}
             StageOutput::Hidden(_) => return Err("the tail stage produced no logits".into()),
         }
         self.pos += tokens.len() as i32;

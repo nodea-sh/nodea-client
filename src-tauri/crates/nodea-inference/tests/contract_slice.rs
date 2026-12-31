@@ -16,14 +16,16 @@
 
 mod support;
 
+use nodea_inference::proto::HiddenDtype;
 use nodea_inference::slice::{
     run_head, run_middle, LayerRange, ModelSlice, SliceError, StageEmit, StageInput, StageLink,
     StageRole,
 };
 use nodea_inference::{ContextSize, LoadOptions, Model};
 use support::{
-    assert_invariants, even_cuts, load_slices, model, model_path, n_layer, pooled_run, relayed_run,
-    relayed_run_limited, relayed_run_on, req, rt, run, split_run, Run, FIXTURE_LOAD,
+    assert_invariants, even_cuts, generation_lock, load_slices, model, model_path, n_layer,
+    pooled_run, relayed_run, relayed_run_as, relayed_run_limited, relayed_run_on, req, rt, run,
+    split_run, Run, FIXTURE_LOAD,
 };
 
 /// The models the suite can split, with the arch each reports. `smoke` (llama),
@@ -288,6 +290,38 @@ fn the_head_chunks_by_its_links_message_limit() {
 fn the_relayed_pool_matches_on_a_long_prompt_with_a_middle() {
     for name in SPLITTABLE {
         assert_relayed_matches_whole(name, 3, &long_request());
+    }
+}
+
+/// A pool whose hidden states travel as bf16 runs end to end: each member
+/// encodes what it sends as bf16 and decodes what it gets, the head sizes its
+/// chunks for 2-byte values, and the reply is well formed. bf16 may change a
+/// greedy reply, so only `tools`, which kept every reply in the 16-bit
+/// experiment, is held to the whole model's.
+#[test]
+fn a_bf16_pool_runs_end_to_end() {
+    for name in SPLITTABLE {
+        let Some(n_layer) = n_layer(name) else { return };
+        for (parts, request) in [(2, short_request()), (3, long_request())] {
+            let bounds = even_cuts(n_layer, parts);
+            let _serialised = generation_lock();
+            let slices = load_slices(name, &bounds, FIXTURE_LOAD);
+            let bf16 = relayed_run_as(&slices, &request, None, HiddenDtype::Bf16);
+            drop(_serialised);
+            assert_invariants(&request, &bf16);
+            assert!(
+                bf16.usage().completion_tokens > 0,
+                "{name} {parts}-way bf16 pool generated nothing"
+            );
+            if *name == "tools" {
+                let whole_run = whole_model_run(name, &request);
+                assert_eq!(
+                    bf16.text(0),
+                    whole_run.text(0),
+                    "tools {parts}-way bf16 pool diverged"
+                );
+            }
+        }
     }
 }
 

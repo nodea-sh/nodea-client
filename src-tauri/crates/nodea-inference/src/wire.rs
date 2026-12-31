@@ -203,3 +203,176 @@ mod tests {
         assert_eq!(message.usage, None);
     }
 }
+
+/// A stage's hidden states on the wire, as little-endian f32 or bf16 (round
+/// to nearest, ties to even). The engine always works in f32; only the bytes
+/// between pool members change.
+pub fn hidden_states(
+    hidden: &crate::slice::Hidden,
+    dtype: nodea_proto::HiddenDtype,
+) -> nodea_proto::HiddenStates {
+    use half::slice::HalfFloatSliceExt;
+    let data = match dtype {
+        nodea_proto::HiddenDtype::Bf16 => {
+            let mut values = vec![half::bf16::ZERO; hidden.data.len()];
+            values.convert_from_f32_slice(&hidden.data);
+            le_bytes(&values)
+        }
+        _ => le_bytes(&hidden.data),
+    };
+    let dtype = match dtype {
+        nodea_proto::HiddenDtype::Bf16 => nodea_proto::HiddenDtype::Bf16,
+        _ => nodea_proto::HiddenDtype::F32,
+    };
+    nodea_proto::HiddenStates {
+        n_tokens: hidden.n_tokens,
+        n_embd: hidden.n_embd,
+        dtype: dtype as i32,
+        data,
+    }
+}
+
+/// `HiddenStates` from the wire, in f32 or bf16, back to the engine's f32.
+pub fn hidden_from_states(
+    hidden: &nodea_proto::HiddenStates,
+) -> Result<crate::slice::Hidden, String> {
+    let width = match nodea_proto::HiddenDtype::try_from(hidden.dtype) {
+        Ok(nodea_proto::HiddenDtype::F32) => 4,
+        Ok(nodea_proto::HiddenDtype::Bf16) => 2,
+        _ => {
+            return Err(format!(
+                "hidden states in dtype {}; this node takes f32 and bf16",
+                hidden.dtype
+            ))
+        }
+    };
+    let values = hidden.n_tokens as usize * hidden.n_embd as usize;
+    if hidden.data.len() != values * width {
+        return Err(format!(
+            "hidden states are {} bytes, expected {} × {} values of {width} bytes = {}",
+            hidden.data.len(),
+            hidden.n_tokens,
+            hidden.n_embd,
+            values * width
+        ));
+    }
+    let data = if width == 4 {
+        from_le_bytes::<f32>(&hidden.data)
+    } else {
+        use half::slice::HalfFloatSliceExt;
+        let halves = from_le_bytes::<half::bf16>(&hidden.data);
+        let mut out = vec![0f32; halves.len()];
+        halves.convert_to_f32_slice(&mut out);
+        out
+    };
+    Ok(crate::slice::Hidden {
+        n_tokens: hidden.n_tokens,
+        n_embd: hidden.n_embd,
+        dtype: crate::slice::HiddenDtype::F32,
+        data,
+    })
+}
+
+// Hidden states travel as the machine's own f32 or bf16 bytes, which are the
+// wire's little-endian layout on every machine the node is built for.
+#[cfg(not(target_endian = "little"))]
+compile_error!("the hidden-state wire format assumes a little-endian machine");
+
+/// A wire value: f32 or bf16, plain numbers with no padding, for which every
+/// bit pattern is valid.
+trait WireValue: Copy + Default {}
+impl WireValue for f32 {}
+impl WireValue for half::bf16 {}
+
+/// `values` as their little-endian bytes, in one copy.
+fn le_bytes<T: WireValue>(values: &[T]) -> Vec<u8> {
+    // SAFETY: a WireValue has no padding, and its memory is the wire layout on
+    // a little-endian machine.
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+    }
+    .to_vec()
+}
+
+/// Little-endian `bytes`, a whole number of values long, as values, in one copy.
+fn from_le_bytes<T: WireValue>(bytes: &[u8]) -> Vec<T> {
+    let n = bytes.len() / std::mem::size_of::<T>();
+    let mut out = vec![T::default(); n];
+    // SAFETY: `out` holds n * size_of::<T>() bytes, every bit pattern is a
+    // valid WireValue, and the two buffers do not overlap.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            out.as_mut_ptr().cast::<u8>(),
+            n * std::mem::size_of::<T>(),
+        )
+    };
+    out
+}
+
+#[cfg(test)]
+mod hidden_tests {
+    use super::*;
+    use crate::slice::{Hidden, HiddenDtype};
+    use nodea_proto::HiddenDtype as Wire;
+
+    fn hidden(data: Vec<f32>) -> Hidden {
+        Hidden {
+            n_tokens: 1,
+            n_embd: data.len() as u32,
+            dtype: HiddenDtype::F32,
+            data,
+        }
+    }
+
+    #[test]
+    fn f32_round_trips_exactly() {
+        let h = hidden(vec![1.0, -2.5, 1e-30, f32::MAX, 0.1]);
+        let wire = hidden_states(&h, Wire::F32);
+        assert_eq!(wire.dtype, Wire::F32 as i32);
+        assert_eq!(wire.data.len(), 20);
+        assert_eq!(&wire.data[..4], &1.0f32.to_le_bytes());
+        assert_eq!(hidden_from_states(&wire).unwrap(), h);
+    }
+
+    #[test]
+    fn bf16_is_half_the_bytes_and_rounds_to_nearest_even() {
+        // 1 + 2^-8 is halfway between two bf16 values: ties go to the even one, 1.0.
+        // 1 + 3·2^-8 is halfway too, and rounds up to 1 + 2^-6.
+        let h = hidden(vec![
+            1.0,
+            -2.5,
+            1.0 + 1.0 / 256.0,
+            1.0 + 3.0 / 256.0,
+            3.0e38,
+        ]);
+        let wire = hidden_states(&h, Wire::Bf16);
+        assert_eq!(wire.dtype, Wire::Bf16 as i32);
+        assert_eq!(wire.data.len(), 10);
+        assert_eq!(
+            &wire.data[..2],
+            &[0x80, 0x3f],
+            "1.0 is 0x3f80, little-endian"
+        );
+        let back = hidden_from_states(&wire).unwrap();
+        assert_eq!(back.data[..4], [1.0, -2.5, 1.0, 1.0 + 4.0 / 256.0]);
+        assert!(
+            back.data[4].is_finite(),
+            "bf16 keeps f32's range: no overflow"
+        );
+    }
+
+    #[test]
+    fn a_wrong_length_or_an_unknown_dtype_is_refused() {
+        let mut wire = hidden_states(&hidden(vec![1.0, 2.0]), Wire::Bf16);
+        wire.data.pop();
+        assert!(hidden_from_states(&wire).unwrap_err().contains("bytes"));
+        let f16 = nodea_proto::HiddenStates {
+            dtype: Wire::F16 as i32,
+            ..hidden_states(&hidden(vec![1.0]), Wire::F32)
+        };
+        assert!(hidden_from_states(&f16)
+            .unwrap_err()
+            .contains("f32 and bf16"));
+    }
+}

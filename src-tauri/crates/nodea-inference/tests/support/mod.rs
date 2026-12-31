@@ -11,7 +11,7 @@
 //! turns a missing model into a failure.
 #![allow(dead_code)]
 
-use nodea_inference::proto::{ChatCompletionRequest, GeneratedText};
+use nodea_inference::proto::{ChatCompletionRequest, GeneratedText, HiddenDtype};
 use nodea_inference::slice::{
     generate_tail_streaming, run_head, run_middle, LayerRange, ModelSlice, StageEmit, StageInput,
     StageLink,
@@ -511,6 +511,8 @@ struct ChanLink {
     outbox: std::sync::mpsc::Sender<(usize, StageEmit)>,
     /// The link's message limit; None keeps the trait's default.
     max_bytes: Option<usize>,
+    /// The dtype hidden states travel as.
+    dtype: HiddenDtype,
 }
 
 impl StageLink for ChanLink {
@@ -526,6 +528,12 @@ impl StageLink for ChanLink {
     fn max_message_bytes(&self) -> usize {
         self.max_bytes
             .unwrap_or(nodea_inference::slice::MAX_STAGE_MESSAGE_BYTES)
+    }
+    fn hidden_value_bytes(&self) -> usize {
+        match self.dtype {
+            HiddenDtype::Bf16 => 2,
+            HiddenDtype::F32 | HiddenDtype::F16 => 4,
+        }
     }
 }
 
@@ -580,6 +588,18 @@ pub fn relayed_run_on(
     req: &ChatCompletionRequest,
     max_bytes: Option<usize>,
 ) -> Run {
+    relayed_run_as(slices, req, max_bytes, HiddenDtype::F32)
+}
+
+/// `relayed_run_on` with every hidden state encoded as `dtype` and decoded
+/// again on its way through the relay, as the backend's relay carries the
+/// bytes a member sends.
+pub fn relayed_run_as(
+    slices: &[Arc<ModelSlice>],
+    req: &ChatCompletionRequest,
+    max_bytes: Option<usize>,
+    dtype: HiddenDtype,
+) -> Run {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
@@ -601,6 +621,7 @@ pub fn relayed_run_on(
             inbox: rx,
             outbox: emit_tx.clone(),
             max_bytes,
+            dtype,
         });
     }
     drop(emit_tx);
@@ -624,10 +645,12 @@ pub fn relayed_run_on(
                         hidden,
                         ..
                     } => {
+                        let states = wire::hidden_states(&hidden, dtype);
                         if let Some(limit) = max_bytes {
-                            let bytes = hidden.data.len() * std::mem::size_of::<f32>();
+                            let bytes = states.data.len();
                             assert!(bytes <= limit, "a {bytes}-byte message over {limit}");
                         }
+                        let hidden = wire::hidden_from_states(&states).unwrap();
                         let to = from + 1;
                         let at = pos[to];
                         pos[to] += hidden.n_tokens;
@@ -1192,6 +1215,14 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
     // Not an engine capability either: the engine's part is the link's
     // message limit (contract_slice::the_head_chunks_by_its_links_message_limit);
     // the direct transport is nodea-node's.
+    (
+        "hidden_bf16_v1",
+        &[
+            "contract_slice::a_bf16_pool_runs_end_to_end",
+            "crates/nodea-inference/src/wire.rs hidden_tests",
+            "crates/nodea-node/src/stage.rs unit tests (wire dtype)",
+        ],
+    ),
     (
         "pool_direct_v1",
         &[

@@ -268,8 +268,9 @@ pub enum HiddenDtype {
 pub enum StageOutput {
     /// A middle/head stage: this stage's last-layer hidden states.
     Hidden(Hidden),
-    /// A tail stage: logits for one row, ready for the sampler chain.
-    Logits(Vec<f32>),
+    /// A tail stage: the logits of its last row are ready in its context for
+    /// the sampler chain (`StageSession::last_output_row`).
+    Logits,
 }
 
 /// What a head stage renders a `ChatCompletionRequest` down to: the prompt
@@ -893,6 +894,11 @@ impl<'s> StageSession<'s> {
         })
     }
 
+    /// The tail's logits for the last row of its last forward, read in place.
+    pub fn last_logits(&self) -> &[f32] {
+        self.ctx.get_logits_ith(self.last_output_row)
+    }
+
     /// Tail only: sample one token from the logits the last forward produced,
     /// using the shared sampler chain (§8.2 `sample`). This is the one sampling
     /// primitive both the in-process split and a distributed tail call, so the
@@ -921,10 +927,10 @@ impl<'s> StageSession<'s> {
     /// read the same logits straight from the context.
     fn output(&mut self, n_tokens: usize, last_row: i32) -> Result<StageOutput, SliceError> {
         if self.is_tail() {
+            // The logits stay in the context: the shared loop reads them
+            // there (`last_output_row`), so nothing is copied out.
             self.last_output_row = last_row;
-            return Ok(StageOutput::Logits(
-                self.ctx.get_logits_ith(last_row).to_vec(),
-            ));
+            return Ok(StageOutput::Logits);
         }
 
         let layer = self.slice.model.n_layer() as usize - 1;

@@ -416,6 +416,7 @@ impl InferHandler {
             placement,
             turns,
             options: generation_options(&request),
+            recv_idle: crate::stage::RECV_IDLE,
         };
         // The stage's messages for nodea, caught here: none of it reaches nodea.
         let (outbox, mut caught) = tokio::sync::mpsc::channel(256);

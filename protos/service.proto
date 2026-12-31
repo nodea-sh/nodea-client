@@ -153,12 +153,16 @@ message PoolPlacement {
   // The context window, in tokens, every member of the pool loads its part with.
   // Unset: the fixed 8,192 of backends that predate it.
   optional uint32 n_ctx = 7;
+  // Send hidden states as bf16 instead of f32: half the bytes, but greedy
+  // replies may differ from the whole model's. Set only when every member
+  // reports hidden_bf16_v1. Unset or false: f32.
+  optional bool hidden_bf16 = 8;
 }
 
 // Hidden states passed between pipeline members: the activations a stage emits
 // for the next stage, row-major over tokens. Carried as raw bytes in a known
 // dtype rather than a repeated float so a prefill chunk is one copy on the wire.
-enum HiddenDtype { HIDDEN_DTYPE_F32 = 0; HIDDEN_DTYPE_F16 = 1; }
+enum HiddenDtype { HIDDEN_DTYPE_F32 = 0; HIDDEN_DTYPE_F16 = 1; HIDDEN_DTYPE_BF16 = 2; }
 
 message HiddenStates {
   uint32 n_tokens = 1;

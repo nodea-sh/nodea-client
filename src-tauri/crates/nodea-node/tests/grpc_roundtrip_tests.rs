@@ -146,6 +146,7 @@ fn fully_populated_request() -> ChatCompletionRequest {
             pool_size: 2,
             n_layer: 16,
             n_ctx: None,
+            hidden_bf16: None,
         }),
         stage_transport: Some(nodea_node::proto::StageTransport::Direct as i32),
         top_k: Some(40),
@@ -356,6 +357,7 @@ async fn pool_stage_messages_are_recognised_over_the_wire() {
         pool_size: 2,
         n_layer: 28,
         n_ctx: None,
+        hidden_bf16: None,
     };
     let shard = LoadShard {
         model_key: "qwen3-8b".to_string(),

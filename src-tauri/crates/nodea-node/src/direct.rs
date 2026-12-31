@@ -15,7 +15,7 @@
 
 use crate::pool_links::{context_match, PoolLinkTable, POOL_STAGE};
 use crate::proto::{
-    stage_forward, stream_events_request, StageForward, StageLinkStats, StageResult,
+    stage_forward, stream_events_request, HiddenDtype, StageForward, StageLinkStats, StageResult,
 };
 use crate::stage::{
     hidden_to_wire, DirectTarget, ForwardError, LinkFailure, Outbox, StageSessions,
@@ -44,9 +44,6 @@ const SESSION_WAIT: Duration = Duration::from_secs(5);
 
 /// Frames queued for the writer beyond the one being written.
 const FRAME_QUEUE: usize = 2;
-
-/// How often a stage blocked on its inbox re-checks for a cancel or failure.
-const RECV_POLL: Duration = Duration::from_millis(50);
 
 /// The stream header's context: the pool and the request (§4.4).
 pub fn stream_context(pool_id: &str, request_id: &str) -> Vec<u8> {
@@ -80,7 +77,12 @@ impl ForwardBuilder {
         }
     }
 
-    pub fn forward(&mut self, request_id: &str, emit: StageEmit) -> StageForward {
+    pub fn forward(
+        &mut self,
+        request_id: &str,
+        emit: StageEmit,
+        dtype: HiddenDtype,
+    ) -> StageForward {
         match emit {
             StageEmit::Hidden {
                 step,
@@ -97,7 +99,9 @@ impl ForwardBuilder {
                     chunk,
                     last_chunk,
                     pos,
-                    payload: Some(stage_forward::Payload::Hidden(hidden_to_wire(&hidden))),
+                    payload: Some(stage_forward::Payload::Hidden(hidden_to_wire(
+                        &hidden, dtype,
+                    ))),
                 }
             }
             StageEmit::Token { step, token } => StageForward {
@@ -132,6 +136,8 @@ pub struct DirectLink {
     outbox: Outbox,
     builder: ForwardBuilder,
     table: PoolLinkTable,
+    dtype: HiddenDtype,
+    wait: crate::stage::IdleWait,
 }
 
 impl DirectLink {
@@ -148,6 +154,8 @@ impl DirectLink {
         cancel: CancellationToken,
         failure: LinkFailure,
         outbox: Outbox,
+        dtype: HiddenDtype,
+        idle: Duration,
     ) -> Self {
         let (frames, queued) = tokio::sync::mpsc::channel(FRAME_QUEUE);
         match deps.table.outgoing(&target.pool_id) {
@@ -184,6 +192,8 @@ impl DirectLink {
             outbox,
             builder: ForwardBuilder::default(),
             table: deps.table.clone(),
+            dtype,
+            wait: crate::stage::IdleWait::new(idle),
         }
     }
 
@@ -194,26 +204,16 @@ impl DirectLink {
 
 impl StageLink for DirectLink {
     fn recv(&mut self) -> Result<Option<StageInput>, String> {
-        loop {
-            if let Some(error) = self.failed() {
-                return Err(error);
-            }
-            if self.cancel.is_cancelled() {
-                return Ok(None);
-            }
-            match self.inbox.recv_timeout(RECV_POLL) {
-                Ok(input) => {
-                    self.builder.received(&input);
-                    return Ok(Some(input));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                // The session was dropped: EndStage or cancel.
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-            }
+        let input =
+            crate::stage::recv_input(&self.inbox, &self.cancel, &self.failure, &mut self.wait)?;
+        if let Some(input) = &input {
+            self.builder.received(input);
         }
+        Ok(input)
     }
 
     fn send(&mut self, out: StageEmit) -> Result<(), String> {
+        self.wait.sent();
         if let Some(error) = self.failed() {
             return Err(error);
         }
@@ -240,7 +240,10 @@ impl StageLink for DirectLink {
                 ))
                 .map_err(|_| "the connection to the backend is gone".to_string())?;
         }
-        let frame = self.builder.forward(&self.request_id, out).encode_to_vec();
+        let frame = self
+            .builder
+            .forward(&self.request_id, out, self.dtype)
+            .encode_to_vec();
         self.frames.blocking_send(frame).map_err(|_| {
             self.failed()
                 .unwrap_or_else(|| "the stage stream closed".to_string())
@@ -249,6 +252,10 @@ impl StageLink for DirectLink {
 
     fn max_message_bytes(&self) -> usize {
         DIRECT_MAX_STAGE_MESSAGE_BYTES
+    }
+
+    fn hidden_value_bytes(&self) -> usize {
+        crate::stage::value_bytes(self.dtype)
     }
 }
 
@@ -553,14 +560,14 @@ mod tests {
         let mut to_tail = Vec::new();
         let mut to_head = Vec::new();
         for (chunk, n, last) in [(0, 2, false), (1, 2, false), (2, 1, true)] {
-            let f = head.forward("r1", hidden(1, chunk, last, n));
+            let f = head.forward("r1", hidden(1, chunk, last, n), HiddenDtype::F32);
             tail.received(&stage_input(&f));
             to_tail.push((f.step, f.chunk, f.pos));
         }
         for k in 1..steps {
             head_token(&mut tail, k, &mut to_head);
             // The head runs step k + 1 on that token and sends one row.
-            let f = head.forward("r1", hidden(k + 1, 0, true, 1));
+            let f = head.forward("r1", hidden(k + 1, 0, true, 1), HiddenDtype::F32);
             tail.received(&stage_input(&f));
             to_tail.push((f.step, f.chunk, f.pos));
         }
@@ -581,6 +588,7 @@ mod tests {
                 step,
                 token: 1000 + step,
             },
+            HiddenDtype::F32,
         );
         assert_eq!((f.chunk, f.last_chunk), (0, true));
         let token = match f.payload {
@@ -641,7 +649,7 @@ mod tests {
     #[test]
     fn a_forward_carries_the_hidden_rows_as_the_relay_does() {
         let mut b = ForwardBuilder::default();
-        let f = b.forward("r1", hidden(1, 0, true, 3));
+        let f = b.forward("r1", hidden(1, 0, true, 3), HiddenDtype::F32);
         match f.payload {
             Some(stage_forward::Payload::Hidden(h)) => {
                 assert_eq!((h.n_tokens, h.n_embd, h.data.len()), (3, 4, 3 * 4 * 4))
