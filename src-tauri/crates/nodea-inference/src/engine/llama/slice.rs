@@ -273,6 +273,34 @@ pub enum StageOutput {
     Logits,
 }
 
+/// Where one row of a forward goes: its request's lane and position. `last`
+/// marks the row whose logits a tail samples from, its request's last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneRow {
+    pub lane: u32,
+    pub pos: u32,
+    pub last: bool,
+}
+
+impl LaneRow {
+    /// `n` rows of one request on lane 0 from `pos`, the last marked.
+    pub fn one_request(pos: u32, n: usize) -> Vec<LaneRow> {
+        (0..n)
+            .map(|i| LaneRow {
+                lane: 0,
+                pos: pos + i as u32,
+                last: i + 1 == n,
+            })
+            .collect()
+    }
+}
+
+/// The batch index of the last row marked `last`: whose logits a tail's
+/// shared loop reads after a one-request forward.
+fn last_row_of(rows: &[LaneRow]) -> i32 {
+    rows.iter().rposition(|r| r.last).unwrap_or(0) as i32
+}
+
 /// What a head stage renders a `ChatCompletionRequest` down to: the prompt
 /// tokens the chain forwards, and the count the tail reports as `prompt_tokens`
 /// (§8.3). The head renders and tokenizes authoritatively; a distributed tail
@@ -368,7 +396,13 @@ impl ModelSlice {
     /// in-process chain, whose stages all run on one thread. `n_ctx` is
     /// clamped to the context this slice was loaded with.
     pub fn open(&self, n_ctx: u32) -> Result<StageSession<'_>, SliceError> {
-        StageSession::new(&self.core, n_ctx.min(self.core.n_ctx))
+        self.open_lanes(n_ctx, 1)
+    }
+
+    /// `open` with `lanes` sequences over one shared set of cells, one per
+    /// request running at once (`LaneRow::lane`).
+    pub fn open_lanes(&self, n_ctx: u32, lanes: u32) -> Result<StageSession<'_>, SliceError> {
+        StageSession::new(&self.core, n_ctx.min(self.core.n_ctx), lanes)
     }
 
     /// The context this slice was loaded with, in tokens: the size of the
@@ -454,7 +488,7 @@ impl StageThread {
         let thread = std::thread::Builder::new()
             .name("nodea-stage".to_string())
             .spawn(move || {
-                let mut session = match StageSession::new(&core, core.n_ctx) {
+                let mut session = match StageSession::new(&core, core.n_ctx, 1) {
                     Ok(session) => session,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
@@ -695,7 +729,7 @@ impl Drop for StageSession<'_> {
 }
 
 impl<'s> StageSession<'s> {
-    fn new(slice: &'s SliceModel, n_ctx: u32) -> Result<Self, SliceError> {
+    fn new(slice: &'s SliceModel, n_ctx: u32, lanes: u32) -> Result<Self, SliceError> {
         let is_tail = matches!(slice.info.role, StageRole::Tail | StageRole::Whole);
         // The tensor to capture is this slice's last layer, which the fork
         // renumbers to `n_layer() - 1`.
@@ -714,6 +748,11 @@ impl<'s> StageSession<'s> {
                 .with_n_batch(N_BATCH)
                 .with_n_ubatch(N_BATCH),
         );
+        let params = if lanes > 1 {
+            params.with_n_seq_max(lanes).with_kv_unified(true)
+        } else {
+            params
+        };
         let params = match capture {
             // SAFETY: `capture` is a heap allocation that stays put and
             // outlives the context (see `Drop`), read only between forwards.
@@ -793,34 +832,54 @@ impl<'s> StageSession<'s> {
         tokens: &[LlamaToken],
         pos: u32,
     ) -> Result<StageOutput, SliceError> {
+        self.forward_tokens_on(tokens, &LaneRow::one_request(pos, tokens.len()))
+    }
+
+    /// Head only: `tokens[i]` at `rows[i]`, rows of several requests in one
+    /// batch. A tail (whole slice) gives logits for each row marked `last`.
+    pub fn forward_tokens_on(
+        &mut self,
+        tokens: &[LlamaToken],
+        rows: &[LaneRow],
+    ) -> Result<StageOutput, SliceError> {
         if !self.is_head() {
             return Err(SliceError::Forward("only a head stage takes tokens".into()));
         }
-        Self::check_len(tokens.len())?;
-        let mut batch = LlamaBatch::new(tokens.len(), 1);
-        for (i, &token) in tokens.iter().enumerate() {
-            let output = !self.is_tail() || i + 1 == tokens.len();
+        Self::check_rows(tokens.len(), rows)?;
+        let mut batch = LlamaBatch::new(tokens.len(), self.lanes());
+        for (&token, row) in tokens.iter().zip(rows) {
             batch
-                .add(token, pos as i32 + i as i32, &[0], output)
+                .add(token, row.pos as i32, &[row.lane as i32], self.outputs(row))
                 .map_err(|e| SliceError::Forward(format!("could not batch a token: {e}")))?;
         }
         self.clear_capture();
         self.ctx
             .decode(&mut batch)
             .map_err(|e| SliceError::Forward(format!("decode failed: {e}")))?;
-        self.output(tokens.len(), tokens.len() as i32 - 1)
+        self.output(tokens.len(), last_row_of(rows))
     }
 
     /// Middle/tail: the previous stage's hidden states at positions `pos..`.
     /// A middle returns its hidden states; the tail returns logits.
     pub fn forward_hidden(&mut self, hidden: &Hidden, pos: u32) -> Result<StageOutput, SliceError> {
+        let rows = LaneRow::one_request(pos, hidden.n_tokens as usize);
+        self.forward_hidden_on(hidden, &rows)
+    }
+
+    /// Middle/tail: row `i` of `hidden` at `rows[i]`, rows of several
+    /// requests in one batch. A tail gives logits for each row marked `last`.
+    pub fn forward_hidden_on(
+        &mut self,
+        hidden: &Hidden,
+        rows: &[LaneRow],
+    ) -> Result<StageOutput, SliceError> {
         if self.is_head() {
             return Err(SliceError::Forward(
                 "a head stage takes tokens, not hidden states".into(),
             ));
         }
         let n_tokens = hidden.n_tokens as usize;
-        Self::check_len(n_tokens)?;
+        Self::check_rows(n_tokens, rows)?;
         let row_width = self.row_width();
         if hidden.data.len() != n_tokens * row_width {
             return Err(SliceError::Forward(format!(
@@ -833,28 +892,53 @@ impl<'s> StageSession<'s> {
         // Some models take several positions per embedding (time, height, width
         // and one unused): text has the same one on the first three.
         let n_pos = batch.n_pos_per_embd();
-        let mut last = None;
-        for (i, row) in hidden.data.chunks_exact(row_width).enumerate() {
-            let p = pos as i32 + i as i32;
+        for (values, row) in hidden.data.chunks_exact(row_width).zip(rows) {
+            let p = row.pos as i32;
             let positions = [p, p, p, 0];
             let entry = batch
-                .add_embedding(EmbeddingRows::row(row), 0)
+                .add_embedding(EmbeddingRows::row(values), row.lane as i32)
                 .map_err(|e| SliceError::Forward(format!("could not batch a hidden state: {e}")))?;
             batch
                 .set_positions(entry, &positions[..n_pos])
                 .map_err(|e| SliceError::Forward(e.to_string()))?;
-            if !self.is_tail() || i + 1 == n_tokens {
+            if self.outputs(row) {
                 batch
                     .set_output(entry, true)
                     .map_err(|e| SliceError::Forward(e.to_string()))?;
             }
-            last = Some(entry);
         }
         self.clear_capture();
         self.ctx
             .process(&mut batch, LlamaProcessType::Decode)
             .map_err(|e| SliceError::Forward(format!("process failed: {e}")))?;
-        self.output(n_tokens, last.map_or(0, |e| e.index()))
+        self.output(n_tokens, last_row_of(rows))
+    }
+
+    /// A tail's logits for batch row `row` of its last forward, which must be
+    /// marked `last`; read in place.
+    pub fn logits_of_row(&self, row: usize) -> &[f32] {
+        self.ctx.get_logits_ith(row as i32)
+    }
+
+    fn lanes(&self) -> i32 {
+        self.ctx.n_seq_max() as i32
+    }
+
+    /// Whether `row` produces an output: every row of a head or middle (its
+    /// hidden state goes on), only a request's last row of a tail.
+    fn outputs(&self, row: &LaneRow) -> bool {
+        !self.is_tail() || row.last
+    }
+
+    fn check_rows(n: usize, rows: &[LaneRow]) -> Result<(), SliceError> {
+        Self::check_len(n)?;
+        if rows.len() != n {
+            return Err(SliceError::Forward(format!(
+                "{n} rows of input but {} positions",
+                rows.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Head only: render the chat template and tokenize the request against
