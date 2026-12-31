@@ -28,7 +28,9 @@ const FREE_SHARE: u64 = 16;
 
 /// The shortest start worth a checkpoint. Stopping to save one splits a
 /// batch, which a short prompt feels: with 256, a prompt of 375 tokens got its
-/// first token over 5% later.
+/// first token over 5% later. Just past 512 a prompt may still pay for two
+/// saves, 5-9%, when it is nearly all system message: accepted, since the next
+/// turn gets it back.
 const MIN_TOKENS: usize = 512;
 
 /// How far from the prompt's end the batch boundary is looked for.
@@ -269,6 +271,7 @@ mod tests {
         let cut = ctx.clear_kv_cache_seq(Some(seq as u32), Some(start.len() as u32), None);
         assert_eq!(cut, Ok(false));
     }
+
     #[test]
     fn a_prompt_is_saved_at_its_history_its_system_messages_and_near_its_end() {
         // 5,350 tokens: the boundary is the whole batch below 5,120.
