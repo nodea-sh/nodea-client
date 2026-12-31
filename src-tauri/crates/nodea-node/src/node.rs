@@ -811,23 +811,27 @@ async fn handle_load_model<E: NodeEvents>(
 
     // Both strings become a path and a URL below; refuse anything that is not
     // a plain file name and an owner/repo id before touching either.
-    if let Err(e) = catalogue::validate_model_file_name(model_name)
+    let model_url = match catalogue::validate_model_file_name(model_name)
         .and_then(|_| catalogue::validate_model_ref(model_ref))
+        .and_then(|_| whole_model_url(model_ref, model_name, pin.revision))
     {
-        events
-            .model_status(status::ModelStatus::Error { message: e.clone() })
-            .await;
-        reporter
-            .send(
-                registry_key.as_deref(),
-                "failed",
-                None,
-                None,
-                Some(e.clone()),
-            )
-            .await;
-        return Err(e);
-    }
+        Ok(url) => url,
+        Err(e) => {
+            events
+                .model_status(status::ModelStatus::Error { message: e.clone() })
+                .await;
+            reporter
+                .send(
+                    registry_key.as_deref(),
+                    "failed",
+                    None,
+                    None,
+                    Some(e.clone()),
+                )
+                .await;
+            return Err(e);
+        }
+    };
 
     if registry_key.is_none() {
         eprintln!(
@@ -899,20 +903,6 @@ async fn handle_load_model<E: NodeEvents>(
         )
         .await;
 
-    // Build HuggingFace URL from ref and model name
-    // The ref should contain the repository path: {owner}/{repo}
-    // Example: bartowski/Llama-3.2-1B-Instruct-GGUF
-    // The model_name contains the filename: Llama-3.2-1B-Instruct-Q4_K_M.gguf
-    // Pinned to the commit the backend names; the main branch from a backend
-    // that names none. Either way the file is checked against a sha256.
-    let revision = pin
-        .revision
-        .filter(|r| model_manager::is_safe_segment(r))
-        .unwrap_or("main");
-    let model_url = format!(
-        "https://huggingface.co/{}/resolve/{}/{}",
-        model_ref, revision, model_name
-    );
     // Set when the download is refused for disk space, so the failure
     // carries the code the backend acts on.
     let disk_refused = std::sync::atomic::AtomicBool::new(false);
@@ -997,7 +987,7 @@ async fn handle_load_model<E: NodeEvents>(
         .await
         .map(LoadTarget::Whole)
         .map_err(|e| {
-            if matches!(e, model_manager::WholeError::InsufficientDisk { .. }) {
+            if failure_code(&e).is_some() {
                 disk_refused.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             e.to_string()
@@ -1274,6 +1264,30 @@ fn local_sources(cache_dir: &Path, model_name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Where a whole model file downloads from: the commit the backend pins it
+/// to, or the main branch from a backend that names none. Either way the
+/// file is checked against a sha256.
+fn whole_model_url(
+    model_ref: &str,
+    model_name: &str,
+    revision: Option<&str>,
+) -> Result<String, String> {
+    let revision = match revision {
+        Some(r) if model_manager::is_safe_segment(r) => r,
+        Some(r) => return Err(format!("Invalid model revision {r:?}")),
+        None => "main",
+    };
+    Ok(format!(
+        "https://huggingface.co/{model_ref}/resolve/{revision}/{model_name}"
+    ))
+}
+
+/// The error_code a failed download reports, for the causes the backend
+/// acts on.
+fn failure_code(error: &model_manager::WholeError) -> Option<&'static str> {
+    matches!(error, model_manager::WholeError::InsufficientDisk { .. }).then_some(INSUFFICIENT_DISK)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn report_reload_event<E: NodeEvents>(
     core: &NodeCore,
@@ -1435,6 +1449,55 @@ mod tests {
                 assert_eq!(status.progress_pct, Some(100));
                 assert_eq!(status.load_ms, Some(900));
                 assert_eq!(status.n_ctx, Some(40_960));
+            }
+            other => panic!("expected a ModelLoadStatus, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_whole_model_downloads_from_its_pinned_commit_or_main() {
+        assert_eq!(
+            whole_model_url("owner/Repo-GGUF", "m.gguf", Some("0123abcd")).unwrap(),
+            "https://huggingface.co/owner/Repo-GGUF/resolve/0123abcd/m.gguf"
+        );
+        assert_eq!(
+            whole_model_url("owner/Repo-GGUF", "m.gguf", None).unwrap(),
+            "https://huggingface.co/owner/Repo-GGUF/resolve/main/m.gguf"
+        );
+        // A revision that is not one path segment is refused, not replaced.
+        assert!(whole_model_url("owner/Repo-GGUF", "m.gguf", Some("../x")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_download_refused_for_disk_space_reports_insufficient_disk() {
+        let refused = model_manager::WholeError::InsufficientDisk {
+            remaining: 40_000_000_000,
+            free: 20_000_000_000,
+        };
+        assert_eq!(failure_code(&refused), Some(INSUFFICIENT_DISK));
+        assert_eq!(
+            failure_code(&model_manager::WholeError::Failed("reset".into())),
+            None
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let reporter = LoadStatusReporter {
+            tx,
+            device_id: "device-1".to_string(),
+            placement: None,
+        };
+        reporter
+            .failed(
+                Some("qwen3-8b"),
+                refused.to_string(),
+                failure_code(&refused),
+            )
+            .await;
+        match rx.try_recv().unwrap().msg {
+            Some(stream_events_request::Msg::ModelLoadStatus(status)) => {
+                assert_eq!(status.status, "failed");
+                assert_eq!(status.error_code.as_deref(), Some("insufficient_disk"));
+                assert!(status.error.unwrap().contains("Not enough disk space"));
             }
             other => panic!("expected a ModelLoadStatus, got {other:?}"),
         }

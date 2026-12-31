@@ -32,8 +32,9 @@ futures = "0.3"
 reqwest = { version = "0.11", features = ["json", "stream", "blocking"] }
 sha2 = "0.10"
 toml = "0.8"
-# Total/available RAM on all three platforms (GlobalMemoryStatusEx on Windows).
-sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
+# Total/available RAM on all three platforms (GlobalMemoryStatusEx on Windows),
+# and free disk space before a model download.
+sysinfo = { version = "0.36.1", default-features = false, features = ["system", "disk"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Metal recommendedMaxWorkingSetSize, the GPU's memory ceiling (src/memory.rs).

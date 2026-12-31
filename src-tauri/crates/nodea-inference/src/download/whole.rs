@@ -5,9 +5,9 @@
 //! Synchronous file and network IO, like the partial downloader it shares its
 //! range checks with: run it on a blocking task.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::io::Read;
-use std::os::unix::fs::FileExt;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -61,17 +61,29 @@ impl std::fmt::Display for WholeError {
 
 impl std::error::Error for WholeError {}
 
-/// Free bytes on the file system holding `path`.
+/// Free bytes on the file system holding `path`: the disk whose mount point
+/// is the longest prefix of it.
 pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` is a valid C string and `stat` a valid out-pointer.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
+    let path = std::fs::canonicalize(path)?;
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .list()
+        .iter()
+        .filter(|d| path.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| d.available_space())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no disk holds {}", path.display()),
+            )
+        })
+}
+
+/// An HTTP client error other than 429: the request itself is wrong (a
+/// missing file, no access), and asking again won't change the answer.
+fn is_refusal(error: &str) -> bool {
+    error.starts_with("HTTP 4") && !error.starts_with("HTTP 429")
 }
 
 /// Refuse a download of `remaining` bytes into `dir` that would leave less
@@ -164,9 +176,18 @@ pub fn download_whole(
     let dir = dest.parent().unwrap_or(Path::new("."));
 
     // The size and the file's identity, from a 1-byte range.
-    let first = net
-        .fetch(0, 1)
-        .map_err(|e| WholeError::Failed(format!("Failed to start download: {e}")))?;
+    let mut attempt = 0;
+    let first = loop {
+        match net.fetch(0, 1) {
+            Ok(first) => break first,
+            Err(e) if attempt < RANGE_RETRIES && !is_refusal(&e) => {
+                attempt += 1;
+                eprintln!("[download] first request: {e}; retry {attempt}");
+                std::thread::sleep((options.backoff)(attempt - 1));
+            }
+            Err(e) => return Err(WholeError::Failed(format!("Failed to start download: {e}"))),
+        }
+    };
     let total = match (first.content_range, first.total_size) {
         (Some((0, 0)), Some(total)) if total > 0 => total,
         _ => {
@@ -175,6 +196,15 @@ pub fn download_whole(
             ))
         }
     };
+    // The host names the file by its sha256: a different one is the wrong
+    // file, known before any of it is fetched.
+    if let (Some(expected), Some(linked)) = (&options.expected_sha256, &first.linked_etag) {
+        if !expected.eq_ignore_ascii_case(linked) {
+            return Err(WholeError::Failed(format!(
+                "The host serves a file with sha256 {linked}, expected {expected}"
+            )));
+        }
+    }
     let n_ranges = total.div_ceil(options.range_bytes);
 
     let resumed = load_sidecar(&sidecar_path).filter(|s| {
@@ -211,61 +241,98 @@ pub fn download_whole(
         .filter(|i| !sidecar.done.contains(i))
         .collect();
     let next = AtomicUsize::new(0);
-    let downloaded = AtomicU64::new(done_bytes);
+    // Bytes received so far, ranges in flight included.
+    let received = AtomicU64::new(done_bytes);
     let failed = AtomicBool::new(false);
     let state = Mutex::new((sidecar, Instant::now(), None::<WholeError>));
     on_progress(done_bytes, total);
 
-    let worker = || loop {
-        if failed.load(Ordering::SeqCst) || options.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-            return;
-        }
-        let Some(&index) = todo.get(next.fetch_add(1, Ordering::SeqCst)) else {
-            return;
-        };
-        let start = index * options.range_bytes;
-        let end = start + range_len(index);
-        let mut etag = first.linked_etag.clone();
-        let mut attempt = 0;
-        let bytes = loop {
-            match fetch_checked(net, start, end, &mut etag) {
-                Ok(bytes) if etag == first.linked_etag => break Ok(bytes),
-                Ok(_) => break Err("the file changed during the download".to_string()),
-                Err(e) if attempt < RANGE_RETRIES => {
-                    attempt += 1;
-                    eprintln!("[download] bytes {start}-{end}: {e}; retry {attempt}");
-                    std::thread::sleep((options.backoff)(attempt - 1));
-                }
-                Err(e) => break Err(format!("Download failed at bytes {start}-{end}: {e}")),
-            }
-        };
-        let result = bytes.and_then(|b| {
-            file.write_all_at(&b, start)
-                .map_err(|e| format!("Failed to write to file: {e}"))
-        });
-        let mut st = state.lock().unwrap();
-        match result {
-            Ok(()) => {
-                st.0.done.insert(index);
-                let now = downloaded.fetch_add(end - start, Ordering::SeqCst) + (end - start);
-                if st.1.elapsed() >= Duration::from_secs(1) {
-                    st.1 = Instant::now();
-                    if let Err(e) = save_sidecar(&sidecar_path, &st.0) {
-                        st.2.get_or_insert(e);
-                        failed.store(true, Ordering::SeqCst);
-                    }
-                    on_progress(now, total);
-                }
-            }
+    let worker = || {
+        let mut out = match std::fs::OpenOptions::new().write(true).open(&part) {
+            Ok(out) => out,
             Err(e) => {
-                st.2.get_or_insert(WholeError::Failed(e));
+                state
+                    .lock()
+                    .unwrap()
+                    .2
+                    .get_or_insert(WholeError::Failed(format!(
+                        "Failed to open {}: {e}",
+                        part.display()
+                    )));
                 failed.store(true, Ordering::SeqCst);
+                return;
+            }
+        };
+        loop {
+            if failed.load(Ordering::SeqCst)
+                || options.stop.is_some_and(|s| s.load(Ordering::SeqCst))
+            {
+                return;
+            }
+            let Some(&index) = todo.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                return;
+            };
+            let start = index * options.range_bytes;
+            let end = start + range_len(index);
+            let mut etag = first.linked_etag.clone();
+            let mut attempt = 0;
+            let bytes = loop {
+                let got = Cell::new(0u64);
+                let on_bytes = |n: u64| {
+                    got.set(got.get() + n);
+                    received.fetch_add(n, Ordering::SeqCst);
+                };
+                let result = fetch_checked(net, start, end, &mut etag, &on_bytes);
+                if result.is_err() || etag != first.linked_etag {
+                    // A failed try's bytes will arrive again.
+                    received.fetch_sub(got.get(), Ordering::SeqCst);
+                }
+                match result {
+                    Ok(bytes) if etag == first.linked_etag => break Ok(bytes),
+                    Ok(_) => break Err("the file changed during the download".to_string()),
+                    Err(e) if attempt < RANGE_RETRIES => {
+                        attempt += 1;
+                        eprintln!("[download] bytes {start}-{end}: {e}; retry {attempt}");
+                        std::thread::sleep((options.backoff)(attempt - 1));
+                    }
+                    Err(e) => break Err(format!("Download failed at bytes {start}-{end}: {e}")),
+                }
+            };
+            let result = bytes.and_then(|b| {
+                out.seek(SeekFrom::Start(start))
+                    .and_then(|_| out.write_all(&b))
+                    .map_err(|e| format!("Failed to write to file: {e}"))
+            });
+            let mut st = state.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    st.0.done.insert(index);
+                    if st.1.elapsed() >= Duration::from_secs(1) {
+                        st.1 = Instant::now();
+                        if let Err(e) = save_sidecar(&sidecar_path, &st.0) {
+                            st.2.get_or_insert(e);
+                            failed.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                Err(e) => {
+                    st.2.get_or_insert(WholeError::Failed(e));
+                    failed.store(true, Ordering::SeqCst);
+                }
             }
         }
     };
     std::thread::scope(|scope| {
-        for _ in 0..options.parallel.max(1) {
-            scope.spawn(worker);
+        let workers: Vec<_> = (0..options.parallel.max(1))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        let mut reported = Instant::now();
+        while workers.iter().any(|w| !w.is_finished()) {
+            std::thread::sleep(Duration::from_millis(50));
+            if reported.elapsed() >= Duration::from_secs(1) {
+                reported = Instant::now();
+                on_progress(received.load(Ordering::SeqCst).min(total), total);
+            }
         }
     });
 
@@ -501,7 +568,8 @@ mod tests {
     fn a_wrong_sha256_deletes_the_download() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("m.gguf");
-        let net = Net::new(file(3000));
+        let mut net = Net::new(file(3000));
+        net.etag = None;
         let opts = Options {
             expected_sha256: Some("00".repeat(32)),
             ..options()
@@ -582,5 +650,81 @@ mod tests {
     fn free_bytes_reads_the_file_system() {
         let dir = tempfile::tempdir().unwrap();
         assert!(free_bytes(dir.path()).unwrap() > 0);
+    }
+    #[test]
+    fn a_host_file_with_another_sha256_is_refused_before_any_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        let net = Net::new(file(3000));
+        let opts = Options {
+            expected_sha256: Some("00".repeat(32)),
+            ..options()
+        };
+        let err = download_whole(&net, &dest, &opts, &|_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("expected"), "{err}");
+        assert!(net.data_requests().is_empty());
+        assert!(!with_suffix(&dest, ".part").exists());
+    }
+
+    #[test]
+    fn a_client_error_is_not_retried_but_a_rate_limit_is() {
+        assert!(is_refusal("HTTP 404 Not Found for https://x/m.gguf"));
+        assert!(is_refusal("HTTP 403 Forbidden for https://x/m.gguf"));
+        assert!(!is_refusal(
+            "HTTP 429 Too Many Requests for https://x/m.gguf"
+        ));
+        assert!(!is_refusal(
+            "HTTP 503 Service Unavailable for https://x/m.gguf"
+        ));
+        assert!(!is_refusal("GET https://x/m.gguf: connection refused"));
+    }
+
+    #[test]
+    fn a_failing_first_request_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        let net = Net::new(file(3000));
+        net.fail.lock().unwrap().push((0, 2));
+        download_whole(&net, &dest, &options(), &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), net.bytes);
+    }
+
+    #[test]
+    fn progress_moves_while_a_range_is_still_arriving() {
+        /// One range, whose first half arrives, then the rest 1.5 s later.
+        struct Slow(Net);
+        impl RangeSource for Slow {
+            fn fetch(&self, start: u64, end: u64) -> Result<RangeResponse, String> {
+                self.0.fetch(start, end)
+            }
+            fn fetch_counted(
+                &self,
+                start: u64,
+                end: u64,
+                on_bytes: &dyn Fn(u64),
+            ) -> Result<RangeResponse, String> {
+                let half = (end - start) / 2;
+                on_bytes(half);
+                std::thread::sleep(Duration::from_millis(1500));
+                on_bytes(end - start - half);
+                self.0.fetch(start, end)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        let net = Slow(Net::new(file(4000)));
+        let opts = Options {
+            range_bytes: 4000,
+            parallel: 1,
+            ..options()
+        };
+        let seen = Mutex::new(Vec::new());
+        download_whole(&net, &dest, &opts, &|done, _| {
+            seen.lock().unwrap().push(done)
+        })
+        .unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.contains(&2000), "progress inside the range: {seen:?}");
+        assert_eq!(seen.last(), Some(&4000));
     }
 }

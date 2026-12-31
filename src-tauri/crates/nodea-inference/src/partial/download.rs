@@ -59,6 +59,19 @@ pub trait RangeSource {
     /// Fetch `[start, end)` (end exclusive). Implementations should request the
     /// HTTP range `start-(end-1)` inclusive.
     fn fetch(&self, start: u64, end: u64) -> Result<RangeResponse, String>;
+
+    /// `fetch`, calling `on_bytes(n)` as body bytes arrive, so progress can
+    /// move within a range. The default reports them all at the end.
+    fn fetch_counted(
+        &self,
+        start: u64,
+        end: u64,
+        on_bytes: &dyn Fn(u64),
+    ) -> Result<RangeResponse, String> {
+        let resp = self.fetch(start, end)?;
+        on_bytes(resp.bytes.len() as u64);
+        Ok(resp)
+    }
 }
 
 /// The integrity failures §9.4 guards against.
@@ -508,6 +521,7 @@ fn write_part(
                         abs + written,
                         abs + written + len,
                         &mut sidecar.linked_etag,
+                        &|_| {},
                     )?;
                     file.write_all(&bytes)
                         .map_err(|e| DownloadError::Io(e.to_string()))?;
@@ -565,9 +579,12 @@ pub(crate) fn fetch_checked(
     start: u64,
     end: u64,
     linked_etag: &mut Option<String>,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<Vec<u8>, DownloadError> {
     let want = end - start;
-    let resp = net.fetch(start, end).map_err(DownloadError::Io)?;
+    let resp = net
+        .fetch_counted(start, end, on_bytes)
+        .map_err(DownloadError::Io)?;
 
     // X-Linked-Etag must be the same file across every request.
     if let Some(got) = &resp.linked_etag {

@@ -86,6 +86,15 @@ fn parse_linked_etag(headers: &HeaderMap) -> Option<String> {
 
 impl RangeSource for HttpRangeSource {
     fn fetch(&self, start: u64, end: u64) -> Result<RangeResponse, String> {
+        self.fetch_counted(start, end, &|_| {})
+    }
+
+    fn fetch_counted(
+        &self,
+        start: u64,
+        end: u64,
+        on_bytes: &dyn Fn(u64),
+    ) -> Result<RangeResponse, String> {
         // HTTP Range is inclusive on both ends; our `[start, end)` becomes
         // `start-(end-1)`.
         let range = format!("bytes={}-{}", start, end.saturating_sub(1));
@@ -131,9 +140,16 @@ impl RangeSource for HttpRangeSource {
         // was asked for, so a server that ignores Range cannot fill memory.
         let want = end.saturating_sub(start);
         let mut bytes = Vec::with_capacity(want as usize);
-        resp.take(want + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("body: {e}"))?;
+        let mut body = resp.take(want + 1);
+        let mut piece = vec![0u8; 256 << 10];
+        loop {
+            let n = body.read(&mut piece).map_err(|e| format!("body: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&piece[..n]);
+            on_bytes(n as u64);
+        }
         Ok(RangeResponse {
             bytes,
             content_range,
