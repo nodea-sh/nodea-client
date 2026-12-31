@@ -815,6 +815,7 @@ async fn handle_server_message(
         model_cache_dir: state.model_cache_dir.clone(),
         model_switch: state.model_switch.clone(),
         p2p: state.p2p.clone(),
+        cache_scope: state.cache_scope.clone(),
     };
     let events = AppEvents {
         state: state.clone(),

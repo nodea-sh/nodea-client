@@ -1089,6 +1089,17 @@ pub const CAPABILITY_TESTS: &[(&str, &[&str])] = &[
     ),
     // App-level: the reload path is driven with a fake model slot.
     ("scheduler_v1", &["src-tauri/src/reload.rs tests"]),
+    (
+        "cache_scope_v1",
+        &[
+            "crates/nodea-inference/src/engine/llama/lanes.rs (a_forgotten_cache_is_read_again_in_full)",
+            "crates/nodea-inference/src/engine/llama/lanes.rs (a_request_running_when_the_cache_is_forgotten_leaves_nothing_to_reuse)",
+            "crates/nodea-inference/src/engine/llama/lanes.rs (a_request_queued_when_the_cache_is_forgotten_leaves_nothing_to_reuse)",
+            "crates/nodea-inference/src/engine/llama/lanes.rs (a_new_request_never_shares_a_prompt_read_before_the_cache_was_forgotten)",
+            "crates/nodea-inference/src/engine/llama/lanes.rs (a_request_made_before_the_cache_was_forgotten_reuses_nothing)",
+            "crates/nodea-node/tests/node_tests.rs (a_new_cache_scope_drops_the_cached_prompt_and_the_same_one_keeps_it)",
+        ],
+    ),
     // Two whole models generate at the same time (the engine's part); the
     // node's resident set, routing by model_key, per-model grants and
     // DeviceIdentity.loaded_models are nodea-node's.

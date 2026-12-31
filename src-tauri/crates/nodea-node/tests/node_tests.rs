@@ -8,7 +8,7 @@
 use nodea_node::model_manager::DownloadProgress;
 use nodea_node::node::{self, NodeCore, NodeEvents, PoolPart};
 use nodea_node::proto::{
-    stream_events_request, stream_events_response, ChatCompletionRequest, ChatMessage,
+    stream_events_request, stream_events_response, CacheScope, ChatCompletionRequest, ChatMessage,
     DeviceIdentity, GeneratedText, LoadModel, ModelLoadStatus, StreamEventsRequest,
     StreamEventsResponse, UnloadModel,
 };
@@ -878,4 +878,65 @@ async fn a_load_shard_loads_and_reports_its_placements_context() {
     assert!(resident.models.is_empty(), "{:?}", resident.models);
 
     core.model_manager.lock().await.unload();
+}
+
+fn cache_scope(scope: &str) -> StreamEventsResponse {
+    StreamEventsResponse {
+        request_id: String::new(),
+        msg: Some(stream_events_response::Msg::CacheScope(CacheScope {
+            scope: scope.to_string(),
+        })),
+    }
+}
+
+/// The prompt tokens the last reply to `request_id` reused from the cache.
+async fn cached_tokens(
+    core: &NodeCore,
+    events: &Recorder,
+    tx: &mpsc::Sender<StreamEventsRequest>,
+    rx: &mut mpsc::Receiver<StreamEventsRequest>,
+    request_id: &str,
+) -> u32 {
+    let prompt = "Every harbour panel was cleaned on day six. ".repeat(60);
+    node::handle_message(core, events, tx, DEVICE, chat(request_id, &prompt)).await;
+    let texts = generated(rx).await;
+    let last = texts.last().unwrap();
+    assert!(last.error.is_none(), "{last:?}");
+    last.usage.as_ref().unwrap().cached_tokens.unwrap_or(0)
+}
+
+/// A device that reconnects under another organization keeps its model
+/// loaded, and must not reuse the old organization's cached prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_cache_scope_drops_the_cached_prompt_and_the_same_one_keeps_it() {
+    let Some((cache, file_name)) =
+        smoke_in_cache("a_new_cache_scope_drops_the_cached_prompt_and_the_same_one_keeps_it")
+    else {
+        return;
+    };
+    let core = NodeCore::new(cache.path().to_path_buf());
+    let events = Recorder::default();
+    let (tx, mut rx) = mpsc::channel(256);
+    node::handle_message(
+        &core,
+        &events,
+        &tx,
+        DEVICE,
+        load_model(&file_name, "bartowski/SmolLM2-135M-Instruct-GGUF", "smoke"),
+    )
+    .await;
+    load_statuses(&mut rx).await;
+
+    node::handle_message(&core, &events, &tx, DEVICE, cache_scope("org-a")).await;
+    cached_tokens(&core, &events, &tx, &mut rx, "a-1").await;
+    assert!(cached_tokens(&core, &events, &tx, &mut rx, "a-2").await > 0);
+
+    // A reconnect under the same organization keeps the cache.
+    node::handle_message(&core, &events, &tx, DEVICE, cache_scope("org-a")).await;
+    assert!(cached_tokens(&core, &events, &tx, &mut rx, "a-3").await > 0);
+
+    // Under another, the first request reads its whole prompt.
+    node::handle_message(&core, &events, &tx, DEVICE, cache_scope("org-b")).await;
+    assert_eq!(cached_tokens(&core, &events, &tx, &mut rx, "b-1").await, 0);
+    assert!(cached_tokens(&core, &events, &tx, &mut rx, "b-2").await > 0);
 }

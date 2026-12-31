@@ -45,6 +45,9 @@ pub struct NodeCore {
     pub model_switch: Arc<Mutex<()>>,
     /// The P2P shared base on this node; disabled until set with `with_p2p`.
     pub p2p: crate::p2p::P2pRuntime,
+    /// The `CacheScope` the residents' cached prompts were filled under;
+    /// None until the backend sends one.
+    pub cache_scope: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl NodeCore {
@@ -56,6 +59,7 @@ impl NodeCore {
             model_cache_dir: Arc::new(cache_dir),
             model_switch: Arc::new(Mutex::new(())),
             p2p: crate::p2p::P2pRuntime::disabled(),
+            cache_scope: Arc::default(),
         }
     }
 
@@ -277,6 +281,19 @@ pub async fn handle_message<E: NodeEvents>(
                     .await;
             });
         }
+        ServerAction::CacheScope(scope) => {
+            // Inline, not spawned: the next message, maybe a request, is
+            // read only after the old scope's caches are gone.
+            if set_cache_scope(core, scope) {
+                let residents = core.model_manager.lock().await.residents();
+                for resident in residents {
+                    resident.forget_cached_prompts().await;
+                }
+                events
+                    .log("CacheScope", "Cached prompts dropped for a new scope")
+                    .await;
+            }
+        }
         ServerAction::Cancel { request_id } => {
             // The backend's client went away. Cancelling matters because
             // handle_chat_completion holds its model's lock for the whole
@@ -395,6 +412,17 @@ pub async fn handle_message<E: NodeEvents>(
             eprintln!("Warning: {}", warning_msg);
         }
     }
+}
+
+/// Store `scope` as the one cached prompts belong to; true when it is not
+/// the one they were filled under, and they must go.
+fn set_cache_scope(core: &NodeCore, scope: String) -> bool {
+    let mut current = core.cache_scope.lock().unwrap_or_else(|e| e.into_inner());
+    if current.as_deref() == Some(scope.as_str()) {
+        return false;
+    }
+    *current = Some(scope);
+    true
 }
 
 /// Report a terminal generation failure to the backend.

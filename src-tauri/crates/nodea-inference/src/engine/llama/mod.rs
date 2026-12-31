@@ -150,6 +150,9 @@ pub(super) struct Inner {
     /// Draft tokens proposed and kept since the model loaded.
     drafted: AtomicU64,
     accepted: AtomicU64,
+    /// Moves on `Model::forget_cached_prompts`: a lane's cache filled under
+    /// an earlier value is never reused.
+    cache_epoch: AtomicU64,
 }
 
 impl Model {
@@ -181,6 +184,13 @@ impl Model {
     /// that the cache already held is not run, so it does not count.
     pub fn prefilled_tokens(&self) -> u64 {
         self.inner.prefilled.load(Ordering::Relaxed)
+    }
+
+    /// Drop every cached conversation and checkpoint: a request made after
+    /// this reads its whole prompt. One made before finishes, and nothing it
+    /// leaves is reused.
+    pub fn forget_cached_prompts(&self) {
+        self.inner.cache_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Turn drafting on or off for the steps that follow. On by default; a
@@ -329,6 +339,7 @@ impl Model {
             tx,
             reply,
             queued: std::time::Instant::now(),
+            epoch: self.inner.cache_epoch.load(Ordering::SeqCst),
         })?;
 
         while let Some(update) = rx.recv().await {
@@ -493,6 +504,7 @@ fn load_blocking(path: &Path, options: LoadOptions) -> Result<Model, String> {
         path: path.to_path_buf(),
         n_gpu_layers: options.n_gpu_layers,
         prefilled: AtomicU64::new(0),
+        cache_epoch: AtomicU64::new(0),
         asked_lanes: options.lanes,
         lanes: AtomicU32::new(0),
         running: AtomicU32::new(0),

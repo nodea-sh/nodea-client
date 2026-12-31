@@ -179,6 +179,14 @@ impl Resident {
         }
     }
 
+    /// Drop a whole chat model's cached conversations and checkpoints: the
+    /// next request reads its whole prompt. Other kinds cache none.
+    pub async fn forget_cached_prompts(&self) {
+        if let Loaded::Whole(model) = &*self.loaded.read().await {
+            model.forget_cached_prompts();
+        }
+    }
+
     /// Whether a request now would wait: every lane of a whole model is
     /// running (or others wait already), an embedding is running, or the
     /// model is being resized.

@@ -101,6 +101,11 @@ pub fn node_capabilities() -> Vec<String> {
         // reports the reused part as Usage.cached_tokens. The backend shows
         // cached tokens only for a node that reports this.
         "prefix_cache_v1".to_string(),
+        // Obeys CacheScope: a scope other than the last one drops every
+        // cached conversation and checkpoint before the next message is read,
+        // so a device that changes organization never reuses the old one's
+        // cached prompt. The backend sends CacheScope to no node without it.
+        "cache_scope_v1".to_string(),
         // Honours ChatCompletionRequest.top_k and min_p. The backend sends
         // them to no node that does not report this.
         "sampling_topk_minp_v1".to_string(),
@@ -159,6 +164,7 @@ mod tests {
             "multi_model_v1",
             "embeddings_v1",
             "prefix_cache_v1",
+            "cache_scope_v1",
             "sampling_topk_minp_v1",
             "reasoning_v1",
             "tool_call_deltas_v1",
