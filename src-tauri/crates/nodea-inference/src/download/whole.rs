@@ -61,23 +61,40 @@ impl std::fmt::Display for WholeError {
 
 impl std::error::Error for WholeError {}
 
-/// Free bytes on the file system holding `path`: the disk whose mount point
-/// is the longest prefix of it.
+/// Free bytes the current user may write on the file system holding `path`.
+#[cfg(unix)]
 pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
-    let path = std::fs::canonicalize(path)?;
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    disks
-        .list()
-        .iter()
-        .filter(|d| path.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| d.available_space())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no disk holds {}", path.display()),
-            )
-        })
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid C string and `stat` a valid out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)] // the field widths differ by platform
+    Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
+/// Free bytes the current user may write on the volume holding `path`.
+#[cfg(windows)]
+pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated; the out-pointers are valid or null.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(free)
 }
 
 /// An HTTP client error other than 429: the request itself is wrong (a
